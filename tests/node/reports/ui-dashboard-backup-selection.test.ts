@@ -141,7 +141,7 @@ test('EN/RU selection labels have key parity and other languages use English fal
         const c = client(language); c.render([{ ...rows[0], id: '<script>"' }]);
         assert.match(c.table.innerHTML, /<label><input type="checkbox"/);
         assert.match(c.table.innerHTML, language === 'ru' ? /Выбрать резервную копию/ : /Select backup/);
-        assert.match(c.table.innerHTML, /&lt;script&gt;&quot;/); assert.doesNotMatch(c.table.innerHTML, /<script>/);
+        assert.match(c.table.innerHTML, /&lt;script&gt;&quot;/); assert.doesNotMatch(c.table.innerHTML, /<script(?=[\s/>])/iu);
     }
 });
 

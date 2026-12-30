@@ -1,21 +1,24 @@
 import * as path from 'node:path';
 
-import { normalizeReviewCatalog } from '../../../core/review-catalog';
+import { MAX_CUSTOM_REVIEW_TYPES, normalizeReviewCatalog } from '../../../core/review-catalog';
 import {
     normalizeReviewCapabilitiesConfigMap,
     type ReviewCapabilitiesConfigMap
 } from '../../../core/review-capabilities';
 import { analyzeProfileReviewCatalogPolicy } from '../../../policy/profile-review-catalog-policy';
 import type { ProfileEntry, ProfilesData } from '../../../policy/profile-resolver';
+import { captureSkillRiskBinding, hasCurrentSkillRiskAcceptance } from '../../../runtime/skill-content-risk-acceptance';
 import {
     computeReviewCatalogStateSha256,
     serializeReviewCatalogManagedConfig,
     sha256Text,
     validateReviewCatalogCombinedConfig,
-    assertCustomReviewId
+    assertCustomReviewId,
+    readReviewCatalogManagedConfigText
 } from './review-catalog-state';
 import type {
     ReviewCatalogConfigFile,
+    ReviewCatalogCommandRoots,
     ReviewCatalogManagedFileChange,
     ReviewCatalogManagedState,
     ReviewCatalogManagementPlan,
@@ -24,6 +27,60 @@ import type {
     ReviewCatalogRawDefinition,
     ReviewCatalogSemanticDiffEntry
 } from './review-catalog-types';
+
+function riskSubjects(roots: Pick<ReviewCatalogCommandRoots, 'bundleRoot'>, plan: ReviewCatalogManagementPlan) {
+    const catalogPath = path.join(roots.bundleRoot, 'live', 'config', 'review-catalog.json');
+    const catalogChange = plan.changes.find(change => path.resolve(change.path) === path.resolve(catalogPath));
+    const catalog = JSON.parse(catalogChange?.after_text
+        ?? readReviewCatalogManagedConfigText(catalogPath, false) ?? '{"custom_review_types":[]}') as ReviewCatalogConfigFile;
+    if (!Array.isArray(catalog.custom_review_types) || catalog.custom_review_types.length > MAX_CUSTOM_REVIEW_TYPES) {
+        throw new Error('Skill risk plan requires a bounded custom catalog.');
+    }
+    const capabilityChange = plan.changes.find(change => path.basename(change.path) === 'review-capabilities.json');
+    const reducing = plan.operation === 'disable' && !catalogChange && capabilityChange
+        && JSON.parse(capabilityChange.after_text)[plan.review_id ?? ''] === false;
+    return catalog.custom_review_types.filter(lane => !reducing || lane.id !== plan.review_id)
+        .map(lane => ({ review_id: lane.id, skill_id: lane.skill_id }));
+}
+
+function riskPlanSha256(plan: ReviewCatalogManagementPlan): string {
+    const excluded = ['plan_sha256', 'proposed_catalog', 'proposed_capabilities', 'proposed_profiles', 'skill_content_bindings'];
+    const body = Object.fromEntries(Object.entries(plan).filter(([key]) => !excluded.includes(key)));
+    return sha256Text(JSON.stringify({ base: sha256Text(JSON.stringify(body)), bindings: plan.skill_content_bindings }));
+}
+
+export function bindReviewCatalogSkillRiskPlan(roots: ReviewCatalogCommandRoots,
+    plan: ReviewCatalogManagementPlan, acceptedIds: readonly string[]): ReviewCatalogManagementPlan {
+    const ids = [...new Set(acceptedIds.flatMap(value => value.split(',')))].sort();
+    const bindings = riskSubjects(roots, plan).map(subject => captureSkillRiskBinding(roots, subject));
+    const required = [...new Set(bindings.flatMap(binding => binding.finding_ids))].sort();
+    if (ids.some(id => !/^S-\d{3}$/u.test(id)) || ids.length && JSON.stringify(ids) !== JSON.stringify(required)) {
+        throw new Error(`--accept-risk must name exactly the current HIGH finding IDs: ${required.join(', ') || 'none'}.`);
+    }
+    for (const binding of bindings) {
+        if (ids.length || hasCurrentSkillRiskAcceptance({ ...roots, reviewId: binding.review_id,
+            skillId: binding.skill_id, contentSha256: binding.content_sha256, findingIds: binding.finding_ids })) {
+            binding.accepted_finding_ids = [...binding.finding_ids];
+        }
+    }
+    const bound = { ...plan, skill_content_bindings: bindings };
+    return { ...bound, plan_sha256: riskPlanSha256(bound) };
+}
+
+export function assertReviewCatalogSkillRiskPlan(roots: { repoRoot: string; bundleRoot: string },
+    plan: ReviewCatalogManagementPlan): void {
+    const current = riskSubjects(roots, plan).map(subject => captureSkillRiskBinding(roots, subject));
+    if (!plan.skill_content_bindings && current.every(binding => !binding.finding_ids.length)) return;
+    if (!plan.skill_content_bindings || plan.plan_sha256 !== riskPlanSha256(plan)
+        || JSON.stringify(current) !== JSON.stringify(plan.skill_content_bindings.map(binding => ({ ...binding, accepted_finding_ids: [] })))) {
+        throw new Error('Skill risk plan changed or lacks exact current content bindings.');
+    }
+    for (const binding of plan.skill_content_bindings) {
+        if (JSON.stringify(binding.finding_ids) !== JSON.stringify(binding.accepted_finding_ids)) {
+            throw new Error(`HIGH skill findings ${binding.finding_ids.join(', ')} require exact --accept-risk consent and operator confirmation.`);
+        }
+    }
+}
 
 function clone<T>(value: T): T {
     return JSON.parse(JSON.stringify(value)) as T;

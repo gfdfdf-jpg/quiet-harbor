@@ -3,7 +3,6 @@ import { BACKUP_RESTORE_ACTION_ID_PREFIX } from '../backup-actions';
 import {
     appendUiActionAudit,
     findAction,
-    formatPublicAction,
     normalizeUiActionRunnerResult,
     uiActionExecutionAuditFields,
     uiActionExecutionPayload,
@@ -254,13 +253,9 @@ export async function processUiActionRequest(
             mode,
             status: 'failed_to_launch',
             command: action.command.display,
-            error: message,
+            error: 'Could not launch the action. See the local audit log.',
             audit_path: auditPath,
             ...responseExtras
         });
     }
-}
-
-export function formatPublicActions(actions: UiActionDefinition[]): Record<string, unknown>[] {
-    return actions.map(formatPublicAction);
 }

@@ -22,6 +22,7 @@ export const TASK_LIFECYCLE_PREDICATE_IDS = Object.freeze([
     'full_suite_before_completion',
     'project_memory_impact_required',
     'completion_passed',
+    'grouped_follow_up_pending',
     'committable_changes_exist'
 ] as const);
 
@@ -60,106 +61,6 @@ export interface TaskLifecyclePhaseManifest {
     readonly stages: readonly TaskLifecyclePhaseDefinition[];
     readonly recommended_post_closeout_commands: readonly TaskLifecycleRecommendedCommand[];
 }
-
-const CONDITION_SCHEMA = Object.freeze({
-    oneOf: [
-        {
-            type: 'object',
-            properties: { kind: { const: 'always' } },
-            required: ['kind'],
-            additionalProperties: false
-        },
-        {
-            type: 'object',
-            properties: {
-                kind: { const: 'predicate' },
-                predicate_id: { enum: [...TASK_LIFECYCLE_PREDICATE_IDS] }
-            },
-            required: ['kind', 'predicate_id'],
-            additionalProperties: false
-        }
-    ]
-});
-
-const MANDATORY_GATE_SCHEMA = Object.freeze({
-    type: 'object',
-    properties: {
-        gate_id: { type: 'string', minLength: 1 },
-        condition: CONDITION_SCHEMA
-    },
-    required: ['gate_id', 'condition'],
-    additionalProperties: false
-});
-
-const REVIEW_EXTENSION_SCHEMA = Object.freeze({
-    type: 'object',
-    properties: {
-        kind: { const: 'opaque' },
-        owner: { const: 'review-subsystem' },
-        contract_id: { const: 'task-review-phase' },
-        payload: {}
-    },
-    required: ['kind', 'owner', 'contract_id'],
-    additionalProperties: false
-});
-
-function createStageSchema(id: TaskLifecyclePhaseId): Record<string, unknown> {
-    const reviewStage = id === 'review';
-    return Object.freeze({
-        type: 'object',
-        properties: {
-            id: { const: id },
-            condition: CONDITION_SCHEMA,
-            mandatory_gates: {
-                type: 'array',
-                items: MANDATORY_GATE_SCHEMA
-            },
-            ...(reviewStage ? { extension: REVIEW_EXTENSION_SCHEMA } : {})
-        },
-        required: [
-            'id',
-            'condition',
-            'mandatory_gates',
-            ...(reviewStage ? ['extension'] : [])
-        ],
-        additionalProperties: false
-    });
-}
-
-const STAGE_SCHEMAS = Object.freeze(TASK_LIFECYCLE_PHASE_IDS.map(createStageSchema));
-
-export const taskLifecyclePhaseManifestSchema: Record<string, unknown> = Object.freeze({
-    $schema: 'http://json-schema.org/draft-07/schema#',
-    $id: 'garda-agent-orchestrator/task-lifecycle-phase-manifest.schema.json',
-    title: 'Task Lifecycle Phase Manifest',
-    description: 'Canonical top-level task lifecycle order and gate requirements.',
-    type: 'object',
-    properties: {
-        schema_version: { const: TASK_LIFECYCLE_PHASE_MANIFEST_SCHEMA_VERSION },
-        stages: {
-            type: 'array',
-            minItems: TASK_LIFECYCLE_PHASE_IDS.length,
-            maxItems: TASK_LIFECYCLE_PHASE_IDS.length,
-            items: STAGE_SCHEMAS,
-            additionalItems: false
-        },
-        recommended_post_closeout_commands: {
-            type: 'array',
-            minItems: 1,
-            items: {
-                type: 'object',
-                properties: {
-                    command_id: { type: 'string', minLength: 1 },
-                    condition: CONDITION_SCHEMA
-                },
-                required: ['command_id', 'condition'],
-                additionalProperties: false
-            }
-        }
-    },
-    required: ['schema_version', 'stages', 'recommended_post_closeout_commands'],
-    additionalProperties: false
-});
 
 const ROOT_KEYS = new Set(['schema_version', 'stages', 'recommended_post_closeout_commands']);
 const STAGE_KEYS = new Set(['id', 'condition', 'mandatory_gates', 'extension']);
@@ -375,7 +276,7 @@ export const TASK_LIFECYCLE_PHASE_MANIFEST = validateTaskLifecyclePhaseManifest(
         {
             id: 'terminal',
             condition: ALWAYS,
-            mandatory_gates: [gate('completion-gate')]
+            mandatory_gates: [gate('completion-gate'), gate('materialize-review-follow-up-tasks', when('grouped_follow_up_pending'))]
         }
     ],
     recommended_post_closeout_commands: [

@@ -3,7 +3,8 @@ import * as path from 'node:path';
 import { writeContainedFile } from '../core/contained-filesystem';
 
 export const OPTIONAL_RULE_SUPPORT_FILES = Object.freeze([
-    '40-command-reference.md'
+    '40-command-reference.md',
+    '90-review-trigger-matrix.md'
 ]);
 
 export interface SyncOptionalRuleSupportFilesOptions {

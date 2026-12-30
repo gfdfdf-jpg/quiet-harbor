@@ -1,3 +1,5 @@
+import { getWorkspaceSnapshot } from '../../../../src/gates/compile/compile-gate';
+import { initGitRepo } from '../git-fixtures';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -12,6 +14,7 @@ import {
 function withTempRepo(run: (repoRoot: string) => void): void {
     const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-fsv-lock-cleanup-'));
     try {
+        fs.writeFileSync(path.join(repoRoot, 'package.json'), JSON.stringify({ name: 'garda-agent-orchestrator' }));
         run(repoRoot);
     } finally {
         fs.rmSync(repoRoot, { recursive: true, force: true });
@@ -162,5 +165,29 @@ describe('full-suite generated lock timeout cleanup diagnostics', () => {
             assert.equal(fs.existsSync(lockPath), true);
             assert.match(formatGeneratedLockCleanupObservation(observations[0]), /foreign-host owner is gone/);
         });
+    });
+});
+
+it('leaves project directories with build-lock names untouched after timeout', () => {
+    withTempRepo(repoRoot => {
+        fs.writeFileSync(path.join(repoRoot, 'package.json'), JSON.stringify({ name: 'sample-app' }));
+        for (const name of ['dist.lock', '.scripts-build.lock', '.node-build.lock']) {
+            const lock = createGeneratedLock(repoRoot, name);
+            writeOwner(lock, { pid: 1234 });
+            const data = path.join(lock, 'sample.txt');
+            fs.writeFileSync(data, 'keep');
+            assert.deepEqual(cleanupGeneratedLocksAfterTimedOutFullSuite(repoRoot, { processAlive: () => false }), []);
+            assert.equal(fs.readFileSync(data, 'utf8'), 'keep');
+        }
+    });
+});
+
+for (const source of [false, true]) it('scopes generated lock exclusions to source checkouts: ' + source, () => {
+    withTempRepo(repoRoot => {
+        if (!source) fs.writeFileSync(path.join(repoRoot, 'package.json'), '{}');
+        initGitRepo(repoRoot);
+        const dir = createGeneratedLock(repoRoot, 'dist.lock');
+        fs.writeFileSync(path.join(dir, 'sample.txt'), 'value');
+        assert.equal(getWorkspaceSnapshot(repoRoot, 'git_auto', true, []).changed_files.includes('dist.lock/sample.txt'), !source);
     });
 });

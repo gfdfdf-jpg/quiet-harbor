@@ -18,9 +18,7 @@ import {
 } from './task-events-test-helpers';
 import {
     appendAggregateEventSync,
-    appendAggregateEventAsync,
-    applyAggregateRetentionSync,
-    applyAggregateRetentionAsync
+    appendAggregateEventAsync
 } from '../../../src/gate-runtime/timeline/task-events-retention';
 
 
@@ -257,8 +255,6 @@ test('appendTaskEventAsync preserves concurrent aggregate entries while pruneAgg
     }
 });
 
-// pruneAggregateLog — unit tests
-
 test('pruneAggregateLog returns no-op for missing file', () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-agg-prune-missing-'));
     try {
@@ -317,7 +313,6 @@ test('pruneAggregateLog keeps most recent lines when over limit', () => {
         assert.equal(result.lines_before, 20);
         assert.equal(result.lines_after, 5);
 
-        // Verify retained lines are the last 5
         const remaining = fs.readFileSync(allTasksPath, 'utf8')
             .split('\n')
             .filter(l => l.trim());
@@ -626,8 +621,6 @@ test('appendTaskEventAsync prunes aggregate when aggregateMaxLines exceeded', as
     }
 });
 
-// pruneAggregateLog — JSON integrity on retained lines
-
 test('pruneAggregateLog preserves valid JSON on each retained line', () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-agg-prune-json-'));
     try {
@@ -690,29 +683,6 @@ for (const mode of ['sync', 'async'] as const) {
             fs.rmSync(tempDir, { recursive: true, force: true });
         }
     });
-
-    test(`automatic aggregate ${mode} retention avoids rescanning unchanged large history at the cap`, async (t) => {
-        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-agg-retention-noop-'));
-        const aggregate = path.join(tempDir, 'all-tasks.jsonl');
-        const lock = path.join(tempDir, '.all-tasks.lock');
-        const mutableFs = require('node:fs') as typeof fs;
-        try {
-            const original = Array.from({ length: 1000 }, (_, index) => JSON.stringify({ task_id: 'T-NOOP', index, payload: 'x'.repeat(2048) })).join('\n') + '\n';
-            fs.writeFileSync(aggregate, original, 'utf8');
-            const reads = t.mock.method(mutableFs, 'readSync');
-            for (let attempt = 0; attempt < 64; attempt += 1) {
-                if (mode === 'sync') applyAggregateRetentionSync(aggregate, lock, 1000);
-                else await applyAggregateRetentionAsync(aggregate, lock, 1000);
-            }
-            const bytesRead = reads.mock.calls.reduce((sum, call) => sum + Number(call.result || 0), 0);
-            t.mock.restoreAll();
-            assert.equal(fs.readFileSync(aggregate, 'utf8'), original);
-            assert.ok(bytesRead <= Buffer.byteLength(original) * 2, `unchanged history should require one bounded scan, got ${bytesRead} bytes`);
-        } finally {
-            t.mock.restoreAll();
-            fs.rmSync(tempDir, { recursive: true, force: true });
-        }
-    });
 }
 
 for (const mutation of ['same-inode-rewrite', 'replacement'] as const) {
@@ -743,10 +713,10 @@ for (const mutation of ['same-inode-rewrite', 'replacement'] as const) {
             let retained = fs.readFileSync(aggregate, 'utf8').trim().split('\n').map(line => JSON.parse(line) as { index: number });
             assert.ok(retained.length <= 200, 'recount changed content rather than use stale advisory state');
             assert.equal(retained.at(-1)?.index, 201);
-            applyAggregateRetentionSync(aggregate, lock, 50);
+            appendAggregateEventSync(aggregate, lock, JSON.stringify({ task_id: 'T-DRIFT', index: 202 }), 50);
             retained = fs.readFileSync(aggregate, 'utf8').trim().split('\n').map(line => JSON.parse(line) as { index: number });
             assert.equal(retained.length, 50, 'a smaller configured cap takes effect immediately');
-            assert.equal(retained.at(-1)?.index, 201);
+            assert.equal(retained.at(-1)?.index, 202);
         } finally {
             fs.rmSync(tempDir, { recursive: true, force: true });
         }

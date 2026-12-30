@@ -8,9 +8,7 @@ export function asRecord(value: unknown): Record<string, unknown> | null {
     return value as Record<string, unknown>;
 }
 
-/**
- * Resolve a context-lookup integer value, matching Python _resolve_filter_int.
- */
+/** Accepts a literal or a `{ context_key }` reference; throws when the result is not an integer >= minimum. */
 export function resolveFilterInt(
     value: unknown,
     context: Record<string, unknown> | null | undefined,
@@ -51,9 +49,7 @@ export function resolveFilterInt(
     return result;
 }
 
-/**
- * Resolve a context-lookup string value, matching Python _resolve_filter_str.
- */
+/** Accepts a literal or a `{ context_key }` reference; throws on an empty result unless allowEmpty is set. */
 export function resolveFilterStr(
     value: unknown,
     context: Record<string, unknown> | null | undefined,
@@ -90,9 +86,7 @@ export function resolveFilterStr(
     return text;
 }
 
-/**
- * Get filter patterns from operation config, matching Python _get_filter_patterns.
- */
+/** Throws when the operation has no pattern or an invalid regular expression. */
 export function getFilterPatterns(operation: Record<string, unknown>): string[] {
     const patternsValue = operation.patterns || operation.pattern;
     const patterns = toStringArray(patternsValue, { trimValues: true });

@@ -43,6 +43,6 @@
 ## Testing & Observability
 
 - [ ] At least one representative test asserts on the output schema for each prompt template.
-- [ ] Edge-case inputs (empty, overlong, adversarial) have explicit test coverage.
+- [ ] Edge-case inputs (empty, overlong, wrong or unexpected) have explicit test coverage.
 - [ ] Prompt version and model version are included in structured logs for traceability.
 - [ ] Regression suite covers known failure modes discovered in production or evaluation runs.

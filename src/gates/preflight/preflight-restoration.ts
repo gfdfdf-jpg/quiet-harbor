@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { readValidationFile } from '../../core/project-validation-identity';
 import { isPlainRecord } from '../../core/records';
-import { inspectTaskEventFile } from '../../gate-runtime/task-events';
+import { inspectTaskEventFile, isAuthenticatedTaskHistoryStatus } from '../../gate-runtime/task-events';
 import { normalizePath } from '../shared/helpers';
 
 const MAX_PREFLIGHT_BYTES = 1024 * 1024;
@@ -14,6 +14,8 @@ export interface LostPreflightSnapshot {
     text: string | null;
     payload: Record<string, unknown>;
     classifiedForecast?: unknown;
+    /** A review result was recorded, or the review gate passed, on this preflight. */
+    reviewed: boolean;
 }
 
 /** An older task may reconstruct its exact bytes if an authenticated compile bound their hash. */
@@ -35,12 +37,13 @@ export function preflightSnapshotPath(preflightPath: string): string {
     return path.join(path.dirname(preflightPath), `${path.basename(preflightPath, '.json')}-snapshot.json`);
 }
 
-/** The forecast's clock is observational; every classification and scope fact must still match. */
+/** The forecast's clock and the refreshed source are observational; every classification and scope fact must still match. */
 export function equivalentPreflightClassification(previous: Record<string, unknown>, current: unknown): boolean {
     if (!isPlainRecord(current)) return false;
     const comparable = (value: Record<string, unknown>): Record<string, unknown> => {
         const copy = JSON.parse(JSON.stringify(value)) as Record<string, unknown>;
         if (isPlainRecord(copy.budget_forecast)) delete copy.budget_forecast.timestamp_utc;
+        delete copy.declared_test_role_refresh;
         return copy;
     };
     return isDeepStrictEqual(comparable(previous), comparable(current));
@@ -54,14 +57,17 @@ export function readLostPreflightSnapshot(repoRoot: string, taskId: string, pref
         || path.basename(preflightPath) !== `${taskId}-preflight.json`) return null;
     let latest: Readonly<Record<string, unknown>> | null = null;
     let latestCompile: Readonly<Record<string, unknown>> | null = null;
+    let reviewed = false;
     const timelinePath = path.join(path.dirname(preflightPath), '..', 'task-events', `${taskId}.jsonl`);
     const inspection = inspectTaskEventFile(timelinePath, taskId, { onIntegrityEvent: event => {
         if (['TASK_MODE_ENTERED', 'TASK_RESET', 'TASK_DISCARDED', 'PREFLIGHT_STARTED', 'PREFLIGHT_FAILED'].includes(String(event.event_type))) {
-            latest = null; latestCompile = null;
+            latest = null; latestCompile = null; reviewed = false;
         } else if (event.event_type === 'PREFLIGHT_CLASSIFIED') {
-            latest = event; latestCompile = null;
+            latest = event; latestCompile = null; reviewed = false;
         } else if (latest && ['COMPILE_GATE_PASSED', 'COMPILE_GATE_FAILED', 'COMPILE_GATE_REFUSED'].includes(String(event.event_type))) {
             latestCompile = event;
+        } else if (['REVIEW_RECORDED', 'REVIEW_GATE_PASSED', 'REVIEW_GATE_PASSED_WITH_OVERRIDE'].includes(String(event.event_type))) {
+            reviewed = true;
         }
     } });
     const event = latest as Readonly<Record<string, unknown>> | null;
@@ -73,7 +79,8 @@ export function readLostPreflightSnapshot(repoRoot: string, taskId: string, pref
         && normalizePath(compileDetails?.preflight_path) === normalizePath(preflightPath)
         ? String(compileDetails?.preflight_hash_sha256 || '').trim().toLowerCase() : '';
     const sha256 = /^[a-f0-9]{64}$/u.test(classifiedSha256) ? classifiedSha256 : compileSha256;
-    if (inspection.status !== 'PASS' || !/^[a-f0-9]{64}$/u.test(sha256)
+    // onIntegrityEvent visits signed events only, so a legacy-prefixed history is a genuine PASS here.
+    if (!isAuthenticatedTaskHistoryStatus(inspection.status) || !/^[a-f0-9]{64}$/u.test(sha256)
         || normalizePath(details?.output_path) !== normalizePath(preflightPath)) return null;
     try {
         const current = readValidationFile(repoRoot, relative, MAX_PREFLIGHT_BYTES);
@@ -91,13 +98,16 @@ export function readLostPreflightSnapshot(repoRoot: string, taskId: string, pref
         const text = snapshot.bytes.toString('utf8');
         const payload: unknown = JSON.parse(text);
         if (!isPlainRecord(payload) || payload.task_id !== taskId) return null;
-        return { sha256, text, payload };
+        return { sha256, text, payload, reviewed };
     } catch {
         // Never bypass a present but untrusted snapshot. For older tasks with no snapshot,
         // a verified compile event can authenticate an exact reconstruction instead.
         try { fs.lstatSync(snapshotPath); return null; }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return null; }
         if (!compileDetails || compileSha256 !== sha256) return null;
+        // The signed classification records the intent it used; a reconstruction must not fall back to the task title.
+        const classifiedSnapshot = isPlainRecord(details?.effective_review_snapshot) ? details.effective_review_snapshot : null;
+        const classifiedIntent = isPlainRecord(classifiedSnapshot?.inputs) ? classifiedSnapshot.inputs.task_intent : null;
         return {
             sha256,
             text: null,
@@ -105,9 +115,11 @@ export function readLostPreflightSnapshot(repoRoot: string, taskId: string, pref
                 task_id: taskId,
                 detection_source: compileDetails.preflight_detection_source || compileDetails.scope_detection_source,
                 authorized_files: compileDetails.scope_authorized_files,
-                changed_files: compileDetails.scope_changed_files
+                changed_files: compileDetails.scope_changed_files,
+                ...(typeof classifiedIntent === 'string' && classifiedIntent.trim() ? { task_intent: classifiedIntent } : {})
             },
-            classifiedForecast: details?.budget_forecast
+            classifiedForecast: details?.budget_forecast,
+            reviewed
         };
     }
 }

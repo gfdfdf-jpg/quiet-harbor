@@ -1,8 +1,9 @@
-import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { compactGuidance } from '../../../../core/compact/guidance';
+import { redactSecretText } from '../../../../core/redaction';
 import { buildExhaustiveReviewContractLines } from '../../../../gates/review-context/review-context-artifacts';
 import {
+    REVIEWER_CALLER_CHECK_CORRECTION_LINE,
     buildReviewerFocusedSelfValidationContractLines,
     buildReviewerTerminalContractLines
 } from '../../../../gates/review/reviewer-execution-contract';
@@ -12,11 +13,7 @@ import {
     getSourceCliCommand,
     resolveBundleNameForTarget
 } from '../../../../core/constants';
-import { quoteCommandValue } from '../../../../core/command-quoting';
-import {
-    getProviderEntryById,
-    normalizeProviderId
-} from '../../../../core/provider-registry';
+import { buildReviewerSelfCheckCommand, quoteCommandValue } from '../../../../core/command-quoting';
 import { isOrchestratorSourceCheckout, normalizePath } from '../../../../gates/shared/helpers';
 import {
     resolveReviewerHandoffArtifactBindings,
@@ -27,238 +24,14 @@ import {
     getStringField,
     toReviewerHandoffAbsolutePath
 } from '../support/review-handler-common';
-import { type ReviewDependencyTimelineEvent } from '../../../../gates/review/review-dependencies';
-import { inspectTaskEventFile } from '../../../../gate-runtime/task-events-integrity';
-import { resolveLaunchBindingReviewerIdentity } from '../../../../gate-runtime/review/reviewer-identity-contract';
-import { isAuthenticatedReviewRestartBoundary } from '../../../../gates/review/review-restart-boundary';
-import { buildReviewerLaunchBindingSha256 } from './review-launch-input-attestation';
 import type { ReviewExecutionRuntimeBindings } from '../context/review-context-runtime-validation';
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-    return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-
-export function isReviewerLaunchAttemptSupersededByAuthenticatedRestart(
-    timelinePath: string,
-    taskId: string,
-    reviewType: string,
-    launchArtifactPath: string,
-    launchArtifact: Record<string, unknown>,
-    onAuthenticatedSupersession?: (preparedEvidence: Record<string, unknown>) => void
-): boolean {
-    const normalizedTaskId = taskId.trim();
-    const normalizedReviewType = reviewType.trim().toLowerCase();
-    const attemptId = getStringField(
-        launchArtifact,
-        'reviewer_launch_attempt_id',
-        'reviewerLaunchAttemptId'
-    ).toLowerCase();
-    const preparedEventSha256 = getStringField(
-        launchArtifact,
-        'prepared_launch_event_sha256',
-        'preparedLaunchEventSha256'
-    ).toLowerCase();
-    const preparedTaskSequence = Number(
-        launchArtifact.prepared_launch_event_task_sequence
-        ?? launchArtifact.preparedLaunchEventTaskSequence
-        ?? 0
-    );
-    const reviewerExecutionMode = getStringField(
-        launchArtifact,
-        'reviewer_execution_mode',
-        'reviewerExecutionMode'
-    );
-    const reviewerIdentity = getStringField(launchArtifact, 'reviewer_identity', 'reviewerIdentity');
-    const plannedReviewerIdentity = getStringField(
-        launchArtifact,
-        'planned_reviewer_identity',
-        'plannedReviewerIdentity'
-    );
-    const launchBindingReviewerIdentity = resolveLaunchBindingReviewerIdentity({
-        taskId: normalizedTaskId,
-        reviewType: normalizedReviewType,
-        artifactReviewerIdentity: reviewerIdentity,
-        plannedReviewerIdentity
-    });
-    const reviewContextSha256 = getStringField(
-        launchArtifact,
-        'review_context_sha256',
-        'reviewContextSha256'
-    ).toLowerCase();
-    const routingEventSha256 = getStringField(
-        launchArtifact,
-        'routing_event_sha256',
-        'routingEventSha256'
-    ).toLowerCase();
-    const reviewerPromptSha256 = getStringField(
-        launchArtifact,
-        'reviewer_prompt_sha256',
-        'reviewerPromptSha256'
-    ).toLowerCase();
-    const launchBindingSha256 = getStringField(
-        launchArtifact,
-        'launch_binding_sha256',
-        'launchBindingSha256'
-    ).toLowerCase();
-    const normalizedLaunchArtifactPath = normalizePath(path.resolve(launchArtifactPath));
-    if (
-        !normalizedTaskId
-        || !normalizedReviewType
-        || getStringField(launchArtifact, 'task_id', 'taskId') !== normalizedTaskId
-        || getStringField(launchArtifact, 'review_type', 'reviewType').toLowerCase() !== normalizedReviewType
-        || !attemptId
-        || reviewerExecutionMode !== 'delegated_subagent'
-        || !reviewerIdentity
-        || !launchBindingReviewerIdentity
-        || !/^[0-9a-f]{64}$/.test(reviewContextSha256)
-        || !/^[0-9a-f]{64}$/.test(routingEventSha256)
-        || !/^[0-9a-f]{64}$/.test(reviewerPromptSha256)
-        || !/^[0-9a-f]{64}$/.test(launchBindingSha256)
-        || buildReviewerLaunchBindingSha256({
-            taskId: normalizedTaskId,
-            reviewType: normalizedReviewType,
-            reviewerExecutionMode,
-            reviewerIdentity: launchBindingReviewerIdentity,
-            reviewContextSha256,
-            routingEventSha256,
-            reviewerPromptSha256
-        }) !== launchBindingSha256
-        || !/^[0-9a-f]{64}$/.test(preparedEventSha256)
-        || !Number.isInteger(preparedTaskSequence)
-        || preparedTaskSequence <= 0
-        || !fs.existsSync(timelinePath)
-        || !inspectTaskEventFile(timelinePath, normalizedTaskId).status.startsWith('PASS')
-    ) {
-        return false;
-    }
-
-    const events = fs.readFileSync(timelinePath, 'utf8')
-        .split('\n')
-        .filter((line) => line.trim().length > 0)
-        .flatMap((line) => {
-            try {
-                const event = JSON.parse(line) as Record<string, unknown>;
-                return [event];
-            } catch {
-                return [];
-            }
-        });
-    const preparedEvent = events.find((event) => {
-        const details = isPlainRecord(event.details) ? event.details : {};
-        const integrity = isPlainRecord(event.integrity) ? event.integrity : {};
-        return String(event.event_type || '').trim() === 'REVIEWER_LAUNCH_PREPARED'
-            && String(event.task_id || '').trim() === normalizedTaskId
-            && String(event.outcome || '').trim() === 'INFO'
-            && String(event.actor || '').trim() === 'orchestrator'
-            && String(details.task_id || '').trim() === normalizedTaskId
-            && String(details.review_type || '').trim().toLowerCase() === normalizedReviewType
-            && String(details.reviewer_execution_mode || '').trim() === reviewerExecutionMode
-            && String(details.reviewer_identity || '').trim() === launchBindingReviewerIdentity
-            && String(details.review_context_sha256 || '').trim().toLowerCase() === reviewContextSha256
-            && String(details.routing_event_sha256 || '').trim().toLowerCase() === routingEventSha256
-            && String(details.reviewer_prompt_sha256 || '').trim().toLowerCase() === reviewerPromptSha256
-            && String(details.launch_binding_sha256 || '').trim().toLowerCase() === launchBindingSha256
-            && normalizePath(String(details.reviewer_launch_artifact_path || '').trim()) === normalizedLaunchArtifactPath
-            && String(details.reviewer_launch_attempt_id || '').trim().toLowerCase() === attemptId
-            && Number(integrity.task_sequence) === preparedTaskSequence
-            && String(integrity.event_sha256 || '').trim().toLowerCase() === preparedEventSha256;
-    });
-    if (!preparedEvent) {
-        return false;
-    }
-    const latestRestartSequence = events.reduce((latestSequence, event) => {
-        if (!isAuthenticatedReviewRestartBoundary(
-            event,
-            normalizedTaskId,
-            normalizedReviewType,
-            preparedTaskSequence
-        )) {
-            return latestSequence;
-        }
-        const integrity = isPlainRecord(event.integrity) ? event.integrity : {};
-        return Math.max(latestSequence, Number(integrity.task_sequence) || 0);
-    }, 0);
-    if (latestRestartSequence <= preparedTaskSequence) {
-        return false;
-    }
-    const hasCurrentPreparedAttempt = events.some((event) => {
-        const details = isPlainRecord(event.details) ? event.details : {};
-        const integrity = isPlainRecord(event.integrity) ? event.integrity : {};
-        return String(event.event_type || '').trim() === 'REVIEWER_LAUNCH_PREPARED'
-            && String(event.task_id || '').trim() === normalizedTaskId
-            && String(event.outcome || '').trim() === 'INFO'
-            && String(event.actor || '').trim() === 'orchestrator'
-            && String(details.task_id || '').trim() === normalizedTaskId
-            && String(details.review_type || '').trim().toLowerCase() === normalizedReviewType
-            && Number(integrity.task_sequence) > latestRestartSequence;
-    });
-    if (hasCurrentPreparedAttempt) return false;
-    onAuthenticatedSupersession?.(preparedEvent.details as Record<string, unknown>);
-    return true;
-}
-
-export function isCompletedReviewerLaunchAttemptConsumed(
-    timelineEvents: ReviewDependencyTimelineEvent[],
-    launchArtifact: Record<string, unknown>
-): boolean {
-    const attemptId = getStringField(
-        launchArtifact,
-        'reviewer_launch_attempt_id',
-        'reviewerLaunchAttemptId'
-    ).toLowerCase();
-    const reviewType = getStringField(launchArtifact, 'review_type', 'reviewType').toLowerCase();
-    const reviewerIdentity = getStringField(
-        launchArtifact,
-        'reviewer_identity',
-        'reviewerIdentity'
-    );
-    const reviewContextSha256 = getStringField(
-        launchArtifact,
-        'review_context_sha256',
-        'reviewContextSha256'
-    ).toLowerCase();
-    if (!attemptId || !reviewType || !reviewerIdentity || !reviewContextSha256) {
-        return false;
-    }
-
-    const completionEvent = timelineEvents.find((event) => {
-        if (event.event_type !== 'REVIEWER_LAUNCH_COMPLETED' || !event.details) {
-            return false;
-        }
-        return getStringField(
-            event.details,
-            'reviewer_launch_attempt_id',
-            'reviewerLaunchAttemptId'
-        ).toLowerCase() === attemptId
-            && getStringField(event.details, 'review_type', 'reviewType').toLowerCase() === reviewType
-            && getStringField(event.details, 'reviewer_identity', 'reviewerIdentity') === reviewerIdentity
-            && getStringField(
-                event.details,
-                'review_context_sha256',
-                'reviewContextSha256'
-            ).toLowerCase() === reviewContextSha256;
-    });
-    if (!completionEvent) {
-        return false;
-    }
-
-    return timelineEvents.some((event) => {
-        if (
-            event.sequence <= completionEvent.sequence
-            || event.event_type !== 'REVIEW_RECORDED'
-            || !event.details
-        ) {
-            return false;
-        }
-        return getStringField(event.details, 'review_type', 'reviewType').toLowerCase() === reviewType
-            && getStringField(event.details, 'reviewer_identity', 'reviewerIdentity') === reviewerIdentity
-            && getStringField(
-                event.details,
-                'review_context_sha256',
-                'reviewContextSha256'
-            ).toLowerCase() === reviewContextSha256;
-    });
-}
+export {
+    getLaunchAttemptStanding,
+    isCompletedReviewerLaunchAttemptConsumed,
+    isReviewerLaunchAttemptSupersededByAuthenticatedRestart,
+    type LaunchAttemptStanding
+} from './reviewer-launch-attempt-standing';
 
 export interface ReviewerHandoffBindings {
     rolePromptPath: string | null;
@@ -276,8 +49,6 @@ export interface ReviewerLaunchPromptOptions {
     executionProvider?: string | null;
     taskId?: string | null;
     reviewType: string;
-    reviewContextSha256?: string | null;
-    reviewTreeStateSha256?: string | null;
     rolePromptPath: string | null;
     rolePromptSha256: string | null;
     reviewerPromptPath: string;
@@ -288,18 +59,17 @@ export interface ReviewerLaunchPromptOptions {
     outputTemplateSha256: string;
     evidenceManifestPath: string;
     evidenceManifestSha256: string;
+    reviewContextPath: string;
     reviewOutputPath: string;
-    reviewExecutionBindings?: ReviewExecutionRuntimeBindings | null;
+    reportTemplateJson: string;
 }
 
 export function buildReviewerCompletenessCheckNotice(executionProvider: unknown): string {
-    const checkingProvider = normalizeProviderId(executionProvider) === 'Claude'
-        ? 'ChatGPT Codex'
-        : 'Claude';
-    return `The completeness of your review will be checked by ${checkingProvider}.`;
+    void executionProvider;
+    return 'Garda checks the completeness of your review.';
 }
 
-export interface ReviewerLaunchInputHandoffArtifactOptions extends ReviewerLaunchPromptOptions {
+export interface ReviewerLaunchInputHandoffArtifactOptions extends Omit<ReviewerLaunchPromptOptions, 'executionProvider' | 'reportTemplateJson'> {
     taskId: string;
     reviewerLaunchAttemptId: string;
     reviewerExecutionMode: 'delegated_subagent';
@@ -312,6 +82,7 @@ export interface ReviewerLaunchInputHandoffArtifactOptions extends ReviewerLaunc
     reviewOutputAttemptSha256: string;
     reviewTreeStateSha256: string | null;
     reviewExecutionBindings: ReviewExecutionRuntimeBindings;
+    copyPasteReviewerLaunchPrompt: string;
     copyPasteReviewerLaunchPromptSha256: string;
     preparedLaunchEventSha256: string;
     preparedLaunchEventTaskSequence: number | null;
@@ -521,15 +292,33 @@ export function resolveReviewerDraftOutputPath(
 }
 
 export function buildCopyPasteReviewerLaunchPrompt(options: ReviewerLaunchPromptOptions): string {
+    // Both self-check modes must open the review context this launch is bound to,
+    // including a context built with a non-default output path.
+    const selfCheck = buildReviewerSelfCheckCommand(buildReviewerHandoffCliPrefix(options.repoRoot), options.taskId || '<task-id>',
+        options.reviewType, toRepoRelativeCommandPath(options.repoRoot, options.reviewContextPath));
+    // Text that is identical for every task, lane and provider comes first, so a provider's prompt cache can reuse it
+    // across reviewer launches; the launch-specific lane, provider, paths, hashes, template and commands follow it,
+    // and the fixed terminal contract stays last.
     const lines = [
-        `You are the delegated ${options.reviewType} reviewer for this Garda task.`,
-        buildReviewerCompletenessCheckNotice(options.executionProvider),
-        `Repository: ${options.repoRoot}`,
-        ...[compactGuidance(options.repoRoot, options.taskId || '', true)].filter(Boolean),
         'Reviewer-only boundary: you are not the main orchestrating agent for TASK.md.',
         'Do not run Garda workflow gates or record results. The required read-only record-review-result --check-only command below is the sole exception.',
         'Do not launch another reviewer or subagent, and do not modify reviewer launch/control artifacts, task events, preflight artifacts, review context artifacts, receipts, TASK.md, or project memory.',
-        'Only read the artifacts named in this handoff and write the completed review JSON to the single ReviewOutputPath when file writing is available.'
+        'Only read the artifacts named in this handoff and write the completed review JSON to the single ReviewOutputPath when file writing is available.',
+        'Read every handoff file as UTF-8; the files have no byte order mark. Damaged letters mean a wrong read, not a wrong file. '
+            + 'In Windows PowerShell use: [Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Content -Raw -Encoding UTF8 -LiteralPath "<file>"',
+        'Copy the generated review_execution object and coverage_ledger.coverage_contract_sha256 exactly. Fill every coverage entry with actual evidence and remove instructional examples from reviewer_notes.',
+        'Look up each obligation ID in the review context for its criteria and evidence requirements.',
+        'Do not replace the required JSON object with a summary sentence.',
+        // The full findings rules are carried by the hash-bound prompt and output templates.
+        // A bound role prompt also carries the exhaustive-review rules for the actual coverage contract, and the
+        // prompt template or role prompt carries the focused self-check rules, so they repeat here only without one.
+        ...(options.rolePromptPath
+            ? []
+            : [...buildExhaustiveReviewContractLines(), ...buildReviewerFocusedSelfValidationContractLines()]),
+        `You are the delegated ${options.reviewType} reviewer for this Garda task.`,
+        buildReviewerCompletenessCheckNotice(options.executionProvider),
+        `Repository: ${options.repoRoot}`,
+        ...[compactGuidance(options.repoRoot, options.taskId || '', true)].filter(Boolean)
     ];
     if (options.rolePromptPath) {
         lines.push(`First open and read RolePromptPath: ${options.rolePromptPath}`);
@@ -548,29 +337,25 @@ export function buildCopyPasteReviewerLaunchPrompt(options: ReviewerLaunchPrompt
         `EvidenceManifestSha256: ${options.evidenceManifestSha256}`,
         `Fill OutputTemplatePath exactly, preserving the required JSON object shape: ${options.outputTemplatePath}`,
         `OutputTemplateSha256: ${options.outputTemplateSha256}`,
-        'Required JSON fields: schema_version, task_id, review_type, review_context_sha256, tree_state_sha256, validation_notes, coverage_ledger, review_execution, findings, residual_risks, reviewer_notes.',
-        `Required JSON binding values: task_id=${options.taskId || '<task-id>'}; review_type=${options.reviewType}; review_context_sha256=${options.reviewContextSha256 || '<review-context-sha256>'}; tree_state_sha256=${options.reviewTreeStateSha256 || '<tree-state-sha256>'}.`,
-        ...(options.reviewExecutionBindings
-            ? [`Required review execution binding: mode=${options.reviewExecutionBindings.review_execution_mode}; contract_sha256=${options.reviewExecutionBindings.review_execution_contract_sha256}; full_scope_sha256=${options.reviewExecutionBindings.review_execution_full_scope_sha256}; complete_scope_lineage_sha256=${options.reviewExecutionBindings.review_execution_complete_scope_lineage_sha256}; finding_reconciliation_sha256=${options.reviewExecutionBindings.review_execution_finding_reconciliation_sha256}.`]
-            : []),
-        'Active finding object fields: id, title, description, evidence[{location, observation}], coverage_obligation_ids. Put each active finding object in exactly one severity array: findings.critical, findings.high, findings.medium, or findings.low.',
-        'Return exactly one JSON object; do not wrap it in Markdown fences and do not append prose outside the JSON object.',
-        'Do not include review verdict, PASS/FAIL, status, downstream disposition, profile strictness, or remediation policy fields.',
-        ...buildExhaustiveReviewContractLines(),
-        ...buildReviewerFocusedSelfValidationContractLines(),
-        `Write the draft review JSON to ReviewOutputPath: ${options.reviewOutputPath}`,
-        `Required last step, from the repository root: ${buildReviewerHandoffCliPrefix(options.repoRoot)} gate record-review-result --check-only --task-id ${quoteRecordReviewResultCommandValue(options.taskId || '<task-id>')} --review-type ${quoteRecordReviewResultCommandValue(options.reviewType)} --review-output-path ${quoteRecordReviewResultCommandValue(toRepoRelativeCommandPath(options.repoRoot, options.reviewOutputPath))} --repo-root "."`,
+        'Required review JSON template:',
+        '```json',
+        options.reportTemplateJson.trimEnd(),
+        '```',
+        REVIEWER_CALLER_CHECK_CORRECTION_LINE,
+        'Use the applicable check below only if you can run commands and supply the draft.',
+        `Write the draft review JSON to ReviewOutputPath when writable: ${options.reviewOutputPath}`,
+        `Required last step, from the repository root: ${selfCheck} --review-output-path ${quoteRecordReviewResultCommandValue(toRepoRelativeCommandPath(options.repoRoot, options.reviewOutputPath))} --repo-root "."`,
+        `Required last step if ReviewOutputPath is not writable: pipe the complete draft JSON to stdin of this command from the repository root: ${selfCheck} --review-output-stdin --repo-root "."`,
         'This check is read-only. Fix every diagnostic and rerun it until it passes; only then return the same JSON object. It does not record the review.',
-        'Do not replace the required JSON object with a summary sentence.',
+        // The terminal contract stays the last instruction the reviewer reads.
         ...buildReviewerTerminalContractLines()
     );
-    return lines.join('\n');
+    return redactSecretText(lines.join('\n'));
 }
 
 export function buildReviewerLaunchInputHandoffArtifact(
     options: ReviewerLaunchInputHandoffArtifactOptions
 ): Record<string, unknown> {
-    const copyPasteReviewerLaunchPrompt = buildCopyPasteReviewerLaunchPrompt(options);
     return {
         reviewer_handoff_contract: `You are the delegated ${options.reviewType} reviewer for this Garda task.`,
         schema_version: 1,
@@ -608,7 +393,7 @@ export function buildReviewerLaunchInputHandoffArtifact(
         review_output_attempt_sha256: options.reviewOutputAttemptSha256,
         review_tree_state_sha256: options.reviewTreeStateSha256,
         ...options.reviewExecutionBindings,
-        copy_paste_reviewer_launch_prompt: copyPasteReviewerLaunchPrompt,
+        copy_paste_reviewer_launch_prompt: options.copyPasteReviewerLaunchPrompt,
         copy_paste_reviewer_launch_prompt_sha256: options.copyPasteReviewerLaunchPromptSha256,
         reviewer_only_instructions: [
             ...[compactGuidance(options.repoRoot, options.taskId || '', true)].filter(Boolean),
@@ -618,19 +403,15 @@ export function buildReviewerLaunchInputHandoffArtifact(
             'Do not run Garda workflow gates or record results. The required read-only record-review-result --check-only command in the launch prompt is the sole exception.',
             'Do not modify reviewer launch/control artifacts, task events, preflight artifacts, review context artifacts, receipts, TASK.md, or project memory.',
             'Only read the artifacts named in this handoff.',
-            ...buildReviewerFocusedSelfValidationContractLines().map((line) => line.replace(/^- /u, '')),
-            'Write the completed review report to review_output_path, run the required read-only self-check from the launch prompt, and return the same JSON only after the check passes.',
+            ...(options.rolePromptPath
+                ? []
+                : buildReviewerFocusedSelfValidationContractLines().map((line) => line.replace(/^- /u, ''))),
+            REVIEWER_CALLER_CHECK_CORRECTION_LINE,
+            'If commands and the required input are available: Run the required read-only self-check from the launch prompt using review_output_path when writable or stdin otherwise. Fix every diagnostic and return the same JSON only after the check passes.',
             ...buildReviewerTerminalContractLines().map((line) => line.replace(/^- /u, ''))
         ],
         local_trust_boundary: options.localTrustBoundary
     };
-}
-
-export function printCopyPasteReviewerLaunchPrompt(prompt: string): void {
-    console.log('CopyPasteReviewerLaunchPrompt:');
-    for (const line of prompt.split('\n')) {
-        console.log(`  ${line}`);
-    }
 }
 
 export function resolveReviewerHandoffBindings(options: {
@@ -689,12 +470,10 @@ export function resolveProviderLaunchMetadata(runtimeIdentity: ReturnType<typeof
     launchTool: string;
     launchInstruction: string;
 } {
-    const provider = runtimeIdentity.execution_provider || runtimeIdentity.canonical_source_of_truth || null;
-    const providerEntry = provider ? getProviderEntryById(provider) : null;
+    const provider = runtimeIdentity.execution_provider || null;
     return {
         provider,
-        launchTool: providerEntry?.reviewerLaunchLabel || provider || 'delegated_subagent',
-        launchInstruction: providerEntry?.delegatedReviewerLaunchInstruction
-            || 'launch a clean-context reviewer sub-agent with isolated context.'
+        launchTool: provider || 'delegated_subagent',
+        launchInstruction: 'Launch a fresh reviewer with isolated context using your own subagent tool. Stop only when no reviewer can be started at all.'
     };
 }

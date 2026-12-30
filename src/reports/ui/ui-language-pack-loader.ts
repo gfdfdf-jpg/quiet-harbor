@@ -140,19 +140,3 @@ export function loadImportedUiLanguagePacks(englishTextKeys: readonly string[]):
 
     return Object.freeze(packs);
 }
-
-export function copyUiLanguagePacksToBuildOutput(repoRoot: string, buildRoot: string): void {
-    const sourceDirectory = path.join(repoRoot, 'src', 'reports', 'ui', 'lang-packs');
-    const destinationDirectory = path.join(buildRoot, 'src', 'reports', 'ui', 'lang-packs');
-    if (!fs.existsSync(sourceDirectory)) {
-        throw new Error(`Missing UI language packs source directory: ${sourceDirectory}`);
-    }
-
-    fs.mkdirSync(destinationDirectory, { recursive: true });
-    for (const fileName of fs.readdirSync(sourceDirectory)) {
-        if (!PACK_FILE_PATTERN.test(fileName)) {
-            continue;
-        }
-        fs.copyFileSync(path.join(sourceDirectory, fileName), path.join(destinationDirectory, fileName));
-    }
-}

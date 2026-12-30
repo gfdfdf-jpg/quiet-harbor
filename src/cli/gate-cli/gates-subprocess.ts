@@ -4,11 +4,9 @@ import {
     EXIT_GENERAL_FAILURE
 } from '../exit-codes';
 import {
-    buildWindowsBatchCommandLine,
     createOutputCapture,
     spawnShellCommand,
     spawnStreamed,
-    spawnSyncWithTimeout,
     type SpawnedProcessInfo
 } from '../../core/subprocess';
 import { assertDependentValidationChainReady } from '../../core/dependent-validation-chains';
@@ -28,6 +26,7 @@ export interface ExecuteCommandOptions {
     timeoutMs?: number;
     signal?: AbortSignal | null;
     onSpawn?: (child: SpawnedProcessInfo) => void;
+    onExit?: (startedAt: string, completedAt: string) => void;
 }
 
 export interface CommandExecutionFacts {
@@ -112,7 +111,7 @@ function findExecutableCandidate(candidatePath: string, extensions: string[]): s
 export function formatMissingExecutableMessage(executable: string): string {
     return `${executable} is required but was not found in PATH. Install or expose the toolchain that provides `
         + `'${executable}' to this shell, or configure a project command that is available here `
-        + '(garda workflow set --compile-gate-command or --full-suite-command, or a project validation recipe).';
+        + '(garda workflow set --compile-gate-command or --task-test-command, or a project validation recipe).';
 }
 
 export function resolveExecutablePath(executableName: unknown, cwd?: string, envPath?: string): string {
@@ -176,14 +175,16 @@ async function executeCommandSegmentAsync(tokens: string[], options: ExecuteComm
             env,
             timeoutMs,
             signal: options.signal ?? undefined,
-            onSpawn: deferredSpawnObserver(options.onSpawn)
+            onSpawn: deferredSpawnObserver(options.onSpawn),
+            onExit: options.onExit
         })
         : await spawnStreamed(executablePath, args, {
             cwd,
             env,
             timeoutMs,
             signal: options.signal ?? undefined,
-            onSpawn: deferredSpawnObserver(options.onSpawn)
+            onSpawn: deferredSpawnObserver(options.onSpawn),
+            onExit: options.onExit
         });
 
     const facts: CommandExecutionFacts = {
@@ -230,62 +231,6 @@ async function executeCommandSegmentAsync(tokens: string[], options: ExecuteComm
         ]),
         timedOut: false,
         cancelled: false
-    };
-}
-
-function executeCommandSegment(tokens: string[], options: ExecuteCommandOptions): SyncCommandExecutionResult {
-    const cwd = options.cwd || process.cwd();
-    assertDependentValidationChainReady(tokens, cwd);
-
-    const executablePath = resolveExecutablePath(tokens[0], cwd, options.envPath);
-    const args = tokens.slice(1);
-    const timeoutMs = typeof options.timeoutMs === 'number' ? options.timeoutMs : DEFAULT_SUBPROCESS_TIMEOUT_MS;
-    const env = buildSubprocessEnv(options.env);
-
-    const result = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(executablePath)
-        ? spawnSyncWithTimeout(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', buildWindowsBatchCommandLine(executablePath, args)], {
-            cwd,
-            env,
-            windowsHide: true,
-            windowsVerbatimArguments: true,
-            encoding: 'utf8',
-            stdio: ['ignore', 'pipe', 'pipe'],
-            timeoutMs
-        })
-        : spawnSyncWithTimeout(executablePath, args, {
-            cwd,
-            env,
-            windowsHide: true,
-            encoding: 'utf8',
-            stdio: ['ignore', 'pipe', 'pipe'],
-            timeoutMs
-        });
-
-    const outputLines = redactOutputLines([
-        ...splitOutputLines(result.stdout),
-        ...splitOutputLines(result.stderr)
-    ]);
-
-    if (result.timedOut) {
-        return {
-            exitCode: EXIT_GENERAL_FAILURE,
-            outputLines: [...outputLines, `Process timed out after ${timeoutMs} ms.`],
-            timedOut: true
-        };
-    }
-
-    if (result.error) {
-        const errorCode = 'code' in result.error ? (result.error as NodeJS.ErrnoException).code : undefined;
-        if (errorCode === 'ENOENT') {
-            throw new Error(formatMissingExecutableMessage(tokens[0]));
-        }
-        throw result.error;
-    }
-
-    return {
-        exitCode: result.status == null ? EXIT_GENERAL_FAILURE : result.status,
-        outputLines,
-        timedOut: false
     };
 }
 
@@ -406,24 +351,4 @@ export async function executeCommandAsync(
         if (result.exitCode !== 0 || result.timedOut || result.cancelled) return finish(result);
     }
     return finish({ exitCode: 0, outputLines: [], timedOut: false, cancelled: false });
-}
-
-export function executeCommand(commandText: string, options: ExecuteCommandOptions = {}): SyncCommandExecutionResult {
-    const commands = parseCommandChain(commandText);
-    const timeoutMs = typeof options.timeoutMs === 'number' ? options.timeoutMs : DEFAULT_SUBPROCESS_TIMEOUT_MS;
-    const deadline = commandChainDeadline(timeoutMs);
-    const output = createOutputCapture(COMMAND_CHAIN_OUTPUT_MAX_BYTES);
-    for (const tokens of commands) {
-        const interruption = getCommandChainInterruption(options, deadline, timeoutMs, output);
-        if (interruption) {
-            return { exitCode: interruption.exitCode, outputLines: interruption.outputLines, timedOut: interruption.timedOut };
-        }
-        const result = executeCommandSegment(tokens, {
-            ...options,
-            timeoutMs: remainingChainTimeout(deadline)
-        });
-        appendCommandChainOutput(output, result, timeoutMs);
-        if (result.exitCode !== 0 || result.timedOut) return { ...result, outputLines: finishCommandChainOutput(output) };
-    }
-    return { exitCode: 0, outputLines: finishCommandChainOutput(output), timedOut: false };
 }

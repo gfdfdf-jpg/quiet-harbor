@@ -201,6 +201,15 @@ function getReviewCycleValidationVerdictFromReceipt(options: {
     };
 }
 
+/** The findings-disposition verdict the result gate signed into REVIEW_RECORDED, or null when absent. */
+export function getSignedDispositionFailure(details: Record<string, unknown> | null): boolean | null {
+    const disposition = details?.review_findings_disposition;
+    const verdict = disposition && typeof disposition === 'object' && !Array.isArray(disposition)
+        ? String((disposition as Record<string, unknown>).verdict || '') : '';
+    if (verdict === 'fail_for_fix_now') return true;
+    return verdict === 'pass_no_findings' || verdict === 'pass_with_follow_up_or_ignored_findings' ? false : null;
+}
+
 type HistorySnapshotKind = 'report' | 'receipt' | 'findings_validation';
 interface LostHistorySnapshot { kind: HistorySnapshotKind; sha256: string; observed_sha256: string | null; }
 export interface RecordedHistoryLoss {
@@ -359,6 +368,38 @@ function recoveredHistoryLoss(options: {
     return false;
 }
 
+/**
+ * An earlier result does not count for the present code once the lane's latest result passes with complete evidence.
+ * The signed event keeps its verdict and hashes, so its lost files are reported and no review repeats.
+ * A DELTA result that still needs the earlier files is refused by its own coverage and execution checks.
+ */
+function isLostSupersededResult(options: {
+    reviewsRoot: string; taskId: string; lane: string; details: Record<string, unknown>; event: { integrity?: unknown };
+    latestPassed: () => boolean;
+}): boolean {
+    const integrity = options.event.integrity as Record<string, unknown> | undefined;
+    if (!normalizeReviewCycleSha256(integrity?.event_sha256) || getSignedDispositionFailure(options.details) === null) return false;
+    const { commitments, lost } = readLostSnapshotFiles(options);
+    return !commitments.includes(null) && lost.length > 0 && options.latestPassed();
+}
+
+function readLostSnapshotFiles(options: { reviewsRoot: string; taskId: string; lane: string; details: Record<string, unknown> }) {
+    const kinds: HistorySnapshotKind[] = ['report', 'receipt', 'findings_validation'];
+    const commitments = kinds.map(kind => snapshotCommitment(options.reviewsRoot, options.taskId, options.lane, options.details, kind));
+    const lost = commitments.flatMap(commitment =>
+        commitment && observeSnapshot(commitment.file)?.sha256 !== commitment.sha256 ? [path.basename(commitment.file)] : []);
+    return { commitments, lost };
+}
+
+/** Names an accepted loss for the closeout report; the verdict is the one its signed event holds. */
+function describeAcceptedLoss(options: Parameters<typeof readLostSnapshotFiles>[0] & { event: { integrity?: unknown } }): string {
+    const failed = getSignedDispositionFailure(options.details);
+    const verdict = failed === null ? 'has no readable verdict' : failed ? 'FAILED' : 'passed';
+    return `An earlier '${options.lane}' review that ${verdict} (event `
+        + `${(options.event.integrity as Record<string, unknown> | undefined)?.event_sha256}) lost its stored files: `
+        + `${readLostSnapshotFiles(options).lost.join(', ')}. A later passing '${options.lane}' review replaced it.`;
+}
+
 /** Full-history enforcement for explicit audit/completion, independent of guard policy or verdict. */
 export function getReviewHistoryIntegrityViolations(options: {
     repoRoot: string;
@@ -366,6 +407,8 @@ export function getReviewHistoryIntegrityViolations(options: {
     taskId: string;
     timelineEvents: readonly { event_type?: unknown; actor?: unknown; outcome?: unknown; details?: unknown; integrity?: unknown }[];
     includeSuperseded?: boolean;
+    /** Receives each accepted loss of an earlier result, for the closeout report. */
+    onSupersededLoss?: (loss: string) => void;
 }): string[] {
     return withReviewArtifactReadBarrier(options.reviewsRoot, () => {
         const artifactIndex = createReviewAttemptArtifactIndex(options.reviewsRoot, options.taskId);
@@ -381,6 +424,15 @@ export function getReviewHistoryIntegrityViolations(options: {
         for (const [sequence, event] of options.timelineEvents.entries()) {
             if (event.event_type === 'REVIEW_RECORDED') latestRecordedSequenceByLane.set(laneOf(recordDetails(event)), sequence);
         }
+        const latestResultPassed = (lane: string): boolean => {
+            const latest = options.timelineEvents[latestRecordedSequenceByLane.get(lane)!];
+            const readOptions = { artifactIndex, repoRoot: options.repoRoot, taskId: options.taskId, reviewType: lane,
+                details: recordDetails(latest) };
+            const digest = normalizeReviewCycleSha256(readOptions.details?.review_artifact_snapshot_sha256);
+            return latest.actor === 'gate' && latest.outcome === 'PASS' && digest !== null
+                && !resolveValidatedReviewCycleArtifactForVerdict(readOptions).invalidSnapshot
+                && getReviewCycleValidationArtifactVerdict({ ...readOptions, reviewArtifactSha256: digest })?.failed === false;
+        };
         for (const [sequence, event] of options.timelineEvents.entries()) {
             countNextStepWork('visit:review_history_integrity_event');
             if (event.event_type !== 'REVIEW_RECORDED') continue;
@@ -408,9 +460,12 @@ export function getReviewHistoryIntegrityViolations(options: {
             }
             if (invalid && options.includeSuperseded && details) {
                 try {
-                    invalid = !recoveredHistoryLoss({ repoRoot: options.repoRoot, reviewsRoot: options.reviewsRoot,
-                        taskId: options.taskId, lane: reviewType, details, event, sequence,
-                        events: options.timelineEvents, artifactIndex });
+                    const loss = { reviewsRoot: options.reviewsRoot, taskId: options.taskId, lane: reviewType, details, event };
+                    invalid = !recoveredHistoryLoss({ ...loss, repoRoot: options.repoRoot, sequence,
+                        events: options.timelineEvents, artifactIndex })
+                        && !(latestRecordedSequenceByLane.get(reviewType)! > sequence
+                            && isLostSupersededResult({ ...loss, latestPassed: () => latestResultPassed(reviewType) }));
+                    if (!invalid) options.onSupersededLoss?.(describeAcceptedLoss(loss));
                 } catch { invalid = true; }
             }
             if (invalid) violations.push(

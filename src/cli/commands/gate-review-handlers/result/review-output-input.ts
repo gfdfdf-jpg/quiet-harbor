@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { CommandInputError } from '../../cli-parsing';
 import { DEFAULT_BUNDLE_NAME } from '../../../../core/constants';
 import { quoteCommandValue } from '../../../../core/command-quoting';
 import * as gateHelpers from '../../../../gates/shared/helpers';
@@ -29,7 +30,7 @@ function getCanonicalReviewOutputArtifactPath(reviewsRoot: string, taskId: strin
 
 export let readReviewOutputFromStdin = async (): Promise<string> => {
     if (!process.stdin || process.stdin.isTTY) {
-        throw new Error('ReviewOutputStdin requires piped stdin input.');
+        throw new CommandInputError('ReviewOutputStdin requires piped stdin input.');
     }
     process.stdin.setEncoding('utf8');
     let content = '';
@@ -52,7 +53,7 @@ export async function resolveReviewOutputInput(
     const rawReviewOutputPath = String(options.reviewOutputPath || '').trim();
     const hasReviewOutputPath = rawReviewOutputPath.length > 0;
     if (useReviewOutputStdin === hasReviewOutputPath) {
-        throw new Error(
+        throw new CommandInputError(
             "Review output requires exactly one input source. Provide either '--review-output-path' or '--review-output-stdin'."
         );
     }
@@ -74,7 +75,7 @@ export async function resolveReviewOutputInput(
         if (!reviewOutputStat?.isFile()) {
             const navigatorCommand = `node ${quoteCommandValue(normalizePath(path.join(repoRoot, DEFAULT_BUNDLE_NAME, 'bin/garda.js')))} `
                 + `next-step ${quoteCommandValue(taskId)} --repo-root ${quoteCommandValue(normalizePath(repoRoot))}`;
-            throw new Error(
+            throw new CommandInputError(
                 `Review output not found: ${normalizePath(resolvedReviewOutputPath)}. `
                 + 'Restore the original delegated review output artifact from its executing provider before retrying; do not fabricate or reconstruct it. '
                 + 'If a previous record-review-result already consumed this temporary output, inspect the existing authenticated task state instead of recording it again: '

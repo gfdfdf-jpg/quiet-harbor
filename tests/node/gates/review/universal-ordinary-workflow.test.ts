@@ -12,10 +12,17 @@ import { buildQualityChecklistAnswersTemplate } from '../../../../src/gates/qual
 import { runQualityChecklistCommand } from '../../../../src/cli/commands/gate-flows/quality-checklist/quality-checklist-flow';
 import { readQualityValidationPhaseAnalysis, readReviewContextTrustBoundaryAnalysis } from '../../../../src/gates/review-context/review-context-trust-boundary-analysis';
 import { buildDeclaredReviewCoverageContract } from '../../../../src/gates/review-context/review-context-coverage';
-import { getValidationTerminalViolations } from '../../../../src/gates/review/validation-terminal';
+import { getReviewOutputTerminalCaseViolations, getValidationTerminalViolations } from '../../../../src/gates/review/validation-terminal';
+import { findReviewGateStaleUpstreamRecovery } from '../../../../src/gates/next-step/next-step-review-evidence';
+import type { ReviewArtifactState } from '../../../../src/gates/next-step/next-step-review-artifact-readers';
 import { resolveValidationSemanticReviewLanes, type EffectiveReviewSnapshot } from '../../../../src/policy/effective-review-snapshot';
 import { handleWorkflow } from '../../../../src/cli/commands/workflow-command';
 import { executeValidationRecipe } from '../../../../src/gates/project-validation/execution';
+import { resolveDeclaredValidationDecisionRoute } from '../../../../src/gates/next-step/next-step-validation-routes';
+import { readQualityChecklistReadiness } from '../../../../src/gates/next-step/next-step-quality-checklist-readiness';
+import { readNextStepCommandExecution } from '../../../../src/gates/next-step/next-step-command-execution';
+import { readRecordedCaseInvocation } from '../../../../src/gates/next-step/next-step-test-first-routing';
+import { executeTaskCompositeOperation } from '../../../../src/cli/commands/task-composite/task-composite-actions';
 import { evaluateValidationAttempt } from '../../../../src/gates/project-validation/result-evaluation';
 import { readValidationReviewObligations } from '../../../../src/gates/review/validation-obligations';
 import { createTempRepo, initializeGitRepo, loadTaskEntryRulePack, runEnterTaskMode,
@@ -47,7 +54,8 @@ function matrix(source = SOURCE) {
             evidence_files: [`${source}#${CASE}`] }] }];
 }
 
-function fixture(source = SOURCE, body = 'class RootSuite { void rejectsEmptyPayment() {} }\n', profile = 'default', perFindingFollowUps = false) {
+function fixture(source = SOURCE, body = 'class RootSuite { void rejectsEmptyPayment() {} }\n', profile = 'default', perFindingFollowUps = false,
+    second?: { file: string; body: string }) {
     const repoRoot = createTempRepo(); seedTaskQueue(repoRoot, TASK, 'TODO', profile); seedInitAnswers(repoRoot);
     const configRoot = path.join(repoRoot, 'garda-agent-orchestrator/live/config');
     fs.mkdirSync(configRoot, { recursive: true });
@@ -66,11 +74,12 @@ function fixture(source = SOURCE, body = 'class RootSuite { void rejectsEmptyPay
         requestedDepth: 2, taskSummary: 'Ordinary project validation', provider: 'Codex' });
     assert.equal(entry.exitCode, 0, entry.outputLines.join('\n'));
     loadTaskEntryRulePack(repoRoot, TASK); runHandshakeForTask(repoRoot, TASK); runShellSmokeForTask(repoRoot, TASK);
+    if (second) fs.writeFileSync(path.join(repoRoot, second.file), second.body);
     fs.appendFileSync(path.join(repoRoot, source), '// Current classified source.\n');
     fs.appendFileSync(path.join(repoRoot, 'src/security/payment.ts'), 'export const changed = 1;\n');
     const preflightPath = path.join(repoRoot, `garda-agent-orchestrator/runtime/reviews/${TASK}-preflight.json`);
     const classified = runClassifyChangeCommand({ repoRoot, taskId: TASK, taskIntent: 'Ordinary project validation',
-        changedFiles: [source, 'src/security/payment.ts'], outputPath: preflightPath, emitMetrics: false });
+        changedFiles: [source, 'src/security/payment.ts', ...(second ? [second.file] : [])], outputPath: preflightPath, emitMetrics: false });
     assert.ok(fs.existsSync(preflightPath), classified.outputText);
     const bytes = fs.readFileSync(preflightPath);
     return { repoRoot, taskId: TASK, preflightPath, preflight: JSON.parse(bytes.toString('utf8')),
@@ -87,24 +96,34 @@ test('ordinary Java source binds without recipe declaration while execution rema
     assert.equal(observation.phases.semantic, 'PENDING_INDEPENDENT_REVIEW');
 });
 
-test('ordinary opaque command reaches per-case review and terminal closure without recipe opt-in', async t => {
+for (const grouped of [false, true]) test(grouped
+    ? 'two separate focused commands reach per-case review and terminal closure without chaining'
+    : 'ordinary opaque command reaches per-case review and terminal closure without recipe opt-in', async t => {
+    const other = 'src/security/price.mjs', price = 'rejectsInvalidPrice';
+    const second = { file: other, body: "import assert from 'node:assert/strict';\n"
+        + "assert.equal(process.argv.at(-1), 'rejectsInvalidPrice');\nconsole.log('rejectsInvalidPrice passed');\n" };
     const source = 'unfamiliar/RootSuite.case', quote = `<result case="${CASE}">passed</result>`;
     const f = fixture(source, "const assert = require('node:assert/strict');\n"
         + `assert.equal(process.argv.at(-1), ${JSON.stringify(CASE)});\n`
         + "assert.throws(() => { throw new Error('empty payment'); }, /empty payment/);\n"
-        + `console.log(${JSON.stringify(quote)});\n`);
+        + `console.log(${JSON.stringify(quote)});\n`, 'default', false, grouped ? second : undefined);
+    const boundaries = matrix(source);
+    if (grouped) boundaries[0].negative_paths[0].evidence_files.push(other + '#' + price);
     t.after(() => removeTempRepoWithRetry(f.repoRoot));
     const publish = () => {
         const answers = buildQualityChecklistAnswersTemplate(f).answers.map(answer => ({ ...answer,
             status: 'PASS', answer: 'Inspected current scope.', ...(answer.rule_id === TRUST_BOUNDARY_ANALYSIS_RULE_ID
-                ? { trust_boundary_matrix: matrix(source) } : {}) }));
+                ? { trust_boundary_matrix: boundaries } : {}) }));
         const result = runQualityChecklistCommand({ ...f, answersJson: JSON.stringify(answers), emitMetrics: false });
         assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
     };
     publish();
     assert.equal(readQualityValidationPhaseAnalysis(f).validation_phases?.execution, 'PENDING');
     assert.equal(readReviewContextTrustBoundaryAnalysis(f).status, 'invalid');
-    const execution = await runIntermediateCommandCommand({ ...f, commandSource: 'targeted-test',
+    const execution = grouped ? await runIntermediateCommandCommand({ ...f, groups: [
+        { command: 'node ' + source + ' --select ' + CASE, selected_cases: [{ source, case_id: CASE, selector: CASE }] },
+        { command: 'node ' + other + ' ' + price, selected_cases: [{ source: other, case_id: price, selector: price }] }
+    ] }) : await runIntermediateCommandCommand({ ...f, commandSource: 'targeted-test',
         command: `node ${source} --select ${CASE}` });
     assert.equal(execution.exitCode, 0, execution.outputLines.join('\n'));
     publish();
@@ -114,15 +133,19 @@ test('ordinary opaque command reaches per-case review and terminal closure witho
     const artifacts: Record<string, { content: string; receipt: unknown }> = {};
     for (const reviewType of lanes) {
         const projection = buildDeclaredReviewCoverageContract({ ...f, reviewType });
-        const target = projection.validationObligations?.[0]; assert.ok(target?.case_execution);
-        assert.equal(target.result_status, 'UNRESOLVED');
-        const resolution = { binding_sha256: validationDigest(target), execution_sha256: target.case_execution.record_sha256,
-            output_sha256: target.case_execution.output_sha256, outcome: 'PASSED', evidence_quote: quote,
-            reasoning: 'The genuine Node process executed the selected assertion and emitted this exact case result.' };
+        assert.equal(projection.validationObligations?.length, grouped ? 2 : 1);
+        const entries = projection.validationObligations!.map(target => {
+            assert.ok(target.case_execution);
+            assert.equal(target.result_status, 'UNRESOLVED');
+            return { obligation_id: 'VALIDATION-' + target.id.toUpperCase(), finding_ids: [], case_resolution: {
+                binding_sha256: validationDigest(target), execution_sha256: target.case_execution.record_sha256,
+                output_sha256: target.case_execution.output_sha256, outcome: 'PASSED',
+                evidence_quote: target.target_id === price ? price + ' passed' : quote,
+                reasoning: 'The genuine Node process executed the selected assertion and emitted this exact case result.' } };
+        });
         // In-memory terminal-validator inputs, not real delegated reviews or native acceptance receipts.
         const hash = projection.contract.contract_sha256;
-        artifacts[reviewType] = { content: JSON.stringify({ coverage_ledger: { coverage_contract_sha256: hash,
-            entries: [{ obligation_id: `VALIDATION-${target.id.toUpperCase()}`, finding_ids: [], case_resolution: resolution }] },
+        artifacts[reviewType] = { content: JSON.stringify({ coverage_ledger: { coverage_contract_sha256: hash, entries },
             residual_risks: [] }), receipt: { review_coverage: { status: 'PASS', contract_sha256: hash } } };
     }
     const options = { ...f, requiredReviews: Object.fromEntries(lanes.map(lane => [lane, true])), artifacts };
@@ -132,7 +155,7 @@ test('ordinary opaque command reaches per-case review and terminal closure witho
     report.coverage_ledger.entries[0].case_resolution.outcome = 'UNRESOLVED';
     unresolved[lanes[0]].content = JSON.stringify(report);
     assert.ok(getValidationTerminalViolations({ ...options, artifacts: unresolved }).some(item => item.includes('UNRESOLVED')));
-    assert.ok(getValidationTerminalViolations({ ...options, skipReviews: [lanes[0]] }).length > 0);
+    assert.ok(getValidationTerminalViolations({ ...options, requiredReviews: { ...options.requiredReviews, [lanes[0]]: false } }).length > 0);
     const sourcePath = path.join(f.repoRoot, source), originalSource = fs.readFileSync(sourcePath);
     fs.appendFileSync(sourcePath, '// changed after evidence\n');
     const changedSourceViolations = getValidationTerminalViolations(options);
@@ -144,6 +167,124 @@ test('ordinary opaque command reaches per-case review and terminal closure witho
         command: `node ${source} --select missing-case` });
     assert.equal(failed.exitCode, 1);
     assert.ok(getValidationTerminalViolations(options).length > 0, 'A newer failed command cannot retain the old green case.');
+});
+
+test('stale grouped execution recovers both commands through checklist readiness and composite dispatch', async t => {
+    const sources = ['unfamiliar/cart.cjs', 'unfamiliar/price.cjs'];
+    const body = `if (process.argv.includes('--fail')) process.exit(1);\nconsole.log('${CASE} passed');\n`;
+    const f = fixture(sources[0], body, 'default', false, { file: sources[1], body });
+    t.after(() => removeTempRepoWithRetry(f.repoRoot));
+    const groups = sources.map(source => ({ command: 'node ' + source + ' ' + CASE,
+        selected_cases: [{ source, case_id: CASE, selector: CASE }] }));
+    const execution = await runIntermediateCommandCommand({ ...f, groups });
+    assert.equal(execution.exitCode, 0, execution.outputLines.join('\n'));
+    const product = 'src/security/payment.ts';
+    fs.appendFileSync(path.join(f.repoRoot, product), 'export const revised = true;\n');
+    runClassifyChangeCommand({ repoRoot: f.repoRoot, taskId: TASK, taskIntent: 'Ordinary project validation',
+        changedFiles: [...sources, product], outputPath: f.preflightPath, emitMetrics: false });
+    const bytes = fs.readFileSync(f.preflightPath);
+    const options = { ...f, preflight: JSON.parse(bytes.toString()), preflightSha256: validationDigest(bytes),
+        workflowConfig: null, reviewsRoot: path.dirname(f.preflightPath) };
+    const boundaries = matrix(sources[0]);
+    boundaries[0].negative_paths[0].evidence_files.push(sources[1] + '#' + CASE);
+    const answers = buildQualityChecklistAnswersTemplate(options).answers.map(answer => ({ ...answer, status: 'PASS',
+        answer: 'Inspected updated project scope.', ...(answer.rule_id === TRUST_BOUNDARY_ANALYSIS_RULE_ID
+            ? { trust_boundary_matrix: boundaries } : {}) }));
+    const result = runQualityChecklistCommand({ ...options, answersJson: JSON.stringify(answers), emitMetrics: false });
+    assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
+    const readiness = readQualityChecklistReadiness(options);
+    assert.equal(readiness.validationRecovery?.kind, 'groups', readiness.validationRejection ?? readiness.reason);
+    const route = resolveDeclaredValidationDecisionRoute({ ...options, cliPrefix: 'garda', readiness });
+    const operation = readNextStepCommandExecution(route!.commands[0])!.operation!;
+    const retry = await executeTaskCompositeOperation(operation, { repoRoot: f.repoRoot, entryInputs: null });
+    assert.ok(retry.passed, retry.outputLines.join('\n'));
+    const current = inspectQualityValidationPhases({ ...options, matrixRequired: true, matrix: boundaries });
+    assert.deepEqual(current!.phases.obligations.map(item => item.execution), ['OBSERVED', 'OBSERVED']);
+    const failed = await runIntermediateCommandCommand({ repoRoot: f.repoRoot, taskId: TASK, preflightPath: f.preflightPath,
+        groups: [{ ...groups[1], command: groups[1].command + ' --fail' }] });
+    assert.notEqual(failed.exitCode, 0);
+    const mixed = inspectQualityValidationPhases({ ...options, matrixRequired: true, matrix: boundaries });
+    assert.deepEqual(mixed!.phases.obligations.map(item => item.execution), ['OBSERVED', 'REJECTED']);
+    const partial = readQualityChecklistReadiness(options);
+    const facts = partial.validationRejectionFacts;
+    assert.ok(facts?.source === 'phases', partial.reason);
+    assert.deepEqual(facts.cases, [{ source: sources[1], case_id: CASE }]);
+    const retryRoute = resolveDeclaredValidationDecisionRoute({ ...options, cliPrefix: 'garda', readiness: partial,
+        readRecordedInvocation: cases => readRecordedCaseInvocation(f.repoRoot, TASK, f.preflightPath, cases) });
+    assert.equal(retryRoute?.commands.length, 1);
+    assert.ok(retryRoute.commands[0].command.includes(sources[1]));
+    assert.ok(!retryRoute.commands[0].command.includes(sources[0]));
+});
+
+test('reviewer self-check, record and next-step close terminal case obligations with the gate check', async t => {
+    const source = 'unfamiliar/RootSuite.case', quote = `<result case="${CASE}">passed</result>`;
+    const f = fixture(source, `console.log(${JSON.stringify(quote)});\n`);
+    t.after(() => removeTempRepoWithRetry(f.repoRoot));
+    const execution = await runIntermediateCommandCommand({ ...f, commandSource: 'targeted-test',
+        command: `node ${source} --select ${CASE}` });
+    assert.equal(execution.exitCode, 0, execution.outputLines.join('\n'));
+    const answers = buildQualityChecklistAnswersTemplate(f).answers.map(answer => ({ ...answer,
+        status: 'PASS', answer: 'Inspected current scope.', ...(answer.rule_id === TRUST_BOUNDARY_ANALYSIS_RULE_ID
+            ? { trust_boundary_matrix: matrix(source) } : {}) }));
+    const published = runQualityChecklistCommand({ ...f, answersJson: JSON.stringify(answers), emitMetrics: false });
+    assert.equal(published.exitCode, 0, published.outputLines.join('\n'));
+    const [lane] = resolveValidationSemanticReviewLanes(f.preflight.effective_review_snapshot as EffectiveReviewSnapshot);
+    const projection = buildDeclaredReviewCoverageContract({ ...f, reviewType: lane });
+    const target = projection.validationObligations![0];
+    const hash = projection.contract.contract_sha256;
+    const report = (outcome: string, binding = target) => JSON.stringify({ coverage_ledger: { coverage_contract_sha256: hash,
+        entries: [{ obligation_id: `VALIDATION-${target.id.toUpperCase()}`, finding_ids: [], case_resolution: {
+            binding_sha256: validationDigest(binding), execution_sha256: binding.case_execution!.record_sha256,
+            output_sha256: binding.case_execution!.output_sha256, outcome, evidence_quote: quote,
+            reasoning: 'The genuine Node process emitted this exact case result.' } }] }, residual_risks: [] });
+    const selfCheck = (content: string, reviewType: string = lane, coverageContract = projection.contract) =>
+        getReviewOutputTerminalCaseViolations({ repoRoot: f.repoRoot, preflight: f.preflight, reviewType, coverageContract, content });
+    const gate = (content: string) => getValidationTerminalViolations({ ...f, requiredReviews: { [lane]: true },
+        artifacts: { [lane]: { content, receipt: { review_coverage: { status: 'PASS', contract_sha256: hash } } } } });
+    // The structural reader accepts UNRESOLVED; only the terminal check refuses it, with the gate's own message.
+    assert.deepEqual(getNativeCaseResolutionViolations({ repoRoot: f.repoRoot, obligations: [target],
+        entries: JSON.parse(report('UNRESOLVED')).coverage_ledger.entries }), []);
+    const refused = selfCheck(report('UNRESOLVED'));
+    assert.deepEqual(refused, [`VALIDATION-${target.id.toUpperCase()}: selected case remains UNRESOLVED; source coverage is not result closure.`]);
+    assert.deepEqual(gate(report('UNRESOLVED')), refused, 'Self-check and the gate refuse with one message.');
+    assert.deepEqual(selfCheck(report('PASSED')), []);
+    assert.deepEqual(gate(report('PASSED')), []);
+    // A byte order mark changes neither check, and an unreadable report is refused instead of skipped.
+    for (const outcome of ['UNRESOLVED', 'PASSED']) {
+        assert.deepEqual(selfCheck('\uFEFF' + report(outcome)), selfCheck(report(outcome)));
+        assert.deepEqual(gate('\uFEFF' + report(outcome)), gate(report(outcome)));
+    }
+    assert.match(selfCheck('{"coverage_ledger":').join(), /report is unreadable/u);
+    // A lane that is not the frozen terminal lane keeps accepting UNRESOLVED, exactly as the gates do for it.
+    const otherLane = ['test', 'code', 'security'].find(item => item !== lane)!;
+    assert.deepEqual(selfCheck(report('UNRESOLVED'), otherLane), []);
+    // Expected-red cases are closed with the expected-red semantics, never with the GREEN rule.
+    const red = structuredClone(projection.contract);
+    const redBinding = red.obligations.find(item => item.validation_binding)!.validation_binding!;
+    redBinding.case_execution!.expected_failure = true;
+    const redRefusal = selfCheck(report('UNRESOLVED', redBinding), lane, red);
+    assert.ok(redRefusal.some(item => item.endsWith(': UNRESOLVED/UNKNOWN is not a resolved assertion result.')), redRefusal.join('\n'));
+    assert.ok(!redRefusal.some(item => item.includes('source coverage is not result closure')), redRefusal.join('\n'));
+    // next-step: a legacy recorded terminal review that leaves its case open routes a fresh run of that review only.
+    const orchestratorRoot = path.join(f.repoRoot, 'garda-agent-orchestrator');
+    const reviewsRoot = path.join(orchestratorRoot, 'runtime/reviews');
+    const contextPath = path.join(reviewsRoot, `${f.taskId}-${lane}-review-context.json`);
+    const artifactPath = path.join(reviewsRoot, `${f.taskId}-${lane}.md`);
+    fs.writeFileSync(contextPath, JSON.stringify({ coverage_contract: projection.contract }));
+    fs.writeFileSync(artifactPath, report('UNRESOLVED') + '\n');
+    appendMandatoryTaskEvent(orchestratorRoot, f.taskId, 'COMPILE_GATE_PASSED', 'PASS', 'Unit compile.', {});
+    appendMandatoryTaskEvent(orchestratorRoot, f.taskId, 'REVIEW_GATE_FAILED', 'FAIL', 'Unit gate refusal.', { violations: refused });
+    const receiptPath = artifactPath.replace(/\.md$/u, '-receipt.json');
+    const state = { reviewType: lane, contextPath, artifactPath, receiptPath, contextExists: true, artifactExists: true,
+        ready: true, domainScopeCurrent: true } as ReviewArtifactState;
+    const recovery = (reviewState = state) => findReviewGateStaleUpstreamRecovery({ repoRoot: f.repoRoot,
+        eventsRoot: path.join(orchestratorRoot, 'runtime/task-events'), taskId: f.taskId, requiredReviewTypes: [lane],
+        requiredReviews: { [lane]: true }, policyMode: 'strict_sequential', reviewStates: [reviewState], preflight: f.preflight });
+    assert.deepEqual(recovery(), { kind: 'review-output-terminal', reviewType: lane, violation: refused.join(' ') });
+    // A review whose scope is no longer current keeps its own stale-scope route.
+    assert.notEqual(recovery({ ...state, domainScopeCurrent: false })?.kind, 'review-output-terminal');
+    fs.writeFileSync(artifactPath, report('PASSED') + '\n');
+    assert.equal(recovery(), null, 'A fresh closing review clears the route.');
 });
 
 test('passed selected case preserves satisfied frozen follow-up disposition without admitting unresolved evidence', async t => {
@@ -371,7 +512,9 @@ test('native Unicode quotation and reasoning limits match their published charac
     assert.ok(inspect({ ...resolution, reasoning: ' ' }).length > 0);
 });
 
-test('targetless compile keeps actual compiler facts without fabricated case obligations', async t => {
+for (const grouped of [false, true]) test(grouped
+    ? 'two declared recipes run from the navigator in their own working directories'
+    : 'targetless compile keeps actual compiler facts without fabricated case obligations', async t => {
     const repoRoot = createTempRepo(), taskId = 'T-TARGETLESS-COMPILE', source = 'src/domain/product.cjs';
     t.after(() => removeTempRepoWithRetry(repoRoot));
     seedTaskQueue(repoRoot, taskId); seedInitAnswers(repoRoot);
@@ -380,12 +523,15 @@ test('targetless compile keeps actual compiler facts without fabricated case obl
     fs.writeFileSync(configPath, JSON.stringify(buildDefaultWorkflowConfig()));
     fs.mkdirSync(path.dirname(path.join(repoRoot, source)), { recursive: true });
     fs.writeFileSync(path.join(repoRoot, source), 'module.exports = 1;\n');
-    fs.writeFileSync(path.join(repoRoot, 'recipes.json'), JSON.stringify({ schema_version: 1, recipes: [{
+    const syntax = {
         id: 'syntax', purpose: 'compile', executable: process.execPath, argv: ['--check', source],
         cwd: '.', environment: {}, inputs: [{ path: source, role: 'source' }], targets: [],
         timeout_ms: 5000, max_attempts: 2, max_output_bytes: 1024, max_input_bytes: 65536,
         required_capabilities: [], result_format: 'opaque'
-    }] }));
+    };
+    const recipes = [syntax];
+    if (grouped) recipes.push({ ...syntax, id: 'local', cwd: 'src/domain', argv: ['--check', 'product.cjs'] });
+    fs.writeFileSync(path.join(repoRoot, 'recipes.json'), JSON.stringify({ schema_version: 1, recipes }));
     initializeGitRepo(repoRoot);
     // These operator inputs belong to the isolated unit fixture, not the real workspace.
     handleWorkflow(['set', '--target-root', repoRoot, '--project-validation-contract', 'recipes.json',
@@ -399,6 +545,20 @@ test('targetless compile keeps actual compiler facts without fabricated case obl
     runClassifyChangeCommand({ repoRoot, taskId, taskIntent: 'Targetless compiler qualification',
         changedFiles: [source], outputPath: preflightPath, emitMetrics: false });
     const options = { repoRoot, taskId, preflightPath };
+    if (grouped) {
+        const bytes = fs.readFileSync(preflightPath);
+        const phases = () => inspectQualityValidationPhases({ repoRoot, taskId, preflight: JSON.parse(bytes.toString()),
+            preflightSha256: validationDigest(bytes), matrixRequired: false, matrix: [] })!.phases;
+        const route = resolveDeclaredValidationDecisionRoute({ cliPrefix: 'garda', taskId, preflightPath,
+            readiness: { ready: true, evidenceStatus: 'current', validationPhases: phases() } as never });
+        const groups = recipes.map(recipe => JSON.stringify({ recipe_id: recipe.id }));
+        assert.equal(route?.commands[0]?.command.match(/ --group /gu)?.length, 2);
+        for (const recipe of recipes) assert.ok(route!.commands[0].command.includes(recipe.id));
+        const result = await runIntermediateCommandCommand({ repoRoot, taskId, groups });
+        assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
+        assert.deepEqual(phases().executions.map(item => item.execution), ['OBSERVED', 'OBSERVED']);
+        return;
+    }
     const attempt = await executeValidationRecipe({ repoRoot, taskId, recipeId: 'syntax' });
     assert.equal(attempt.exit_code, 0);
     assert.equal((await evaluateValidationAttempt({ ...options, attemptId: attempt.attempt_id })).status, 'UNRESOLVED');

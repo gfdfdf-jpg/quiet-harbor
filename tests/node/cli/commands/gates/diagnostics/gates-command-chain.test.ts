@@ -5,10 +5,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 import {
-    executeCommand,
     executeCommandAsync,
-    resolveExecutablePath,
-    type ExecuteCommandOptions
+    resolveExecutablePath
 } from '../../../../../../src/cli/gate-cli/gates-subprocess';
 
 import { EXIT_GATE_FAILURE } from '../../../../../../src/cli/exit-codes';
@@ -46,11 +44,6 @@ function createToolFixtures(cwd: string, toolNames: string[]): string[] {
         return toolPath;
     });
 }
-
-const runners = [
-    { name: 'sync', execute: async (command: string, options?: ExecuteCommandOptions) => executeCommand(command, options) },
-    { name: 'async', execute: executeCommandAsync }
-];
 
 describe('gates command chains', () => {
     it('blocks review completion after a chained compile command fails', async (t) => {
@@ -98,223 +91,219 @@ describe('gates command chains', () => {
         assert.equal(fs.existsSync(path.join(getReviewsRoot(repoRoot), taskId + '-code-review-context.json')), false);
     });
 
-    for (const runner of runners) {
-        describe(runner.name, () => {
-            it('executes successful commands in order, including adjacent conjunctions', async () => {
-                const result = await runner.execute(
-                    nodeCommand('console.log("FIRST")') + '&&' + nodeCommand('console.log("SECOND")')
-                );
-                assert.equal(result.exitCode, 0);
-                assert.equal(result.timedOut, false);
-                assert.deepEqual(result.outputLines, ['FIRST', 'SECOND']);
-            });
+    it('executes successful commands in order, including adjacent conjunctions', async () => {
+        const result = await executeCommandAsync(
+            nodeCommand('console.log("FIRST")') + '&&' + nodeCommand('console.log("SECOND")')
+        );
+        assert.equal(result.exitCode, 0);
+        assert.equal(result.timedOut, false);
+        assert.deepEqual(result.outputLines, ['FIRST', 'SECOND']);
+    });
 
-            for (const failedIndex of [0, 1]) {
-                it('preserves failure code and short-circuits at command ' + (failedIndex + 1), async (t) => {
-                    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'garda chain failure '));
-                    t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
-                    const markerPath = path.join(cwd, 'should not run');
-                    const commands = [
-                        ...(failedIndex === 1 ? [nodeCommand('console.log("FIRST")')] : []),
-                        nodeCommand('console.error("FAILED"); process.exit(37)'),
-                        markerCommand(markerPath)
-                    ];
-                    const result = await runner.execute(commands.join(' && '), { cwd });
-                    assert.equal(result.exitCode, 37);
-                    assert.equal(result.timedOut, false);
-                    assert.deepEqual(result.outputLines, failedIndex === 1 ? ['FIRST', 'FAILED'] : ['FAILED']);
-                    assert.equal(fs.existsSync(markerPath), false);
-                });
-            }
-
-            it('preserves unquoted literal punctuation in single commands and chains', async () => {
-                const values = ['$NAME', 'folder(name)', '`value`', '$(value)'];
-                const command = nodeCommand('console.log(JSON.stringify(process.argv.slice(1)))')
-                    + ' -- ' + values.join(' ');
-                const single = await runner.execute(command);
-                assert.equal(single.exitCode, 0);
-                assert.deepEqual(JSON.parse(single.outputLines[0]), values);
-                const chain = await runner.execute(command + ' && ' + command);
-                assert.equal(chain.exitCode, 0);
-                assert.equal(chain.outputLines.length, 2);
-                assert.deepEqual(chain.outputLines.map((line) => JSON.parse(line)), [values, values]);
-            });
-
-            it('preserves quoted conjunctions, spaces, empty arguments and quote escapes', async () => {
-                const argumentsToForward = ['&&', '', 'path with spaces', 'a"b', 'C:\\tools\\file'];
-                const command = nodeCommand('console.log(JSON.stringify(process.argv.slice(1)))')
-                    + ' -- ' + argumentsToForward.map(quoteArgument).join(' ')
-                    + ' && ' + nodeCommand('console.log("LAST")');
-                const result = await runner.execute(command);
-                assert.equal(result.exitCode, 0);
-                assert.deepEqual(JSON.parse(result.outputLines[0]), argumentsToForward);
-                assert.equal(result.outputLines[1], 'LAST');
-            });
-
-            it('preserves single-quoted literal operators and concatenated quoted words', async () => {
-                const result = await runner.execute(
-                    nodeCommand('console.log(JSON.stringify(process.argv.slice(1)))')
-                    + " -- '&&' pre' spaced 'post && " + nodeCommand('console.log("LAST")')
-                );
-                assert.equal(result.exitCode, 0);
-                assert.deepEqual(JSON.parse(result.outputLines[0]), ['&&', 'pre spaced post']);
-                assert.equal(result.outputLines[1], 'LAST');
-            });
-
-            it('keeps npm --prefix and Maven -f arguments in their own invocations', async (t) => {
-                const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'garda tool chain '));
-                t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
-                const toolPaths = createToolFixtures(cwd, ['npm', 'mvn']);
-                const npmCommand = quoteArgument(toolPaths[0]) + ' --prefix "store frontend" run build';
-                const mavenCommand = quoteArgument(toolPaths[1]) + ' -f "service backend/pom.xml" -DskipTests compile';
-                const result = await runner.execute(npmCommand + ' && ' + mavenCommand, { cwd });
-                assert.equal(result.exitCode, 0);
-                assert.deepEqual(result.outputLines.map((line) => JSON.parse(line)), [
-                    ['--prefix', 'store frontend', 'run', 'build'],
-                    ['-f', 'service backend/pom.xml', '-DskipTests', 'compile']
-                ]);
-
-                const markerPath = path.join(cwd, 'third-command');
-                const failed = await runner.execute(
-                    npmCommand + ' && ' + mavenCommand + ' --fail && ' + markerCommand(markerPath), { cwd }
-                );
-                assert.equal(failed.exitCode, 23);
-                assert.equal(fs.existsSync(markerPath), false);
-            });
-
-            it('executes arbitrary program names resolved through PATH with literal argv', async (t) => {
-                const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'garda arbitrary tools '));
-                t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
-                createToolFixtures(cwd, ['garda-build-probe', 'garda-check-probe']);
-                const first = 'garda-build-probe --destination "output folder" "&&"';
-                const second = 'garda-check-probe --style arbitrary';
-                const result = await runner.execute(first + ' && ' + second, { cwd, envPath: cwd });
-                assert.equal(result.exitCode, 0);
-                assert.deepEqual(result.outputLines.map((line) => JSON.parse(line)), [
-                    ['--destination', 'output folder', '&&'], ['--style', 'arbitrary']
-                ]);
-                const markerPath = path.join(cwd, 'must not run');
-                const failure = await runner.execute(
-                    first + ' && ' + second + ' --fail && ' + markerCommand(markerPath), { cwd, envPath: cwd }
-                );
-                assert.equal(failure.exitCode, 23);
-                assert.equal(failure.outputLines.length, 2);
-                assert.equal(fs.existsSync(markerPath), false);
-            });
-
-            it('uses a single timeout budget for the entire chain', async (t) => {
-                const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'garda chain timeout '));
-                t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
-                const markerPath = path.join(cwd, 'third-command');
-                const delay = nodeCommand('console.log("STARTED"); setTimeout(() => {}, 700)');
-                const result = await runner.execute(delay + ' && ' + delay + ' && ' + markerCommand(markerPath), {
-                    cwd, timeoutMs: 1150
-                });
-                assert.equal(result.timedOut, true);
-                assert.notEqual(result.exitCode, 0);
-                assert.equal(fs.existsSync(markerPath), false);
-                assert.ok(result.outputLines.includes('STARTED'));
-            });
-
-            it('preserves large child output and the failing exit code without starting the next command', async () => {
-                const output = 'process.stdout.write("x\\n".repeat(200000));';
-                const successful = await runner.execute(nodeCommand(output));
-                assert.equal(successful.exitCode, 0);
-                assert.equal(successful.outputLines.length, 200000);
-                assert.equal(successful.outputLines[0], 'x');
-                assert.equal(successful.outputLines[199999], 'x');
-                const failure = await runner.execute(nodeCommand(output + 'process.exitCode = 41;')
-                    + ' && ' + nodeCommand('console.log("MUST NOT RUN")'));
-                assert.equal(failure.exitCode, 41);
-                assert.equal(failure.outputLines.length, 200000);
-                assert.equal(failure.outputLines.includes('MUST NOT RUN'), false);
-            });
-
-            it('keeps quoted executable whitespace literal instead of launching a trimmed alias', async (t) => {
-                const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'garda literal executable '));
-                t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
-                createToolFixtures(cwd, ['garda-literal-probe']);
-                const markerPath = path.join(cwd, 'must not run');
-                for (const padded of ['garda-literal-probe ', ' garda-literal-probe']) {
-                    if (process.platform === 'win32') {
-                        assert.throws(() => resolveExecutablePath(padded, cwd, cwd), /not found in PATH/);
-                    } else {
-                        assert.equal(resolveExecutablePath(padded, cwd, cwd), padded);
-                    }
-                    try {
-                        const result = await runner.execute(quoteArgument(padded) + ' && ' + markerCommand(markerPath), { cwd, envPath: cwd });
-                        assert.notEqual(result.exitCode, 0);
-                    } catch (error) {
-                        assert.match(String(error), /not found|ENOENT/i);
-                    }
-                    assert.equal(fs.existsSync(markerPath), false);
-                }
-            });
-
-            for (const operator of ['||', '|', ';', '&', '>', '<', '\n']) {
-                it('rejects unsupported unquoted syntax before any child starts: ' + JSON.stringify(operator), async (t) => {
-                    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'garda chain syntax '));
-                    t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
-                    const markerPath = path.join(cwd, 'must not run');
-                    await assert.rejects(
-                        () => runner.execute(markerCommand(markerPath) + ' ' + operator + ' node ignored', { cwd }),
-                        /Unsupported command syntax/i
-                    );
-                    assert.equal(fs.existsSync(markerPath), false);
-                });
-            }
-
-            for (const invalid of [
-                '&& ' + nodeCommand('process.exit(0)'),
-                nodeCommand('process.exit(0)') + ' &&',
-                nodeCommand('process.exit(0)') + ' && && ' + nodeCommand('process.exit(0)')
-            ]) {
-                it('rejects empty chain segments: ' + invalid.slice(0, 40), async () => {
-                    await assert.rejects(() => runner.execute(invalid), /empty command/i);
-                });
-            }
-
-            it('rejects an environment assignment as the executable with an actionable error', async () => {
-                await assert.rejects(
-                    () => runner.execute('GARDA_CHAIN_VALUE=1 ' + nodeCommand('process.exit(0)')),
-                    /Unsupported command syntax.*environment assignment/i
-                );
-            });
-
-            it('rejects quoted environment values before earlier chain children can run', async (t) => {
-                const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'garda quoted assignment '));
-                t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
-                const markerPath = path.join(cwd, 'must not run');
-                for (const assignment of ['FOO="bar"', "FOO='bar'", 'FOO=pre" spaced "post', 'FOO=""']) {
-                    await assert.rejects(() => runner.execute(markerCommand(markerPath) + ' && '
-                        + assignment + ' ' + nodeCommand('process.exit(0)'), { cwd }), /environment assignment/i);
-                    assert.equal(fs.existsSync(markerPath), false);
-                }
-            });
-
-            it('runs fully quoted assignment-shaped executable names as literal programs', async (t) => {
-                const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'garda literal assignment executable '));
-                t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
-                createToolFixtures(cwd, ['GARDA_CHAIN_PROBE=bar']);
-                const result = await runner.execute('"GARDA_CHAIN_PROBE=bar" --style custom && '
-                    + nodeCommand('console.log("LAST")'), { cwd, envPath: cwd });
-                assert.equal(result.exitCode, 0);
-                assert.deepEqual(JSON.parse(result.outputLines[0]), ['--style', 'custom']);
-                assert.equal(result.outputLines[1], 'LAST');
-            });
-
-            it('redacts output from every command in a successful chain', async () => {
-                const result = await runner.execute(
-                    nodeCommand('console.log("NPM_TOKEN=npm_abcdefghijklmnopqrstuvwxyz123456")')
-                    + ' && ' + nodeCommand('console.error("ACCESS_TOKEN=chain-secret-value")')
-                );
-                assert.equal(result.exitCode, 0);
-                assert.equal(result.outputLines.length, 2);
-                assert.ok(result.outputLines.every((line) => line.includes('<redacted>')));
-                assert.ok(result.outputLines.every((line) => !line.includes('chain-secret-value')));
-            });
+    for (const failedIndex of [0, 1]) {
+        it('preserves failure code and short-circuits at command ' + (failedIndex + 1), async (t) => {
+            const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'garda chain failure '));
+            t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+            const markerPath = path.join(cwd, 'should not run');
+            const commands = [
+                ...(failedIndex === 1 ? [nodeCommand('console.log("FIRST")')] : []),
+                nodeCommand('console.error("FAILED"); process.exit(37)'),
+                markerCommand(markerPath)
+            ];
+            const result = await executeCommandAsync(commands.join(' && '), { cwd });
+            assert.equal(result.exitCode, 37);
+            assert.equal(result.timedOut, false);
+            assert.deepEqual(result.outputLines, failedIndex === 1 ? ['FIRST', 'FAILED'] : ['FAILED']);
+            assert.equal(fs.existsSync(markerPath), false);
         });
     }
+
+    it('preserves unquoted literal punctuation in single commands and chains', async () => {
+        const values = ['$NAME', 'folder(name)', '`value`', '$(value)'];
+        const command = nodeCommand('console.log(JSON.stringify(process.argv.slice(1)))')
+            + ' -- ' + values.join(' ');
+        const single = await executeCommandAsync(command);
+        assert.equal(single.exitCode, 0);
+        assert.deepEqual(JSON.parse(single.outputLines[0]), values);
+        const chain = await executeCommandAsync(command + ' && ' + command);
+        assert.equal(chain.exitCode, 0);
+        assert.equal(chain.outputLines.length, 2);
+        assert.deepEqual(chain.outputLines.map((line) => JSON.parse(line)), [values, values]);
+    });
+
+    it('preserves quoted conjunctions, spaces, empty arguments and quote escapes', async () => {
+        const argumentsToForward = ['&&', '', 'path with spaces', 'a"b', 'C:\\tools\\file'];
+        const command = nodeCommand('console.log(JSON.stringify(process.argv.slice(1)))')
+            + ' -- ' + argumentsToForward.map(quoteArgument).join(' ')
+            + ' && ' + nodeCommand('console.log("LAST")');
+        const result = await executeCommandAsync(command);
+        assert.equal(result.exitCode, 0);
+        assert.deepEqual(JSON.parse(result.outputLines[0]), argumentsToForward);
+        assert.equal(result.outputLines[1], 'LAST');
+    });
+
+    it('preserves single-quoted literal operators and concatenated quoted words', async () => {
+        const result = await executeCommandAsync(
+            nodeCommand('console.log(JSON.stringify(process.argv.slice(1)))')
+            + " -- '&&' pre' spaced 'post && " + nodeCommand('console.log("LAST")')
+        );
+        assert.equal(result.exitCode, 0);
+        assert.deepEqual(JSON.parse(result.outputLines[0]), ['&&', 'pre spaced post']);
+        assert.equal(result.outputLines[1], 'LAST');
+    });
+
+    it('keeps npm --prefix and Maven -f arguments in their own invocations', async (t) => {
+        const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'garda tool chain '));
+        t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+        const toolPaths = createToolFixtures(cwd, ['npm', 'mvn']);
+        const npmCommand = quoteArgument(toolPaths[0]) + ' --prefix "store frontend" run build';
+        const mavenCommand = quoteArgument(toolPaths[1]) + ' -f "service backend/pom.xml" -DskipTests compile';
+        const result = await executeCommandAsync(npmCommand + ' && ' + mavenCommand, { cwd });
+        assert.equal(result.exitCode, 0);
+        assert.deepEqual(result.outputLines.map((line) => JSON.parse(line)), [
+            ['--prefix', 'store frontend', 'run', 'build'],
+            ['-f', 'service backend/pom.xml', '-DskipTests', 'compile']
+        ]);
+
+        const markerPath = path.join(cwd, 'third-command');
+        const failed = await executeCommandAsync(
+            npmCommand + ' && ' + mavenCommand + ' --fail && ' + markerCommand(markerPath), { cwd }
+        );
+        assert.equal(failed.exitCode, 23);
+        assert.equal(fs.existsSync(markerPath), false);
+    });
+
+    it('executes arbitrary program names resolved through PATH with literal argv', async (t) => {
+        const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'garda arbitrary tools '));
+        t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+        createToolFixtures(cwd, ['garda-build-probe', 'garda-check-probe']);
+        const first = 'garda-build-probe --destination "output folder" "&&"';
+        const second = 'garda-check-probe --style arbitrary';
+        const result = await executeCommandAsync(first + ' && ' + second, { cwd, envPath: cwd });
+        assert.equal(result.exitCode, 0);
+        assert.deepEqual(result.outputLines.map((line) => JSON.parse(line)), [
+            ['--destination', 'output folder', '&&'], ['--style', 'arbitrary']
+        ]);
+        const markerPath = path.join(cwd, 'must not run');
+        const failure = await executeCommandAsync(
+            first + ' && ' + second + ' --fail && ' + markerCommand(markerPath), { cwd, envPath: cwd }
+        );
+        assert.equal(failure.exitCode, 23);
+        assert.equal(failure.outputLines.length, 2);
+        assert.equal(fs.existsSync(markerPath), false);
+    });
+
+    it('uses a single timeout budget for the entire chain', async (t) => {
+        const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'garda chain timeout '));
+        t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+        const markerPath = path.join(cwd, 'third-command');
+        const delay = nodeCommand('console.log("STARTED"); setTimeout(() => {}, 700)');
+        const result = await executeCommandAsync(delay + ' && ' + delay + ' && ' + markerCommand(markerPath), {
+            cwd, timeoutMs: 1150
+        });
+        assert.equal(result.timedOut, true);
+        assert.notEqual(result.exitCode, 0);
+        assert.equal(fs.existsSync(markerPath), false);
+        assert.ok(result.outputLines.includes('STARTED'));
+    });
+
+    it('preserves large child output and the failing exit code without starting the next command', async () => {
+        const output = 'process.stdout.write("x\\n".repeat(200000));';
+        const successful = await executeCommandAsync(nodeCommand(output));
+        assert.equal(successful.exitCode, 0);
+        assert.equal(successful.outputLines.length, 200000);
+        assert.equal(successful.outputLines[0], 'x');
+        assert.equal(successful.outputLines[199999], 'x');
+        const failure = await executeCommandAsync(nodeCommand(output + 'process.exitCode = 41;')
+            + ' && ' + nodeCommand('console.log("MUST NOT RUN")'));
+        assert.equal(failure.exitCode, 41);
+        assert.equal(failure.outputLines.length, 200000);
+        assert.equal(failure.outputLines.includes('MUST NOT RUN'), false);
+    });
+
+    it('keeps quoted executable whitespace literal instead of launching a trimmed alias', async (t) => {
+        const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'garda literal executable '));
+        t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+        createToolFixtures(cwd, ['garda-literal-probe']);
+        const markerPath = path.join(cwd, 'must not run');
+        for (const padded of ['garda-literal-probe ', ' garda-literal-probe']) {
+            if (process.platform === 'win32') {
+                assert.throws(() => resolveExecutablePath(padded, cwd, cwd), /not found in PATH/);
+            } else {
+                assert.equal(resolveExecutablePath(padded, cwd, cwd), padded);
+            }
+            try {
+                const result = await executeCommandAsync(quoteArgument(padded) + ' && ' + markerCommand(markerPath), { cwd, envPath: cwd });
+                assert.notEqual(result.exitCode, 0);
+            } catch (error) {
+                assert.match(String(error), /not found|ENOENT/i);
+            }
+            assert.equal(fs.existsSync(markerPath), false);
+        }
+    });
+
+    for (const operator of ['||', '|', ';', '&', '>', '<', '\n']) {
+        it('rejects unsupported unquoted syntax before any child starts: ' + JSON.stringify(operator), async (t) => {
+            const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'garda chain syntax '));
+            t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+            const markerPath = path.join(cwd, 'must not run');
+            await assert.rejects(
+                () => executeCommandAsync(markerCommand(markerPath) + ' ' + operator + ' node ignored', { cwd }),
+                /Unsupported command syntax/i
+            );
+            assert.equal(fs.existsSync(markerPath), false);
+        });
+    }
+
+    for (const invalid of [
+        '&& ' + nodeCommand('process.exit(0)'),
+        nodeCommand('process.exit(0)') + ' &&',
+        nodeCommand('process.exit(0)') + ' && && ' + nodeCommand('process.exit(0)')
+    ]) {
+        it('rejects empty chain segments: ' + invalid.slice(0, 40), async () => {
+            await assert.rejects(() => executeCommandAsync(invalid), /empty command/i);
+        });
+    }
+
+    it('rejects an environment assignment as the executable with an actionable error', async () => {
+        await assert.rejects(
+            () => executeCommandAsync('GARDA_CHAIN_VALUE=1 ' + nodeCommand('process.exit(0)')),
+            /Unsupported command syntax.*environment assignment/i
+        );
+    });
+
+    it('rejects quoted environment values before earlier chain children can run', async (t) => {
+        const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'garda quoted assignment '));
+        t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+        const markerPath = path.join(cwd, 'must not run');
+        for (const assignment of ['FOO="bar"', "FOO='bar'", 'FOO=pre" spaced "post', 'FOO=""']) {
+            await assert.rejects(() => executeCommandAsync(markerCommand(markerPath) + ' && '
+                + assignment + ' ' + nodeCommand('process.exit(0)'), { cwd }), /environment assignment/i);
+            assert.equal(fs.existsSync(markerPath), false);
+        }
+    });
+
+    it('runs fully quoted assignment-shaped executable names as literal programs', async (t) => {
+        const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'garda literal assignment executable '));
+        t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+        createToolFixtures(cwd, ['GARDA_CHAIN_PROBE=bar']);
+        const result = await executeCommandAsync('"GARDA_CHAIN_PROBE=bar" --style custom && '
+            + nodeCommand('console.log("LAST")'), { cwd, envPath: cwd });
+        assert.equal(result.exitCode, 0);
+        assert.deepEqual(JSON.parse(result.outputLines[0]), ['--style', 'custom']);
+        assert.equal(result.outputLines[1], 'LAST');
+    });
+
+    it('redacts output from every command in a successful chain', async () => {
+        const result = await executeCommandAsync(
+            nodeCommand('console.log("NPM_TOKEN=npm_abcdefghijklmnopqrstuvwxyz123456")')
+            + ' && ' + nodeCommand('console.error("ACCESS_TOKEN=chain-secret-value")')
+        );
+        assert.equal(result.exitCode, 0);
+        assert.equal(result.outputLines.length, 2);
+        assert.ok(result.outputLines.every((line) => line.includes('<redacted>')));
+        assert.ok(result.outputLines.every((line) => !line.includes('chain-secret-value')));
+    });
 
     it('prevents unbounded output across noisy chain children and retains the failing tail', async () => {
         const chainBudgetBytes = 40 * 1024 * 1024;
@@ -326,18 +315,17 @@ describe('gates command chains', () => {
             nodeCommand('console.error("CHAIN FAILURE ACCESS_TOKEN=chain-secret-value"); process.exit(47)'),
             nodeCommand('console.log("MUST NOT RUN")')
         ];
-        const results = [];
-        for (const runner of runners) results.push(await runner.execute(commands.join(' && ')));
-        const outputs = results.map((result) => result.outputLines.join('\n'));
-        assert.deepEqual(results.map((result) => result.exitCode), [47, 47]);
-        assert.ok(outputs.every((output) => Buffer.byteLength(output, 'utf8') <= chainBudgetBytes + 256),
+        const result = await executeCommandAsync(commands.join(' && '));
+        const output = result.outputLines.join('\n');
+        assert.equal(result.exitCode, 47);
+        assert.ok(Buffer.byteLength(output, 'utf8') <= chainBudgetBytes + 256,
             'aggregate output must have one byte budget plus its truncation marker');
-        assert.ok(outputs.every((output) => output.includes('output truncated')));
-        assert.ok(outputs.every((output) => output.startsWith('CHAIN FIRST\n')));
-        assert.ok(outputs.every((output) => output.includes('CHAIN FAILURE ACCESS_TOKEN=<redacted>')));
-        assert.ok(outputs.every((output) => !output.includes('chain-secret-value')));
-        assert.ok(outputs.every((output) => !output.includes('MUST NOT RUN')));
-        assert.ok(outputs.every((output) => !output.includes('\uFFFD')), 'UTF-8 truncation must retain complete characters');
+        assert.ok(output.includes('output truncated'));
+        assert.ok(output.startsWith('CHAIN FIRST\n'));
+        assert.ok(output.includes('CHAIN FAILURE ACCESS_TOKEN=<redacted>'));
+        assert.ok(!output.includes('chain-secret-value'));
+        assert.ok(!output.includes('MUST NOT RUN'));
+        assert.ok(!output.includes('\uFFFD'), 'UTF-8 truncation must retain complete characters');
     });
 
     it('rejects a pipeline before either command executes', async (t) => {
@@ -345,8 +333,6 @@ describe('gates command chains', () => {
         t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
         const markerPath = path.join(cwd, 'must not run');
         const command = markerCommand(markerPath) + ' | ' + nodeCommand('process.exit(0)');
-        assert.throws(() => executeCommand(command, { cwd }), /Unsupported command syntax/i);
-        assert.equal(fs.existsSync(markerPath), false);
         await assert.rejects(() => executeCommandAsync(command, { cwd }), /Unsupported command syntax/i);
         assert.equal(fs.existsSync(markerPath), false);
     });

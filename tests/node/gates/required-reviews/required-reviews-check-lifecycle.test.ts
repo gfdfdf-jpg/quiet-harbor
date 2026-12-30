@@ -308,7 +308,6 @@ describe('gates/required-reviews-check', () => {
                     resolvedTaskId: 'T-105',
                     reviewKey: 'code',
                     required: true,
-                    skippedByOverride: false,
                     preflightPath: artifactPath.replace(/T-105-code\.md$/, 'T-105-preflight.json'),
                     preflightSha256: 'abc123',
                     reviewArtifact: {
@@ -381,7 +380,6 @@ describe('gates/required-reviews-check', () => {
                     resolvedTaskId: 'T-265',
                     reviewKey: 'code',
                     required: true,
-                    skippedByOverride: false,
                     repoRoot,
                     canonicalSourceOfTruth: 'Codex',
                     executionProvider: 'Codex',
@@ -450,7 +448,6 @@ describe('gates/required-reviews-check', () => {
                 resolvedTaskId: 'T-272',
                 reviewKey: 'code',
                 required: true,
-                skippedByOverride: false,
                 preflightPath,
                 preflightSha256: 'abc123',
                 reviewArtifact: {

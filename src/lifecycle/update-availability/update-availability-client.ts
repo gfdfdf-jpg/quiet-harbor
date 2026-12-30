@@ -1,6 +1,5 @@
 import * as path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { readCachedUpdateAvailabilityView } from './update-availability-service';
 import { updateAvailabilityEnvironmentFingerprint } from './update-availability-source';
 import { UPDATE_CHECK_OPT_OUT_ENV, UPDATE_CHECK_TIMEOUT_MS, type UpdateAvailabilityServiceOptions, type UpdateAvailabilityView } from './update-availability-types';
 
@@ -20,6 +19,25 @@ interface ProcessRequest {
     mode: 'snapshot' | 'manual' | 'automatic' | 'disabled';
     environment: NodeJS.ProcessEnv;
     signal?: AbortSignal;
+}
+
+/** An inherited project directory cannot be deleted on Windows. The running Node binary's own directory
+ * exists, is already trusted and is not writable by other users the way a temporary directory can be. */
+const UPDATE_PROCESS_DIRECTORY = path.dirname(process.execPath);
+const ABSOLUTE_PRELOAD = process.platform === 'win32' ? '[A-Za-z]:[\\\\/]|[\\\\/]{2}' : '/';
+const RELATIVE_PRELOAD = new RegExp('(?:^|[\\s"])(?:-r|--require|--import|--(?:experimental[-_])?loader)(?:=|\\s+)(?=\\S)'
+    + `(?!"?(?:${ABSOLUTE_PRELOAD}|(?:file|data|node):))`, 'u');
+let startDirectory: string | undefined;
+
+/** Node resolves relative preloads and package names in NODE_OPTIONS from the starting directory. */
+export function updateProcessDirectory(environment: NodeJS.ProcessEnv): string {
+    return RELATIVE_PRELOAD.test(environment.NODE_OPTIONS ?? '') ? startDirectory ?? process.cwd() : UPDATE_PROCESS_DIRECTORY;
+}
+
+/** An update process that had to start in the project for its preloads leaves it before any work. */
+export function leaveStartDirectory(): void {
+    startDirectory = process.cwd();
+    process.chdir(UPDATE_PROCESS_DIRECTORY);
 }
 
 const activeProcesses = new Map<string | symbol, ActiveProcess[]>();
@@ -111,7 +129,7 @@ function runCheckProcess(repoRoot: string, request: ProcessRequest): Promise<Upd
         if (signal?.aborted) { cancel(); return; }
         try {
             child = spawn(process.execPath, [path.join(__dirname, 'update-availability-worker.js'), snapshotEnvironment ? '--snapshot' : '--check', root, JSON.stringify(payload)], {
-                stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true, env: environment
+                cwd: updateProcessDirectory(environment), stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true, env: environment
             });
             // Each waiting caller owns a referenced deadline; background work cannot
             // keep an otherwise finished CLI alive after those deadlines expire.
@@ -131,7 +149,7 @@ function runCheckProcess(repoRoot: string, request: ProcessRequest): Promise<Upd
                 }
                 // The child has its own environment snapshot. Reconstruct current parent
                 // source/version before presentation, before releasing queued manual work.
-                void readCachedUpdateAvailabilityView(root).then(view => {
+                void readUpdateAvailabilityInProcess(root).then(view => {
                     finish(completed.status === 'disabled' ? { ...view, status: 'disabled' } : view);
                 }, () => finish(fallback)).finally(release);
             });

@@ -1,11 +1,10 @@
 import * as path from 'node:path';
 import * as fs from 'node:fs';
-import { ensureDirectory, pathExists } from '../../core/filesystem';
-import { readJsonFile, writeJsonFile } from '../../core/json';
+import { ensureDirectory } from '../../core/filesystem';
+import { writeJsonFile } from '../../core/json';
 import { getSkillsHeadlinesConfigPath } from '../skill-headlines';
 import {
     type OptionalSkillSelectionArtifactData,
-    type OptionalSkillSelectionArtifact,
     type WriteOptionalSkillSelectionOptions,
     toPortableBundlePath,
     computeFileSha256,
@@ -19,28 +18,9 @@ import { readOptionalSkillSelectionPolicyConfig } from './config';
 import { materializeCurrentHeadlinesSurface } from './headlines-cache';
 import { buildOptionalSkillSelectionArtifact } from './artifact-builder';
 import { getOptionalSkillSelectionArtifactViolations } from './artifact-validation';
+import { getOptionalSkillSelectionArtifactPath } from './artifact-reader';
 
-export function getOptionalSkillSelectionArtifactPath(bundleRoot: string, taskId: string): string {
-    return path.join(bundleRoot, 'runtime', 'reviews', `${taskId}-optional-skill-selection.json`);
-}
-
-export function readOptionalSkillSelectionArtifact(
-    bundleRoot: string,
-    taskId: string
-): OptionalSkillSelectionArtifactData | null {
-    const artifactPath = getOptionalSkillSelectionArtifactPath(bundleRoot, taskId);
-    if (!pathExists(artifactPath)) {
-        return null;
-    }
-    try {
-        return {
-            artifactPath,
-            payload: readJsonFile(artifactPath) as OptionalSkillSelectionArtifact
-        };
-    } catch {
-        return null;
-    }
-}
+export { getOptionalSkillSelectionArtifactPath, readOptionalSkillSelectionArtifact } from './artifact-reader';
 
 export function writeOptionalSkillSelectionArtifact(
     bundleRoot: string,

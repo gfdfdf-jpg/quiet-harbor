@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, execFileSync } from 'node:child_process';
 import '../isolate-compile-cache';
 
 import { runCheckUpdate } from '../../../src/lifecycle/check-update';
@@ -97,11 +97,15 @@ function seedOffModeState(bundleRoot: string) {
     }, null, 2), 'utf8');
 }
 
+// An initialized project has the canonical queue; without it update refuses on unknown active-task discovery.
+const EMPTY_TASK_QUEUE = '# TASK.md\n\n## Active Queue\n| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |\n'
+    + '|---|---|---|---|---|---|---|---|---|\n';
+
 function seedPrimaryInitializedWorkspace(projectRoot: string, bundleRoot: string, options: {
     compileGateCommand?: string;
     agentInitComplete?: boolean;
 } = {}) {
-    fs.writeFileSync(path.join(projectRoot, 'TASK.md'), '# TASK.md\n', 'utf8');
+    fs.writeFileSync(path.join(projectRoot, 'TASK.md'), EMPTY_TASK_QUEUE, 'utf8');
     fs.writeFileSync(path.join(bundleRoot, 'live', 'USAGE.md'), '# Usage\n', 'utf8');
     fs.mkdirSync(path.join(bundleRoot, 'live', 'docs', 'agent-rules'), { recursive: true });
     fs.writeFileSync(
@@ -143,7 +147,7 @@ function seedPrimaryInitializedWorkspaceWithoutAgentInitState(
     bundleRoot: string,
     options: { compileGateCommand?: string } = {}
 ) {
-    fs.writeFileSync(path.join(projectRoot, 'TASK.md'), '# TASK.md\n', 'utf8');
+    fs.writeFileSync(path.join(projectRoot, 'TASK.md'), EMPTY_TASK_QUEUE, 'utf8');
     fs.writeFileSync(path.join(bundleRoot, 'live', 'USAGE.md'), '# Usage\n', 'utf8');
     fs.mkdirSync(path.join(bundleRoot, 'live', 'docs', 'agent-rules'), { recursive: true });
     fs.writeFileSync(
@@ -184,21 +188,16 @@ function setupUpdateWorkspace(repoRoot: string) {
     const bundle = path.join(tmpDir, 'garda-agent-orchestrator');
     fs.mkdirSync(bundle, { recursive: true });
 
-    // Copy VERSION
     fs.copyFileSync(path.join(repoRoot, 'VERSION'), path.join(bundle, 'VERSION'));
     seedExecutableBundleSurface(repoRoot, bundle);
 
-    // Copy template
     copyDirRecursive(path.join(repoRoot, 'template'), path.join(bundle, 'template'));
 
-    // Create live dir
     fs.mkdirSync(path.join(bundle, 'live', 'config'), { recursive: true });
     fs.mkdirSync(path.join(bundle, 'live', 'docs', 'agent-rules'), { recursive: true });
 
-    // Create runtime dir
     fs.mkdirSync(path.join(bundle, 'runtime'), { recursive: true });
 
-    // Write init-answers.json
     const answers = {
         AssistantLanguage: 'English',
         AssistantBrevity: 'concise',
@@ -211,7 +210,7 @@ function setupUpdateWorkspace(repoRoot: string) {
     const answersPath = path.join(bundle, 'runtime', 'init-answers.json');
     fs.writeFileSync(answersPath, JSON.stringify(answers, null, 2));
 
-    // Create .git dir for install
+    execFileSync('git', ['init', '-q', tmpDir]);
     fs.mkdirSync(path.join(tmpDir, '.git', 'hooks'), { recursive: true });
 
     return {
@@ -250,6 +249,7 @@ function setupSyncedUpdateWorkspace(repoRoot: string) {
     fs.mkdirSync(path.join(bundle, 'live', 'config'), { recursive: true });
     fs.mkdirSync(path.join(bundle, 'live', 'docs', 'agent-rules'), { recursive: true });
     fs.mkdirSync(path.join(bundle, 'runtime'), { recursive: true });
+    execFileSync('git', ['init', '-q', tmpDir]);
     fs.mkdirSync(path.join(tmpDir, '.git', 'hooks'), { recursive: true });
 
     const answers = {
@@ -285,7 +285,6 @@ describe('getUpdateRollbackItems', () => {
         assert.ok(items.includes('garda-agent-orchestrator/live'));
         assert.ok(items.includes('garda-agent-orchestrator/live/docs/project-memory'),
             'project-memory must be in rollback items (T-072)');
-        // init answers path should be included
         assert.ok(items.some((p) => p.includes('init-answers.json')));
     });
 });
@@ -319,7 +318,6 @@ describe('runUpdate', () => {
             assert.equal(result.verifyStatus, 'SKIPPED');
             assert.equal(result.manifestValidationStatus, 'SKIPPED');
 
-            // Update report should be written
             const reportPath = path.join(projectRoot, result.updateReportPath);
             assert.ok(fs.existsSync(reportPath));
             const reportContent = fs.readFileSync(reportPath, 'utf8');
@@ -368,7 +366,7 @@ describe('runUpdate', () => {
 
             assert.equal(result.installStatus, 'PASS');
             const taskContent = fs.readFileSync(path.join(projectRoot, 'TASK.md'), 'utf8');
-            assert.ok(taskContent.includes('Canonical instructions entrypoint for orchestration: `CLAUDE.md`.'));
+            assert.ok(taskContent.includes('Canonical instructions entrypoint for orchestration: `AGENTS.md`.'));
             assert.match(taskContent, /\| T-237 \| 🟦 TODO \| P0\s+\| reliability \| Keep live queue \| gpt-5\.4 \| 2026-04-24 \| balanced \| preserve me \|/);
             assert.ok(taskContent.includes('## Блок очереди'));
             assert.ok(taskContent.includes('- `T-237` — нижний блок должен сохраниться.'));
@@ -687,6 +685,11 @@ describe('runUpdate', () => {
                 compileGateCommand: 'npm run build',
                 agentInitComplete: true
             });
+            const commandsPath = path.join(bundleRoot, 'live/docs/agent-rules/40-commands.md');
+            const commands = fs.readFileSync(commandsPath, 'utf8').replace(
+                '# Commands\n\n', '# Commands\n\n### Manual Validation Logs\n\nLog checks here.\n\n## Project Commands (Required)\n\n'
+            );
+            fs.writeFileSync(commandsPath, commands);
             const sourceBundleRoot = path.join(projectRoot, 'update-source');
             copyDirRecursive(bundleRoot, sourceBundleRoot);
             fs.writeFileSync(path.join(sourceBundleRoot, 'README.md'), 'configured workspace update\n', 'utf8');
@@ -836,7 +839,6 @@ describe('runUpdate', () => {
                 /rollback completed successfully.*Simulated install failure/
             );
 
-            // CLAUDE.md should be restored by rollback
             assert.ok(fs.existsSync(path.join(projectRoot, 'CLAUDE.md')));
             assert.equal(fs.readFileSync(path.join(projectRoot, 'CLAUDE.md'), 'utf8'), 'original-content');
         } finally {
@@ -922,7 +924,6 @@ describe('runUpdate', () => {
                 /rollback completed successfully.*Simulated materialization failure/
             );
 
-            // CLAUDE.md should be restored by rollback
             assert.ok(fs.existsSync(path.join(projectRoot, 'CLAUDE.md')));
             assert.equal(
                 fs.readFileSync(path.join(projectRoot, 'CLAUDE.md'), 'utf8'),
@@ -936,7 +937,6 @@ describe('runUpdate', () => {
     it('does not rematerialize live/ in dry-run mode', () => {
         const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
         try {
-            // Seed stale live/ content
             const liveRuleDir = path.join(bundleRoot, 'live', 'docs', 'agent-rules');
             fs.mkdirSync(liveRuleDir, { recursive: true });
             fs.writeFileSync(path.join(liveRuleDir, '00-core.md'), 'STALE_DRY_RUN');

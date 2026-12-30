@@ -136,12 +136,3 @@ export interface ClosedReviewNavigationBinding {
     /** Latest verified query-head identity, independent of irrelevant later events. */
     semantic_query_sha256: string;
 }
-export interface ClosedReviewNavigationSummary {
-    schema_version: 1;
-    reducer_version: typeof CLOSED_REVIEW_REDUCER_VERSION;
-    binding: ClosedReviewNavigationBinding;
-    result: ReviewCycleGuardReadEvaluationResult;
-    /** Current-cycle commitments only, authenticated again by navigation. */
-    current_review_commitments: Array<{ event_sha256: string; review_type: string;
-        details: Record<string, unknown> }>;
-}

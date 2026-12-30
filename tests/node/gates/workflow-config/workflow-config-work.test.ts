@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 
+import { UNCONFIGURED_FULL_SUITE_VALIDATION_COMMAND } from '../../../../src/core/constants';
 import * as facade from '../../../../src/gates/workflow-config/workflow-config-work';
 import { getAuditedWorkflowConfigChangeProvenance } from '../../../../src/gates/workflow-config/workflow-config-work-audit';
 import { getWorkflowConfigPreTaskBaselineState } from '../../../../src/gates/workflow-config/workflow-config-work-baseline';
@@ -43,11 +46,11 @@ function removeTempRoot(repoRoot: string): void {
 describe('workflow config work module boundaries', () => {
     it('refuses missing baseline authority with navigation/reset guidance instead of self-refusing re-entry', () => {
         const violations = getWorkflowConfigWorkViolations({
-            changedFiles: [], taskModeEvidence: { task_id: 'T-lost-policy' }, phaseLabel: 'full-suite validation',
+            changedFiles: [], taskModeEvidence: { task_id: 'T-lost-policy' }, phaseLabel: 'task-test validation',
             baselineFileHashes: {}, currentFileHashes: { [LIVE_CONFIG_PATH]: 'a'.repeat(64) }
         });
         assert.equal(violations.length, 1);
-        assert.match(violations[0], /baseline hashes are missing before full-suite validation/u);
+        assert.match(violations[0], /baseline hashes are missing before task-test validation/u);
         assert.match(violations[0], /Run next-step to resolve task-mode policy/u);
         assert.match(violations[0], /reset the task with task-reset and enter it again/u);
         assert.match(violations[0], /do not regenerate its baseline hashes in place/u);
@@ -161,6 +164,30 @@ describe('workflow config work module boundaries', () => {
             false
         );
 
+        for (const [command, enabled, unsafe] of [
+            [UNCONFIGURED_FULL_SUITE_VALIDATION_COMMAND, true, false], ['npm test', false, false], ['npm test', true, false],
+            [[UNCONFIGURED_FULL_SUITE_VALIDATION_COMMAND], true, true], ['node other.js', true, true], ['node other.js', false, true]
+        ] as const) {
+            const baseline = SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE;
+            fs.writeFileSync(configPath, JSON.stringify({
+                ...baseline, full_suite_validation: { ...baseline.full_suite_validation, command, enabled }
+            }));
+            assert.equal(hasUnsafeIgnoredWorkflowConfigCompatibilityBaseline(repoRoot, LIVE_CONFIG_PATH), unsafe, `${command} ${enabled}`);
+        }
+
+        for (const approval of [true, false, 'false']) {
+            const baseline = SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE;
+            fs.writeFileSync(configPath, JSON.stringify({
+                ...baseline,
+                project_memory_maintenance: {
+                    ...baseline.project_memory_maintenance,
+                    require_user_approval_for_writes: approval
+                }
+            }));
+            assert.equal(hasUnsafeIgnoredWorkflowConfigCompatibilityBaseline(repoRoot, LIVE_CONFIG_PATH),
+                typeof approval !== 'boolean');
+        }
+
         fs.writeFileSync(
             configPath,
             `${JSON.stringify({
@@ -230,5 +257,25 @@ describe('workflow config work module boundaries', () => {
             included_scope_categories: ['tests'],
             included_changed_file_regexes: ['^src/']
         }, defaultRule), false);
+    });
+
+    it('reads the HEAD baseline relative to a project inside a larger Git repository', (context) => {
+        const top = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-config-subdir-'));
+        context.after(() => fs.rmSync(top, { recursive: true, force: true }));
+        const repoRoot = path.join(top, 'project');
+        const relativePath = 'config/workflow.json';
+        fs.mkdirSync(path.join(repoRoot, 'config'), { recursive: true });
+        fs.writeFileSync(path.join(repoRoot, relativePath), '{}\n');
+        const git = (...args: string[]) => execFileSync('git', ['-C', top, '-c', 'user.name=Test',
+            '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', ...args], { stdio: 'pipe' });
+        git('init');
+        git('add', '.');
+        git('commit', '-m', 'seed');
+        const hash = createHash('sha256').update('{}\n').digest('hex');
+        const state = getWorkflowConfigPreTaskBaselineState(repoRoot, { [relativePath]: hash });
+        assert.equal(state.changed_files.includes(relativePath), false);
+        fs.writeFileSync(path.join(repoRoot, relativePath), '{"changed":true}\n');
+        assert.equal(getWorkflowConfigPreTaskBaselineState(repoRoot, { [relativePath]: 'f'.repeat(64) })
+            .git_changed_files.includes(relativePath), true);
     });
 });

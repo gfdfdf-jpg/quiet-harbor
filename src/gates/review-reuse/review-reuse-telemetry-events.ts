@@ -1,14 +1,15 @@
-import { countNextStepWork } from '../../core/next-step-measurement';
 // Extracted from review-reuse-telemetry.ts; keep behavior changes covered by facade tests.
 import { normalizePath } from '../shared/helpers';
 import {
     type HistoricalReviewRecordedTelemetryMatchInput,
+    type ReviewReuseTelemetryDetails,
     type ReviewReuseTelemetryEventLike,
     type ReviewReuseTelemetryMatchInput,
     type ReviewReuseTelemetryMatchResult
 } from './review-reuse-telemetry-types';
 import {
     getReviewReuseTelemetryDetails,
+    isSha256,
     normalizeEventSequence,
     normalizeEventType,
     normalizeLowerString,
@@ -23,19 +24,68 @@ import {
     validateHistoricalReviewRecordedSnapshotBindings
 } from './review-reuse-telemetry-diagnostics';
 
+type RecordedReviewBindings = Omit<ReviewReuseTelemetryMatchInput, 'event' | 'reviewContextSha256' | 'reviewArtifactSha256'
+    | 'minTaskSequenceExclusive' | 'minEventSequenceExclusive'>;
+
+function readRecordedEventIntegrity(
+    event: ReviewReuseTelemetryEventLike | null | undefined
+): Pick<ReviewReuseTelemetryMatchResult, 'hasIntegrity' | 'taskSequence' | 'eventSha256'> {
+    const integrity = isPlainRecord(event?.integrity) ? event.integrity : {};
+    const taskSequence = normalizeTaskSequence(integrity);
+    const eventSha256 = normalizeLowerString(integrity.event_sha256);
+    return {
+        hasIntegrity: Number.isInteger(taskSequence) && isSha256(eventSha256),
+        taskSequence,
+        eventSha256: eventSha256 || null
+    };
+}
+
+export function readRecordedReviewerIdentity(details: Record<string, unknown>): string {
+    return String(
+        details.reviewer_identity
+            ?? details.reviewerIdentity
+            ?? details.reviewer_session_id
+            ?? details.reviewerSessionId
+            ?? ''
+    ).trim();
+}
+
+/** An omitted value is not compared; an explicit null requires the event to have none. */
+function matchesUnlessOmitted(actual: string, expected: string | null | undefined): boolean {
+    return expected === undefined || actual === normalizeLowerString(expected);
+}
+
+function matchesUnlessEmpty(actual: string, expected: string | null | undefined): boolean {
+    const normalized = normalizeLowerString(expected);
+    return !normalized || actual === normalized;
+}
+
+function recordedReviewBindingsMatch(actual: ReviewReuseTelemetryDetails, expected: RecordedReviewBindings): boolean {
+    const expectedReviewType = normalizeLowerString(expected.reviewType);
+    const codeScopeMatches = expectedReviewType === 'test' ? optionalTestReviewCodeScopeMatches : matchesUnlessOmitted;
+    const expectedReusedFromReceiptPath = normalizePath(expected.reusedFromReceiptPath || '').toLowerCase();
+    return actual.reviewType === expectedReviewType
+        && actual.receiptPath === normalizePath(expected.receiptPath).toLowerCase()
+        && matchesUnlessOmitted(actual.receiptSha256, expected.receiptSha256)
+        && matchesUnlessOmitted(actual.reviewContextReuseSha256, expected.reviewContextReuseSha256)
+        && matchesUnlessOmitted(actual.reviewTreeStateSha256, expected.reviewTreeStateSha256)
+        && matchesUnlessOmitted(actual.reviewScopeSha256, expected.reviewScopeSha256)
+        && codeScopeMatches(actual.codeScopeSha256, expected.codeScopeSha256)
+        && (!expectedReusedFromReceiptPath || actual.reusedFromReceiptPath === expectedReusedFromReceiptPath)
+        && matchesUnlessOmitted(actual.reusedFromReceiptSha256, expected.reusedFromReceiptSha256)
+        && matchesUnlessEmpty(actual.reusedFromReviewContextSha256, expected.reusedFromReviewContextSha256)
+        && matchesUnlessEmpty(actual.reusedFromReviewContextReuseSha256, expected.reusedFromReviewContextReuseSha256)
+        && matchesUnlessEmpty(actual.reusedFromReviewTreeStateSha256, expected.reusedFromReviewTreeStateSha256)
+        && matchesUnlessOmitted(actual.reusedFromReviewScopeSha256, expected.reusedFromReviewScopeSha256)
+        && codeScopeMatches(actual.reusedFromCodeScopeSha256, expected.reusedFromCodeScopeSha256);
+}
+
 export function validateHistoricalReviewRecordedTelemetryEventMatch(
     input: HistoricalReviewRecordedTelemetryMatchInput
 ): ReviewReuseTelemetryMatchResult {
     const event = input.event;
-    const integrity = isPlainRecord(event?.integrity) ? event?.integrity : {};
-    const taskSequence = normalizeTaskSequence(integrity);
-    const eventSha256 = normalizeLowerString(integrity.event_sha256);
-    const hasIntegrity = Number.isInteger(taskSequence) && !!eventSha256 && /^[0-9a-f]{64}$/.test(eventSha256);
-    const base = {
-        hasIntegrity,
-        taskSequence,
-        eventSha256: eventSha256 || null
-    };
+    const base = readRecordedEventIntegrity(event);
+    const { hasIntegrity, taskSequence } = base;
     if (!event) {
         return { ...base, matched: false, reason: 'missing_event' };
     }
@@ -54,84 +104,27 @@ export function validateHistoricalReviewRecordedTelemetryEventMatch(
     }
 
     const details = isPlainRecord(event.details) ? event.details : {};
+    const actual = getReviewReuseTelemetryDetails(details);
     const expectedTaskId = String(input.taskId || '').trim();
     const eventTaskId = String(details.task_id ?? details.taskId ?? '').trim();
-    const expectedReviewType = normalizeLowerString(input.reviewType);
-    const isTestReview = expectedReviewType === 'test';
-    const expectedReceiptPath = normalizePath(input.receiptPath).toLowerCase();
-    const expectedReceiptSha256 = normalizeLowerString(input.receiptSha256);
-    const expectedReviewContextSha256 = normalizeLowerString(input.reviewContextSha256);
-    const expectedReviewContextReuseSha256 = normalizeLowerString(input.reviewContextReuseSha256);
-    const expectedReviewTreeStateSha256 = normalizeLowerString(input.reviewTreeStateSha256);
-    const expectedReviewScopeSha256 = normalizeLowerString(input.reviewScopeSha256);
-    const expectedCodeScopeSha256 = normalizeLowerString(input.codeScopeSha256);
-    const expectedReviewArtifactSha256 = normalizeLowerString(input.reviewArtifactSha256);
-    const expectedExecutionMode = normalizeLowerString(input.reviewerExecutionMode);
     const expectedReviewerIdentity = String(input.reviewerIdentity || '').trim();
-    const eventReviewerIdentity = String(
-        details.reviewer_identity
-            ?? details.reviewerIdentity
-            ?? details.reviewer_session_id
-            ?? details.reviewerSessionId
-            ?? ''
-    ).trim();
-    const eventProvenance = isPlainRecord(details.reviewer_provenance ?? details.reviewerProvenance)
-        ? details.reviewer_provenance ?? details.reviewerProvenance
-        : null;
-    const expectedProvenance = isPlainRecord(input.reviewerProvenance)
-        ? input.reviewerProvenance
-        : null;
-    const expectedReusedFromReceiptPath = normalizePath(input.reusedFromReceiptPath || '').toLowerCase();
-    const expectedReusedFromReceiptSha256 = normalizeLowerString(input.reusedFromReceiptSha256);
-    const expectedReusedFromReviewContextSha256 = normalizeLowerString(input.reusedFromReviewContextSha256);
-    const expectedReusedFromReviewContextReuseSha256 = normalizeLowerString(input.reusedFromReviewContextReuseSha256);
-    const expectedReusedFromReviewTreeStateSha256 = normalizeLowerString(input.reusedFromReviewTreeStateSha256);
-    const expectedReusedFromReviewScopeSha256 = normalizeLowerString(input.reusedFromReviewScopeSha256);
-    const expectedReusedFromCodeScopeSha256 = normalizeLowerString(input.reusedFromCodeScopeSha256);
-
     if (
         (expectedTaskId && eventTaskId !== expectedTaskId)
-        || normalizeLowerString(details.review_type ?? details.reviewType) !== expectedReviewType
-        || normalizePath(details.receipt_path ?? details.receiptPath ?? '').toLowerCase() !== expectedReceiptPath
-        || (input.receiptSha256 !== undefined
-            && normalizeLowerString(details.receipt_sha256 ?? details.receiptSha256) !== expectedReceiptSha256)
-        || normalizeLowerString(details.review_context_sha256 ?? details.reviewContextSha256) !== expectedReviewContextSha256
-        || (input.reviewContextReuseSha256 !== undefined
-            && normalizeLowerString(details.review_context_reuse_sha256 ?? details.reviewContextReuseSha256) !== expectedReviewContextReuseSha256)
-        || (input.reviewTreeStateSha256 !== undefined
-            && normalizeLowerString(details.review_tree_state_sha256 ?? details.reviewTreeStateSha256) !== expectedReviewTreeStateSha256)
-        || (input.reviewScopeSha256 !== undefined
-            && normalizeLowerString(details.review_scope_sha256 ?? details.reviewScopeSha256) !== expectedReviewScopeSha256)
-        || (isTestReview
-            ? !optionalTestReviewCodeScopeMatches(details.code_scope_sha256 ?? details.codeScopeSha256, expectedCodeScopeSha256)
-            : input.codeScopeSha256 !== undefined
-                && normalizeLowerString(details.code_scope_sha256 ?? details.codeScopeSha256) !== expectedCodeScopeSha256)
-        || normalizeLowerString(details.review_artifact_sha256 ?? details.reviewArtifactSha256) !== expectedReviewArtifactSha256
-        || (expectedReusedFromReceiptPath
-            && normalizePath(details.reused_from_receipt_path ?? details.reusedFromReceiptPath ?? '').toLowerCase() !== expectedReusedFromReceiptPath)
-        || (input.reusedFromReceiptSha256 !== undefined
-            && normalizeLowerString(details.reused_from_receipt_sha256 ?? details.reusedFromReceiptSha256) !== expectedReusedFromReceiptSha256)
-        || (expectedReusedFromReviewContextSha256
-            && normalizeLowerString(details.reused_from_review_context_sha256 ?? details.reusedFromReviewContextSha256) !== expectedReusedFromReviewContextSha256)
-        || (expectedReusedFromReviewContextReuseSha256
-            && normalizeLowerString(details.reused_from_review_context_reuse_sha256 ?? details.reusedFromReviewContextReuseSha256) !== expectedReusedFromReviewContextReuseSha256)
-        || (expectedReusedFromReviewTreeStateSha256
-            && normalizeLowerString(details.reused_from_review_tree_state_sha256 ?? details.reusedFromReviewTreeStateSha256) !== expectedReusedFromReviewTreeStateSha256)
-        || (input.reusedFromReviewScopeSha256 !== undefined
-            && normalizeLowerString(details.reused_from_review_scope_sha256 ?? details.reusedFromReviewScopeSha256) !== expectedReusedFromReviewScopeSha256)
-        || (isTestReview
-            ? !optionalTestReviewCodeScopeMatches(
-                details.reused_from_code_scope_sha256 ?? details.reusedFromCodeScopeSha256,
-                expectedReusedFromCodeScopeSha256
-            )
-            : input.reusedFromCodeScopeSha256 !== undefined
-                && normalizeLowerString(details.reused_from_code_scope_sha256 ?? details.reusedFromCodeScopeSha256) !== expectedReusedFromCodeScopeSha256)
-        || (expectedExecutionMode && normalizeLowerString(details.reviewer_execution_mode ?? details.reviewerExecutionMode) !== expectedExecutionMode)
-        || (expectedReviewerIdentity && eventReviewerIdentity !== expectedReviewerIdentity)
+        || actual.reviewContextSha256 !== normalizeLowerString(input.reviewContextSha256)
+        || actual.reviewArtifactSha256 !== normalizeLowerString(input.reviewArtifactSha256)
+        || !recordedReviewBindingsMatch(actual, input)
+        || !matchesUnlessEmpty(
+            normalizeLowerString(details.reviewer_execution_mode ?? details.reviewerExecutionMode),
+            input.reviewerExecutionMode
+        )
+        || (expectedReviewerIdentity && readRecordedReviewerIdentity(details) !== expectedReviewerIdentity)
     ) {
         return { ...base, matched: false, reason: 'details_mismatch' };
     }
-    if (expectedProvenance && !reviewerProvenanceMatches(eventProvenance, expectedProvenance)) {
+    if (
+        isPlainRecord(input.reviewerProvenance)
+        && !reviewerProvenanceMatches(details.reviewer_provenance ?? details.reviewerProvenance, input.reviewerProvenance)
+    ) {
         return { ...base, matched: false, reason: 'provenance_mismatch' };
     }
     if (input.verifyReceiptSnapshot === true) {
@@ -161,15 +154,8 @@ export function validateReviewReuseRecordedEventMatch(
     input: ReviewReuseTelemetryMatchInput
 ): ReviewReuseTelemetryMatchResult {
     const event = input.event;
-    const taskSequence = normalizeTaskSequence(event?.integrity);
-    const integrity = isPlainRecord(event?.integrity) ? event?.integrity : {};
-    const eventSha256 = normalizeLowerString(integrity.event_sha256);
-    const hasIntegrity = Number.isInteger(taskSequence) && !!eventSha256 && /^[0-9a-f]{64}$/.test(eventSha256);
-    const base = {
-        hasIntegrity,
-        taskSequence,
-        eventSha256: eventSha256 || null
-    };
+    const base = readRecordedEventIntegrity(event);
+    const { hasIntegrity, taskSequence } = base;
     if (!event) {
         return { ...base, matched: false, reason: 'missing_event' };
     }
@@ -187,96 +173,15 @@ export function validateReviewReuseRecordedEventMatch(
         return { ...base, matched: false, reason: 'before_min_event_sequence' };
     }
 
-    const details = isPlainRecord(event.details) ? event.details : {};
-    const actual = getReviewReuseTelemetryDetails(details);
-    const expectedReviewType = normalizeLowerString(input.reviewType);
-    const isTestReview = expectedReviewType === 'test';
-    const expectedReceiptPath = normalizePath(input.receiptPath).toLowerCase();
-    const expectedReceiptSha256 = normalizeLowerString(input.receiptSha256);
-    const expectedReviewContextSha256 = normalizeLowerString(input.reviewContextSha256);
-    const expectedReviewContextReuseSha256 = normalizeLowerString(input.reviewContextReuseSha256);
-    const expectedReviewTreeStateSha256 = normalizeLowerString(input.reviewTreeStateSha256);
-    const expectedReviewScopeSha256 = normalizeLowerString(input.reviewScopeSha256);
-    const expectedCodeScopeSha256 = normalizeLowerString(input.codeScopeSha256);
-    const expectedReviewArtifactSha256 = normalizeLowerString(input.reviewArtifactSha256);
-    const expectedReusedFromReceiptPath = normalizePath(input.reusedFromReceiptPath || '').toLowerCase();
-    const expectedReusedFromReceiptSha256 = normalizeLowerString(input.reusedFromReceiptSha256);
-    const expectedReusedFromReviewContextSha256 = normalizeLowerString(input.reusedFromReviewContextSha256);
-    const expectedReusedFromReviewContextReuseSha256 = normalizeLowerString(input.reusedFromReviewContextReuseSha256);
-    const expectedReusedFromReviewTreeStateSha256 = normalizeLowerString(input.reusedFromReviewTreeStateSha256);
-    const expectedReusedFromReviewScopeSha256 = normalizeLowerString(input.reusedFromReviewScopeSha256);
-    const expectedReusedFromCodeScopeSha256 = normalizeLowerString(input.reusedFromCodeScopeSha256);
-
+    const actual = getReviewReuseTelemetryDetails(event.details);
     if (
-        actual.reviewType !== expectedReviewType
-        || actual.reusedExistingReview !== true
-        || actual.receiptPath !== expectedReceiptPath
-        || (input.receiptSha256 !== undefined && actual.receiptSha256 !== expectedReceiptSha256)
-        || (expectedReviewContextSha256 && actual.reviewContextSha256 !== expectedReviewContextSha256)
-        || (input.reviewContextReuseSha256 !== undefined && actual.reviewContextReuseSha256 !== expectedReviewContextReuseSha256)
-        || (input.reviewTreeStateSha256 !== undefined && actual.reviewTreeStateSha256 !== expectedReviewTreeStateSha256)
-        || (input.reviewScopeSha256 !== undefined && actual.reviewScopeSha256 !== expectedReviewScopeSha256)
-        || (isTestReview
-            ? !optionalTestReviewCodeScopeMatches(details.code_scope_sha256 ?? details.codeScopeSha256, expectedCodeScopeSha256)
-            : input.codeScopeSha256 !== undefined && actual.codeScopeSha256 !== expectedCodeScopeSha256)
-        || (expectedReviewArtifactSha256 && actual.reviewArtifactSha256 !== expectedReviewArtifactSha256)
-        || (expectedReusedFromReceiptPath && actual.reusedFromReceiptPath !== expectedReusedFromReceiptPath)
-        || (input.reusedFromReceiptSha256 !== undefined && actual.reusedFromReceiptSha256 !== expectedReusedFromReceiptSha256)
-        || (expectedReusedFromReviewContextSha256 && actual.reusedFromReviewContextSha256 !== expectedReusedFromReviewContextSha256)
-        || (expectedReusedFromReviewContextReuseSha256 && actual.reusedFromReviewContextReuseSha256 !== expectedReusedFromReviewContextReuseSha256)
-        || (expectedReusedFromReviewTreeStateSha256 && actual.reusedFromReviewTreeStateSha256 !== expectedReusedFromReviewTreeStateSha256)
-        || (input.reusedFromReviewScopeSha256 !== undefined
-            && actual.reusedFromReviewScopeSha256 !== expectedReusedFromReviewScopeSha256)
-        || (isTestReview
-            ? !optionalTestReviewCodeScopeMatches(
-                details.reused_from_code_scope_sha256 ?? details.reusedFromCodeScopeSha256,
-                expectedReusedFromCodeScopeSha256
-            )
-            : input.reusedFromCodeScopeSha256 !== undefined
-                && actual.reusedFromCodeScopeSha256 !== expectedReusedFromCodeScopeSha256)
+        actual.reusedExistingReview !== true
+        || !matchesUnlessEmpty(actual.reviewContextSha256, input.reviewContextSha256)
+        || !matchesUnlessEmpty(actual.reviewArtifactSha256, input.reviewArtifactSha256)
+        || !recordedReviewBindingsMatch(actual, input)
     ) {
         return { ...base, matched: false, reason: 'details_mismatch' };
     }
     return { ...base, matched: true, reason: null };
-}
-
-export function findMatchingHistoricalReviewRecordedTelemetryEvent<T extends ReviewReuseTelemetryEventLike>(
-    events: readonly T[],
-    options: Omit<HistoricalReviewRecordedTelemetryMatchInput, 'event'>
-): T | null {
-    for (let index = events.length - 1; index >= 0; index -= 1) {
-        countNextStepWork('visit:review-reuse-telemetry-events:event:246');
-        const event = events[index];
-        const taskSequence = normalizeTaskSequence(event.integrity);
-        if (options.maxTaskSequenceExclusive != null && taskSequence != null && taskSequence >= options.maxTaskSequenceExclusive) {
-            continue;
-        }
-        const eventSequence = normalizeEventSequence(event.sequence);
-        if (options.maxEventSequenceExclusive != null && eventSequence != null && eventSequence >= options.maxEventSequenceExclusive) {
-            continue;
-        }
-        if (validateHistoricalReviewRecordedTelemetryEventMatch({ ...options, event }).matched) {
-            return event;
-        }
-    }
-    return null;
-}
-
-export function findMatchingReviewReuseRecordedTelemetryEvent<T extends ReviewReuseTelemetryEventLike>(
-    events: readonly T[],
-    options: Omit<ReviewReuseTelemetryMatchInput, 'event'>
-): T | null {
-    for (let index = events.length - 1; index >= 0; index -= 1) {
-        countNextStepWork('visit:review-reuse-telemetry-events:event:267');
-        const event = events[index];
-        const eventSequence = normalizeEventSequence(event.sequence);
-        if (options.minEventSequenceExclusive != null && eventSequence != null && eventSequence <= options.minEventSequenceExclusive) {
-            break;
-        }
-        if (validateReviewReuseRecordedEventMatch({ ...options, event }).matched) {
-            return event;
-        }
-    }
-    return null;
 }
 

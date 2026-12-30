@@ -11,8 +11,6 @@ import {
 import {
     prepareReviewDiffFixture,
     seedInitAnswers,
-    seedReusableReviewEvidence,
-    writeCleanReviewArtifact,
     writeCompilePassEvidence,
     writePreflight
 } from './cli/commands/gate-test-seed-helpers';
@@ -121,33 +119,6 @@ export function prepareGateFixtureReviewDiff(fixture: GateFixture, preflightPath
 
 export function writeGateFixtureCompilePass(fixture: GateFixture, preflightPath: string): void {
     writeCompilePassEvidence(fixture.repoRoot, fixture.taskId, preflightPath);
-}
-
-export function writeGateFixtureReviewReceipt(
-    fixture: GateFixture,
-    reviewKey: string,
-    verdict: string
-): void {
-    writeCleanReviewArtifact(fixture.repoRoot, fixture.taskId, reviewKey, verdict);
-}
-
-export function seedGateFixtureReusableReview(
-    fixture: GateFixture,
-    reviewKey: string,
-    verdict: string,
-    preflightPath: string,
-    reviewContextPath: string,
-    reviewerIdentity?: string
-): string {
-    return seedReusableReviewEvidence(
-        fixture.repoRoot,
-        fixture.taskId,
-        reviewKey,
-        verdict,
-        preflightPath,
-        reviewContextPath,
-        reviewerIdentity
-    );
 }
 
 export function gateFixtureOperatorConfirmationArgs(

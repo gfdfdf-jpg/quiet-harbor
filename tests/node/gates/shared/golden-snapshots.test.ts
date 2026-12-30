@@ -1,10 +1,3 @@
-/**
- * Golden snapshot tests for completion gate and compile-gate behavior.
- *
- * These tests lock down the deterministic output shapes of gate functions
- * including stage sequence validation, compile command classification,
- * and completion evidence structures.
- */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -27,10 +20,6 @@ import {
     getCompileFailureStrategyConfig
 } from '../../../../src/gate-runtime/output-filters';
 
-// ============================================================================
-// STAGE_SEQUENCE_ORDER — golden constant
-// ============================================================================
-
 describe('golden: STAGE_SEQUENCE_ORDER', () => {
     it('has exact canonical ordering', () => {
         assert.deepEqual([...STAGE_SEQUENCE_ORDER], [
@@ -50,10 +39,6 @@ describe('golden: STAGE_SEQUENCE_ORDER', () => {
         assert.ok(Object.isFrozen(STAGE_SEQUENCE_ORDER));
     });
 });
-
-// ============================================================================
-// collectOrderedTimelineEvents — golden JSONL parsing
-// ============================================================================
 
 describe('golden: collectOrderedTimelineEvents', () => {
     function writeTempJsonl(lines: string[]): { filePath: string; dir: string } {
@@ -92,7 +77,6 @@ describe('golden: collectOrderedTimelineEvents', () => {
             assert.equal(events[2].sequence, 2);
             assert.equal(events[2].details, null);
 
-            // Entry shape contract
             for (const entry of events) {
                 assert.deepEqual(Object.keys(entry).sort(), [
                     'actor', 'details', 'event_type', 'integrity', 'outcome', 'sequence', 'task_id', 'timestamp_utc'
@@ -149,10 +133,6 @@ describe('golden: collectOrderedTimelineEvents', () => {
         }
     });
 });
-
-// ============================================================================
-// validateStageSequence — golden evidence shapes
-// ============================================================================
 
 describe('golden: validateStageSequence', () => {
     function makeEvents(types: string[]): TimelineEventEntry[] {
@@ -313,10 +293,6 @@ describe('golden: validateStageSequence', () => {
     });
 });
 
-// ============================================================================
-// getCompileCommandProfile — golden classification matrix
-// ============================================================================
-
 describe('golden: getCompileCommandProfile', () => {
     const testCases: Array<{ command: string; kind: string; strategy: string; label: string; failure_profile: string; success_profile: string }> = [
         // Node build tools
@@ -377,10 +353,6 @@ describe('golden: getCompileCommandProfile', () => {
     });
 });
 
-// ============================================================================
-// getCompileCommands — golden markdown extraction
-// ============================================================================
-
 describe('golden: getCompileCommands', () => {
     it('extracts commands from Compile Gate section', () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'golden-cmds-'));
@@ -408,10 +380,6 @@ describe('golden: getCompileCommands', () => {
     });
 });
 
-// ============================================================================
-// getCompileFailureStrategyConfig — golden strategy configs
-// ============================================================================
-
 describe('golden: getCompileFailureStrategyConfig', () => {
     const strategies = ['maven', 'gradle', 'node', 'cargo', 'dotnet', 'go'];
 
@@ -427,7 +395,6 @@ describe('golden: getCompileFailureStrategyConfig', () => {
             assert.ok(config.full_patterns.length > 0, `${strategy} must have full patterns`);
             assert.ok(config.degraded_patterns.length > 0, `${strategy} must have degraded patterns`);
 
-            // Patterns must be valid regexes
             for (const pattern of config.full_patterns) {
                 assert.doesNotThrow(() => new RegExp(pattern), `invalid full pattern in ${strategy}: ${pattern}`);
             }

@@ -14,8 +14,7 @@ import {
     getBackupSnapshotsRoot,
     listBackups,
     previewBackupDeletion,
-    pruneBackups,
-    resolveBackupRestoreSnapshotPath
+    pruneBackups
 } from '../../../src/lifecycle/backups';
 import {
     getRollbackRecordsPath,
@@ -30,6 +29,11 @@ function makeWorkspace(prefix: string) {
     fs.mkdirSync(path.join(bundleRoot, 'runtime'), { recursive: true });
     fs.writeFileSync(path.join(bundleRoot, 'VERSION'), '1.0.0\n', 'utf8');
     return { targetRoot, bundleRoot };
+}
+
+function restorableSnapshotPath(targetRoot: string, snapshotId: string): string | undefined {
+    const backup = listBackups(targetRoot).find((entry) => entry.id === snapshotId);
+    return backup?.health === 'AVAILABLE' ? backup.restoreSnapshotPath : undefined;
 }
 
 function seedRollbackSnapshot(targetRoot: string, name: string): string {
@@ -85,8 +89,6 @@ describe('backup backend inventory', () => {
             assert.equal(update.health, 'AVAILABLE');
             assert.equal(update.recordCount, 1);
             assert.ok(update.sizeBytes > 0, 'update backup size should be reported');
-            assert.equal(resolveBackupRestoreSnapshotPath(targetRoot, update.id), update.snapshotPath);
-            assert.equal(resolveBackupRestoreSnapshotPath(targetRoot, update.relativeSnapshotPath), update.snapshotPath);
 
             assert.equal(scheduled.reason, 'scheduled');
             assert.equal(fs.existsSync(getRollbackRecordsPath(scheduled.snapshotPath)), true);
@@ -94,13 +96,13 @@ describe('backup backend inventory', () => {
             assert.ok(scheduled.sizeBytes > 0, 'scheduled backup size should be reported');
             assert.equal(manual.reason, 'manual');
             assert.equal(manual.health, 'AVAILABLE');
-            assert.equal(resolveBackupRestoreSnapshotPath(targetRoot, manual.id), manual.snapshotPath);
+            assert.equal(restorableSnapshotPath(targetRoot, manual.id), manual.snapshotPath);
         } finally {
             removePathRecursive(targetRoot);
         }
     });
 
-    it('diagnoses missing records and refuses restore bridge for unrestorable backups', () => {
+    it('diagnoses missing records of unrestorable backups', () => {
         const { targetRoot } = makeWorkspace('gao-backups-health-');
         try {
             const brokenSnapshotPath = path.join(
@@ -117,10 +119,6 @@ describe('backup backend inventory', () => {
             assert.equal(backup.reason, 'scheduled');
             assert.equal(backup.health, 'MISSING_RECORDS');
             assert.match(backup.healthMessage || '', /Rollback records file not found/);
-            assert.throws(
-                () => resolveBackupRestoreSnapshotPath(targetRoot, backup.id),
-                /not restorable/
-            );
         } finally {
             removePathRecursive(targetRoot);
         }
@@ -213,7 +211,7 @@ describe('guarded selected backup deletion', () => {
             assert.deepEqual(removed.removedIds, [ids[0]]);
             assert.equal(removed.totalFreedBytes, broken.totalSizeBytes);
             assert.equal(removed.inventory.every(backup => backup.health === 'AVAILABLE'), true);
-            assert.equal(resolveBackupRestoreSnapshotPath(targetRoot, ids[1]), snapshots[1]);
+            assert.equal(restorableSnapshotPath(targetRoot, ids[1]), snapshots[1]);
         } finally { removePathRecursive(targetRoot); }
     });
 
@@ -239,7 +237,7 @@ describe('guarded selected backup deletion', () => {
             assert.equal(result.totalFreedBytes, preview.totalSizeBytes);
             assert.equal(fs.existsSync(payload), false);
             assert.equal(fs.existsSync(snapshots[0]), false);
-            assert.equal(resolveBackupRestoreSnapshotPath(targetRoot, ids[1]), snapshots[1]);
+            assert.equal(restorableSnapshotPath(targetRoot, ids[1]), snapshots[1]);
         } finally { removePathRecursive(targetRoot); }
     });
 
@@ -303,7 +301,7 @@ describe('guarded selected backup deletion', () => {
             assert.deepEqual(result.inventory.map(backup => backup.id), [ids[1]]);
             assert.equal(fs.existsSync(snapshots[0]), false);
             assert.equal(fs.existsSync(snapshots[2]), false);
-            assert.equal(resolveBackupRestoreSnapshotPath(targetRoot, ids[1]), snapshots[1]);
+            assert.equal(restorableSnapshotPath(targetRoot, ids[1]), snapshots[1]);
             assert.equal(fs.readFileSync(unrelated, 'utf8'), 'preserved');
         } finally { removePathRecursive(targetRoot); }
     });
@@ -405,7 +403,7 @@ describe('guarded selected backup deletion', () => {
                 targetRoot, snapshotIds: [ids[0]], confirmationToken: preview.confirmationToken, confirm: true
             });
             assert.equal(result.result, 'SUCCESS');
-            assert.equal(resolveBackupRestoreSnapshotPath(targetRoot, ids[1]), snapshots[1]);
+            assert.equal(restorableSnapshotPath(targetRoot, ids[1]), snapshots[1]);
         } finally { removePathRecursive(targetRoot); }
     });
 
@@ -524,8 +522,8 @@ describe('guarded selected backup deletion', () => {
             assert.equal(result.totalFreedBytes,
                 [...before].filter(([file]) => !fs.existsSync(file)).reduce((sum, [, bytes]) => sum + bytes, 0));
             assert.equal(fs.existsSync(blocked), true);
-            assert.equal(resolveBackupRestoreSnapshotPath(targetRoot, ids[1]), snapshots[1]);
-            assert.equal(resolveBackupRestoreSnapshotPath(targetRoot, ids[2]), snapshots[2]);
+            assert.equal(restorableSnapshotPath(targetRoot, ids[1]), snapshots[1]);
+            assert.equal(restorableSnapshotPath(targetRoot, ids[2]), snapshots[2]);
         } finally { t.mock.restoreAll(); removePathRecursive(targetRoot); }
     });
 
@@ -576,7 +574,7 @@ describe('guarded selected backup deletion', () => {
                 for (const [file, bytes] of untouched) {
                     if (file.startsWith(snapshots[2] + path.sep)) assert.deepEqual(fs.readFileSync(file), bytes);
                 }
-                assert.equal(resolveBackupRestoreSnapshotPath(targetRoot, ids[2]), snapshots[2]);
+                assert.equal(restorableSnapshotPath(targetRoot, ids[2]), snapshots[2]);
             } finally { t.mock.restoreAll(); removePathRecursive(targetRoot); }
         });
     }

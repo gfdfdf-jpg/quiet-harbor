@@ -13,6 +13,38 @@ import {
 } from '../../../../../../src/cli/commands/gate-flows/recovery/recovery-flow-replay-scope';
 
 describe('cli/commands/gate-flows/recovery replay scope', () => {
+    it('retains declared audit targets independently of coherent restart classification scope', () => {
+        const targets = ['tests/PartnerCrmDraftPostgresIntegrationTest.java', 'tests/PartnerIsolationPostgresIntegrationTest.java'];
+        const previousMode = { planned_changed_files: targets };
+        const previousPreflight = { detection_source: 'explicit_changed_files', changed_files: [] };
+        const replay = resolveReplayScope({}, previousPreflight as never, previousMode);
+
+        assert.deepEqual(replay.plannedChangedFiles, targets);
+        assert.deepEqual(replay.changedFiles, []);
+        assert.equal(replay.detectionSource, 'explicit_changed_files');
+
+        const emptyExplicit = resolveReplayScope({ changedFiles: [] }, previousPreflight as never, previousMode);
+        assert.deepEqual(emptyExplicit.plannedChangedFiles, targets);
+        assert.deepEqual(emptyExplicit.changedFiles, []);
+        const emptyAuto = resolveReplayScope({}, { detection_source: 'git_auto_current_workspace', changed_files: [] } as never, previousMode);
+        assert.deepEqual(emptyAuto.plannedChangedFiles, targets);
+        assert.equal(emptyAuto.changedFiles, undefined);
+    });
+
+    it('retains declarations with explicit or staged changed files without classifying declarations as edits', () => {
+        const previousMode = { planned_changed_files: ['tests/unchanged.test.ts'] };
+        const previousPreflight = {
+            detection_source: 'git_auto_current_workspace', changed_files: ['src/previous.ts'], include_untracked: false
+        };
+        const explicit = resolveReplayScope({ changedFiles: ['src/new.ts'] }, previousPreflight as never, previousMode);
+        assert.deepEqual(explicit.plannedChangedFiles, ['src/new.ts', 'tests/unchanged.test.ts']);
+        assert.deepEqual(explicit.changedFiles, ['src/new.ts']);
+        const staged = resolveReplayScope({ useStaged: true }, previousPreflight as never, previousMode);
+        assert.deepEqual(staged.plannedChangedFiles, ['src/previous.ts', 'tests/unchanged.test.ts']);
+        assert.equal(staged.changedFiles, undefined);
+        assert.equal(staged.useStaged, true);
+    });
+
     it('honors explicit empty scope and staged options before previous detection source', () => {
         const previousPreflight = {
             detection_source: 'git_staged_plus_untracked',
@@ -128,13 +160,13 @@ describe('cli/commands/gate-flows/recovery replay scope', () => {
                 'src/local-baseline.ts',
                 'src/notes/untouched-baseline.md'
             ],
-            triggers: {
+            preflight: { triggers: {
                 dirty_workspace_task_owned_files: ['src/gates/task-owned.ts'],
                 dirty_workspace_untouched_baseline_files: [
                     'src/local-baseline.ts',
                     'src/notes/untouched-baseline.md'
                 ]
-            }
+            } }
         };
 
         const replayScope = resolveReplayScope({}, previousPreflight as never);
@@ -151,9 +183,9 @@ describe('cli/commands/gate-flows/recovery replay scope', () => {
                 'src/gates/task-owned.ts',
                 'src/local-baseline.ts'
             ],
-            triggers: {
+            preflight: { triggers: {
                 unrelated_recovery_trigger: true
-            }
+            } }
         };
 
         const replayScope = resolveReplayScope({}, previousPreflight as never);
@@ -177,13 +209,13 @@ describe('cli/commands/gate-flows/recovery replay scope', () => {
                 'src/local-baseline.ts',
                 'src/notes/untouched-baseline.md'
             ],
-            triggers: {
+            preflight: { triggers: {
                 dirty_workspace_task_owned_files: ['src/gates/task-owned.ts'],
                 dirty_workspace_untouched_baseline_files: [
                     'src/local-baseline.ts',
                     'src/notes/untouched-baseline.md'
                 ]
-            }
+            } }
         };
         const previousTaskMode = {
             dirty_workspace_baseline: {
@@ -203,5 +235,20 @@ describe('cli/commands/gate-flows/recovery replay scope', () => {
         assert.deepEqual(replayScope.plannedChangedFiles, ['src/gates/task-owned.ts']);
         assert.deepEqual(replayScope.changedFiles, ['src/gates/task-owned.ts']);
         assert.equal(replayScope.detectionSource, 'explicit_changed_files');
+
+        const named = { changedFiles: ['CHANGELOG.md'] };
+        const expanded = resolveReviewCycleReplayScope(named, previousPreflight as never, previousTaskMode as never);
+        assert.deepEqual(expanded.plannedChangedFiles, ['CHANGELOG.md', 'src/gates/task-owned.ts']);
+        assert.deepEqual(expanded.changedFiles, named.changedFiles);
+        const second = resolveReviewCycleReplayScope({ changedFiles: ['tests/new.ts'] },
+            { detection_source: 'explicit_changed_files', changed_files: expanded.changedFiles } as never,
+            { ...previousTaskMode, planned_changed_files: expanded.plannedChangedFiles } as never);
+        assert.deepEqual(second.plannedChangedFiles, ['CHANGELOG.md', 'src/gates/task-owned.ts', 'tests/new.ts']);
+        const clean = resolveReviewCycleReplayScope(named, previousPreflight as never, {} as never);
+        assert.deepEqual(clean.plannedChangedFiles, named.changedFiles);
+        const staged = resolveReviewCycleReplayScope(named,
+            { ...previousPreflight, detection_source: 'git_staged_only' } as never, previousTaskMode as never);
+        assert.deepEqual(staged.plannedChangedFiles, named.changedFiles);
+        assert.equal(staged.explicitStagedReplay, true);
     });
 });

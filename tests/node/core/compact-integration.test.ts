@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { applyCompactSettingOptions, compactSettingsFromConfig, COMPACT_SETTING_REGISTRY } from '../../../src/core/compact/setting-definitions';
+import { parseBooleanText } from '../../../src/cli/commands/workflow/workflow-command-parsing';
 import { compactGuidance } from '../../../src/core/compact/guidance';
 import { cleanupCompactAtTaskBoundary } from '../../../src/core/compact/lifecycle';
 import { CompactCapture, withCompactStore, readCompactOutput } from '../../../src/core/compact/store';
@@ -14,11 +15,14 @@ import { getUpdateRollbackItems } from '../../../src/lifecycle/update/update';
 
 test('compact settings share typed CLI and UI metadata with cross-limit validation', () => {
     assert.equal(COMPACT_SETTING_REGISTRY.entries.length, 13);
-    const result = applyCompactSettingOptions({}, { 'compact-enabled': 'false', 'compact-preview-lines': '8' });
+    const result = applyCompactSettingOptions({}, { 'compact-enabled': 'false', 'compact-preview-lines': '8' }, parseBooleanText);
     assert.equal(compactSettingsFromConfig(result.config).enabled, false);
     assert.equal(result.config.preview_lines, 8);
-    assert.throws(() => applyCompactSettingOptions({}, { 'compact-task-bytes': '1' }));
-    assert.throws(() => applyCompactSettingOptions({}, { 'compact-enabled': 'yes' }));
+    assert.throws(() => applyCompactSettingOptions({}, { 'compact-task-bytes': '1' }, parseBooleanText));
+    // Compact switches take the workflow boolean spellings, like every other boolean setting.
+    assert.equal(applyCompactSettingOptions({}, { 'compact-enabled': 'off' }, parseBooleanText).config.enabled, false);
+    assert.equal(applyCompactSettingOptions({ enabled: false }, { 'compact-enabled': 'yes' }, parseBooleanText).config.enabled, true);
+    assert.throws(() => applyCompactSettingOptions({}, { 'compact-enabled': 'maybe' }, parseBooleanText), /--compact-enabled must be one of/u);
 });
 
 test('task boundary cleanup preserves unfinished tasks and removes completed output', async t => {

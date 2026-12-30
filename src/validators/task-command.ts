@@ -4,6 +4,7 @@ import { buildActiveProfileGuidance, buildTaskStartNavigatorPrompt } from '../co
 import { assertCanonicalTaskId } from '../core/task-ids';
 import { getProfileEntry, loadProfilesData, type ProfilesData } from '../policy/profile-resolver';
 import { readCanonicalActiveQueueRows } from '../reports/report-data/task-queue';
+import { readReviewFollowUpRecommendationProblem } from './task-recommendation-follow-up';
 
 export interface ProfileTaskHint {
     activeProfile: string | null;
@@ -13,6 +14,7 @@ export interface ProfileTaskHint {
 export interface ExecutableTaskQueueResolution {
     taskId: string | null;
     queuePresent: boolean;
+    followUpRecovery: string[];
 }
 
 const DEFAULT_TASK_ID_PLACEHOLDER = '<task-id>';
@@ -78,9 +80,11 @@ function buildExecuteTaskCommand(taskId: string): string {
 export function resolveExecutableTaskQueue(targetRoot: string): ExecutableTaskQueueResolution {
     const activeQueue = readCanonicalActiveQueueRows(targetRoot);
     if (activeQueue.unavailable.some((entry) => entry.reason.includes('not found'))) {
-        return { taskId: null, queuePresent: false };
+        return { taskId: null, queuePresent: false, followUpRecovery: [] };
     }
 
+    const followUpRecovery: string[] = [];
+    const queueNotesById = new Map(activeQueue.rows.map((row) => [row.task_id, row.notes]));
     for (const row of activeQueue.rows) {
         let taskId: string;
         try {
@@ -91,15 +95,26 @@ export function resolveExecutableTaskQueue(targetRoot: string): ExecutableTaskQu
 
         const statusToken = row.status_token;
         if (statusToken && EXECUTABLE_TASK_STATUSES.has(statusToken)) {
-            return { taskId, queuePresent: true };
+            const recovery = readReviewFollowUpRecommendationProblem(
+                targetRoot, row, taskId, queueNotesById
+            );
+            if (recovery) {
+                followUpRecovery.push(recovery);
+                continue;
+            }
+            return { taskId, queuePresent: true, followUpRecovery };
         }
     }
 
-    return { taskId: null, queuePresent: true };
+    return { taskId: null, queuePresent: true, followUpRecovery };
 }
 
 export function resolveExecutableTaskIdFromQueue(targetRoot: string): string | null {
     return resolveExecutableTaskQueue(targetRoot).taskId;
+}
+
+function describeQueueRecommendation(command: string | null, recovery: string[]): string {
+    return [command, ...recovery].filter(Boolean).join('\n');
 }
 
 export function resolveProfileAwareExecuteTaskRecommendation(
@@ -108,11 +123,17 @@ export function resolveProfileAwareExecuteTaskRecommendation(
 ): string {
     const resolution = resolveExecutableTaskQueue(targetRoot);
     if (resolution.taskId) {
-        return buildProfileAwareExecuteTaskNextCommand(bundlePath, resolution.taskId);
+        return describeQueueRecommendation(
+            buildProfileAwareExecuteTaskNextCommand(bundlePath, resolution.taskId),
+            resolution.followUpRecovery
+        );
     }
     if (resolution.queuePresent) {
         readActiveProfileHint(bundlePath);
-        return NO_EXECUTABLE_TASKS_COMMAND;
+        return describeQueueRecommendation(
+            resolution.followUpRecovery.length ? null : NO_EXECUTABLE_TASKS_COMMAND,
+            resolution.followUpRecovery
+        );
     }
     return buildProfileAwareExecuteTaskNextCommand(bundlePath);
 }
@@ -143,7 +164,13 @@ export function buildProfileAwareQueueNextLine(
     const resolution = resolveExecutableTaskQueue(targetRoot);
     if (!resolution.taskId && resolution.queuePresent) {
         readActiveProfileHint(bundlePath);
-        return `Next: ${NO_EXECUTABLE_TASKS_COMMAND}`;
+        return 'Next: ' + describeQueueRecommendation(
+            resolution.followUpRecovery.length ? null : NO_EXECUTABLE_TASKS_COMMAND,
+            resolution.followUpRecovery
+        );
     }
-    return buildProfileAwareNextLine(bundlePath, resolution.taskId || DEFAULT_TASK_ID_PLACEHOLDER, cliCommand);
+    return describeQueueRecommendation(
+        buildProfileAwareNextLine(bundlePath, resolution.taskId || DEFAULT_TASK_ID_PLACEHOLDER, cliCommand),
+        resolution.followUpRecovery
+    );
 }

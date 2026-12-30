@@ -8,12 +8,12 @@ function observation(inode: string, hash: string, created = '1', modified = '2')
         created_ns: created, modified_ns: modified, changed_ns: modified };
 }
 
-test('T-404 accepts identical bytes in a new report identity with tunneled creation time', () => {
+test('a new report file with identical bytes is fresh even if Windows kept the old creation time', () => {
     assert.doesNotThrow(() => assertFreshValidationReport(observation('11', 'a', '1', '11'),
         observation('10', 'a'), 10n, '1970-01-01T00:00:00.001Z'));
 });
 
-test('T-404 rejects a touched foreign report with unrelated old creation time', () => {
+test('a foreign report with another old creation time is rejected even if its timestamp is new', () => {
     assert.throws(() => assertFreshValidationReport(observation('11', 'b', '2', '11'),
         observation('10', 'a'), 10n, '1970-01-01T00:00:00.001Z'), /foreign/);
 });

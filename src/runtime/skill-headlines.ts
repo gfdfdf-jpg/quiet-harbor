@@ -14,9 +14,6 @@ export {
     computeSkillsHeadlinesSelectionSurfaceSha256
 } from './skill-headlines-hashing';
 export {
-    collectHeadlineSourceStateFiles,
-    computeSkillsHeadlinesSourceStateHintSha256,
-    computeSkillsHeadlinesSourceStateSha256,
     computeSourceStateHintSha256FromSnapshots,
     computeSourceStateSha256FromSnapshots,
     getSkillsHeadlinesConfigPath,
@@ -32,7 +29,6 @@ export {
 export {
     buildSkillsHeadlines,
     ensureSkillsHeadlinesCurrent,
-    readSkillsHeadlines,
     readSkillsHeadlinesIfPresent,
     validateSkillsHeadlines,
     writeSkillsHeadlines

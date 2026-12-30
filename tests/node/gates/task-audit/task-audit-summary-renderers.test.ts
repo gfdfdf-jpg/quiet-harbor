@@ -4,7 +4,6 @@ import {
     buildCommitCommandSuggestion,
     formatTaskAuditSummaryText
 } from '../../../../src/gates/task-audit/task-audit-summary-renderers';
-import { formatProfileGuardrailDiagnostics } from '../../../../src/policy/profile-resolver';
 
 describe('buildCommitCommandSuggestion', () => {
     it('returns human-commit command when commit guard is ON', () => {
@@ -51,14 +50,13 @@ describe('buildCommitCommandSuggestion', () => {
         assert.ok(result.suggestion.includes('git commit -m'), 'Suggestion should use bare git commit');
     });
 
-    it('uses the task title instead of a one-word area suffix for informative suggestions', () => {
-        const changedFiles = ['src/example.ts'];
+    it('leaves the type and the message to the agent and never uses the task title', () => {
         const metadata = {
             id: 'T-546',
             status: 'IN_PROGRESS',
             priority: 'P2',
             area: 'settings',
-            title: 'Improve settings validation feedback',
+            title: 'Add settings validation feedback',
             assignee: 'unassigned',
             updated: '2026-05-14',
             profile: 'balanced',
@@ -66,30 +64,10 @@ describe('buildCommitCommandSuggestion', () => {
             isPlaceholder: false
         };
 
-        const result = buildCommitCommandSuggestion(changedFiles, metadata, false);
+        const result = buildCommitCommandSuggestion(['src/example.ts'], metadata, false);
 
-        assert.equal(result.suggestion, 'git commit -m "fix(settings): improve settings validation feedback"');
-        assert.ok(!result.suggestion.includes('feat(settings): settings'));
-    });
-
-    it('falls back to the template when both area and title would be tautological', () => {
-        const changedFiles = ['src/example.ts'];
-        const metadata = {
-            id: 'T-547',
-            status: 'IN_PROGRESS',
-            priority: 'P2',
-            area: 'settings',
-            title: 'Settings',
-            assignee: 'unassigned',
-            updated: '2026-05-14',
-            profile: 'balanced',
-            notes: 'fixture',
-            isPlaceholder: false
-        };
-
-        const result = buildCommitCommandSuggestion(changedFiles, metadata, false);
-
-        assert.equal(result.suggestion, 'git commit -m "<type>(<scope>): <summary>"');
+        assert.equal(result.suggestion,
+            'git commit -m "<type>(settings): <describe the actual change in plain words, without task numbers>"');
     });
 });
 
@@ -175,27 +153,4 @@ describe('profile review decision rendering', () => {
         assert.ok(!text.includes('  [=] refactor: true (preflight_required)'));
     });
 
-    it('renders preflight_required decisions as positive profile guardrail diagnostics', () => {
-        const text = formatProfileGuardrailDiagnostics({
-            scope_category: 'test-only',
-            is_code_changing_task: false,
-            profile_name: 'strict',
-            guardrails_active: false,
-            lightening_eligible: true,
-            zero_diff_no_reviewable_scope: false,
-            safety_floors_applied: [],
-            decisions: [
-                {
-                    review_type: 'refactor',
-                    profile_wanted: true,
-                    effective_value: true,
-                    decision: 'preflight_required',
-                    reason: 'refactor review kept because preflight required_reviews.refactor=true'
-                }
-            ]
-        });
-
-        assert.ok(text.includes('  [+] refactor: true (preflight_required)'));
-        assert.ok(!text.includes('  [=] refactor: true (preflight_required)'));
-    });
 });

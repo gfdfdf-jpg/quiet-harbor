@@ -1,19 +1,11 @@
 import * as path from 'node:path';
 import * as fs from 'node:fs';
-import { ALL_AGENT_ENTRYPOINT_FILES, isRecognizedPackageName } from '../../core/constants';
+import { isRecognizedPackageName } from '../../core/constants';
 import { pathExists, readTextFile } from '../../core/filesystem';
 import type { GardaCliMode } from '../command-constants';
+import { SHARED_START_TASK_WORKFLOW_RELATIVE_PATH } from '../common';
 import {
-    SHARED_START_TASK_WORKFLOW_RELATIVE_PATH,
-    getGitHubSkillBridgeProfileDefinitions,
-    getProviderOrchestratorProfileDefinitions
-} from '../common';
-import {
-    MANAGED_END,
-    MANAGED_START,
     buildCanonicalManagedBlock,
-    buildGitHubSkillBridgeAgentContent,
-    buildProviderOrchestratorAgentContent,
     buildRedirectManagedBlock,
     buildSharedStartTaskWorkflowContent
 } from '../content-builders';
@@ -22,6 +14,13 @@ import type {
     InstallFilesystemStage,
     ProviderOrchestratorProfile
 } from './install-contracts';
+import {
+    buildProviderBridgeBlock,
+    buildSkillBridgeBlock,
+    findPreservedEntrypoints,
+    removeUnselectedEntrypoints,
+    syncPreservedEntrypoints
+} from './install-unselected-entrypoints';
 
 /**
  * Generated guidance names the source CLI only inside the Garda source checkout itself.
@@ -110,17 +109,13 @@ export function runInstallProviderEntrypointStage(
         providerBridgePaths,
         filesystem
     } = options;
-    const { metrics } = filesystem;
     const cliMode = options.cliMode ?? resolveInstallCliMode(targetRoot);
 
     for (const profile of providerOrchestratorProfiles) {
-        const block = buildProviderOrchestratorAgentContent(
-            profile.providerLabel,
-            canonicalEntryFile,
+        filesystem.applyEntrypointManagedBlock(
             profile.orchestratorRelativePath,
-            cliMode
+            buildProviderBridgeBlock(profile, canonicalEntryFile, cliMode)
         );
-        filesystem.applyEntrypointManagedBlock(profile.orchestratorRelativePath, block);
     }
     filesystem.applyEntrypointManagedBlock(
         SHARED_START_TASK_WORKFLOW_RELATIVE_PATH,
@@ -128,200 +123,32 @@ export function runInstallProviderEntrypointStage(
     );
 
     for (const profile of githubSkillBridgeProfiles) {
-        const block = buildGitHubSkillBridgeAgentContent(
-            profile.profileTitle,
-            canonicalEntryFile,
-            profile.skillPath,
-            profile.reviewRequirement,
-            profile.capabilityFlag,
-            cliMode
+        filesystem.applyEntrypointManagedBlock(
+            profile.relativePath,
+            buildSkillBridgeBlock(profile, canonicalEntryFile, cliMode)
         );
-        filesystem.applyEntrypointManagedBlock(profile.relativePath, block);
     }
 
-    const desiredManagedFileSet = new Set([
+    const selectedFiles = new Set([
         canonicalEntryFile,
         ...redirectEntryFiles,
         SHARED_START_TASK_WORKFLOW_RELATIVE_PATH,
         ...providerOrchestratorProfiles.map((profile) => profile.orchestratorRelativePath),
         ...githubSkillBridgeProfiles.map((profile) => profile.relativePath)
     ]);
+    if (providerMinimalism) {
+        removeUnselectedEntrypoints(targetRoot, selectedFiles, filesystem);
+        return { preserved: 0 };
+    }
 
-    const allProviderProfiles = getProviderOrchestratorProfileDefinitions();
-    const allSkillBridgeProfiles = getGitHubSkillBridgeProfileDefinitions();
-    const allManagedFileCandidates = [
-        ...ALL_AGENT_ENTRYPOINT_FILES,
-        SHARED_START_TASK_WORKFLOW_RELATIVE_PATH,
-        ...allProviderProfiles.map((profile) => profile.orchestratorRelativePath),
-        ...allSkillBridgeProfiles.map((profile) => profile.relativePath)
-    ];
-    const allEntrypointFileSet = new Set(ALL_AGENT_ENTRYPOINT_FILES as readonly string[]);
-    const allProviderBridgeMap = new Map(
-        allProviderProfiles.map((profile) => [
-            profile.orchestratorRelativePath,
-            profile
-        ])
+    const preserved = findPreservedEntrypoints(targetRoot, selectedFiles, reviewSkillBridgeHostEntrypoint);
+    syncPreservedEntrypoints(
+        targetRoot,
+        canonicalEntryFile,
+        preserved.files,
+        [...providerBridgePaths, ...preserved.bridgePaths],
+        cliMode,
+        filesystem
     );
-    const allSkillBridgeSet = new Set(
-        allSkillBridgeProfiles.map((profile) => profile.relativePath)
-    );
-
-    function fileHasManagedMarkers(filePath: string): boolean {
-        if (!pathExists(filePath)) return false;
-        const content = readTextFile(filePath);
-        return content.includes(MANAGED_START) && content.includes(MANAGED_END);
-    }
-
-    const preservedSet = new Set<string>();
-    const preservedBridgePaths: string[] = [];
-    let preserved = 0;
-
-    if (!providerMinimalism) {
-        for (const relativePath of allManagedFileCandidates) {
-            if (desiredManagedFileSet.has(relativePath)) {
-                continue;
-            }
-            const destPath = path.join(targetRoot, relativePath);
-            if (!pathExists(destPath) || !fileHasManagedMarkers(destPath)) {
-                continue;
-            }
-
-            preservedSet.add(relativePath);
-            desiredManagedFileSet.add(relativePath);
-
-            if (
-                allEntrypointFileSet.has(relativePath)
-                && relativePath !== canonicalEntryFile
-            ) {
-                const providerProfile = allProviderProfiles.find(
-                    (profile) => profile.entrypointFile === relativePath
-                );
-                if (
-                    providerProfile
-                    && !desiredManagedFileSet.has(
-                        providerProfile.orchestratorRelativePath
-                    )
-                ) {
-                    const bridgePath = path.join(
-                        targetRoot,
-                        providerProfile.orchestratorRelativePath
-                    );
-                    if (fileHasManagedMarkers(bridgePath)) {
-                        preservedSet.add(providerProfile.orchestratorRelativePath);
-                        desiredManagedFileSet.add(
-                            providerProfile.orchestratorRelativePath
-                        );
-                        preservedBridgePaths.push(
-                            providerProfile.orchestratorRelativePath
-                        );
-                    }
-                    if (
-                        reviewSkillBridgeHostEntrypoint
-                        && relativePath === reviewSkillBridgeHostEntrypoint
-                    ) {
-                        for (const skillProfile of allSkillBridgeProfiles) {
-                            if (!desiredManagedFileSet.has(skillProfile.relativePath)) {
-                                const skillBridgePath = path.join(
-                                    targetRoot,
-                                    skillProfile.relativePath
-                                );
-                                if (fileHasManagedMarkers(skillBridgePath)) {
-                                    preservedSet.add(skillProfile.relativePath);
-                                    desiredManagedFileSet.add(skillProfile.relativePath);
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if (allProviderBridgeMap.has(relativePath)) {
-                preservedBridgePaths.push(relativePath);
-            }
-        }
-    } else {
-        for (const relativePath of allManagedFileCandidates) {
-            if (desiredManagedFileSet.has(relativePath)) {
-                continue;
-            }
-            const destPath = path.join(targetRoot, relativePath);
-            if (
-                filesystem.removeManagedBlockOrFileOnDisk(
-                    destPath,
-                    relativePath
-                )
-            ) {
-                metrics.aligned++;
-            }
-        }
-    }
-
-    const allBridgePaths = [...providerBridgePaths, ...preservedBridgePaths];
-    for (const relativePath of preservedSet) {
-        const destPath = path.join(targetRoot, relativePath);
-
-        if (
-            allEntrypointFileSet.has(relativePath)
-            && relativePath !== canonicalEntryFile
-        ) {
-            const redirectBlock = buildRedirectManagedBlock(
-                relativePath,
-                canonicalEntryFile,
-                allBridgePaths,
-                cliMode
-            );
-            if (
-                filesystem.syncManagedBlockOnDisk(
-                    destPath,
-                    relativePath,
-                    redirectBlock
-                )
-            ) {
-                metrics.aligned++;
-            }
-            preserved++;
-        } else if (allProviderBridgeMap.has(relativePath)) {
-            const profile = allProviderBridgeMap.get(relativePath)!;
-            const bridgeBlock = buildProviderOrchestratorAgentContent(
-                profile.providerLabel,
-                canonicalEntryFile,
-                profile.orchestratorRelativePath,
-                cliMode
-            );
-            if (
-                filesystem.syncManagedBlockOnDisk(
-                    destPath,
-                    relativePath,
-                    bridgeBlock
-                )
-            ) {
-                metrics.aligned++;
-            }
-            preserved++;
-        } else if (allSkillBridgeSet.has(relativePath)) {
-            const skillProfile = allSkillBridgeProfiles.find(
-                (profile) => profile.relativePath === relativePath
-            )!;
-            const block = buildGitHubSkillBridgeAgentContent(
-                skillProfile.profileTitle,
-                canonicalEntryFile,
-                skillProfile.skillPath,
-                skillProfile.reviewRequirement,
-                skillProfile.capabilityFlag,
-                cliMode
-            );
-            if (
-                filesystem.syncManagedBlockOnDisk(
-                    destPath,
-                    relativePath,
-                    block
-                )
-            ) {
-                metrics.aligned++;
-            }
-            preserved++;
-        } else {
-            preserved++;
-        }
-    }
-
-    return { preserved };
+    return { preserved: preserved.files.size };
 }

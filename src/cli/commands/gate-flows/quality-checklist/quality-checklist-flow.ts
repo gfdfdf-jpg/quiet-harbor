@@ -9,7 +9,8 @@ import {
     assessQualityChecklistAnswersTemplate,
     buildQualityChecklistArtifact,
     formatQualityChecklistResult,
-    resolveDefaultQualityChecklistArtifactPath
+    resolveDefaultQualityChecklistArtifactPath,
+    type QualityChecklistArtifact
 } from '../../../../gates/quality-checklist';
 import * as gateHelpers from '../../../../gates/shared/helpers';
 import {
@@ -168,31 +169,9 @@ function resolveQualityChecklistAnswers(options: QualityChecklistCommandOptions,
     return validateTaggedAnswersTemplate(parsed, options, repoRoot);
 }
 
-export function runQualityChecklistCommand(options: QualityChecklistCommandOptions): { outputLines: string[]; exitCode: number } {
-    const repoRoot = path.resolve(String(options.repoRoot || '.'));
-    const orchestratorRoot = resolveOrchestratorRoot(repoRoot);
-    const answers = resolveQualityChecklistAnswers(options, repoRoot);
-    const artifact = buildQualityChecklistArtifact({
-        repoRoot,
-        taskId: String(options.taskId || '').trim(),
-        preflightPath: options.preflightPath,
-        answers,
-        actionsTaken: [
-            ...toArray(options.actionTaken),
-            ...toArray(options.actionsTaken)
-        ],
-        actionsRequired: [
-            ...toArray(options.actionRequired),
-            ...toArray(options.actionsRequired)
-        ]
-    });
-
-    const artifactPath = options.artifactPath
-        ? resolveQualityChecklistOutputPath(options.artifactPath, repoRoot, 'ArtifactPath')
-        : resolveDefaultQualityChecklistArtifactPath(repoRoot, artifact.task_id);
-    const metricsPath = options.metricsPath
-        ? resolveQualityChecklistOutputPath(options.metricsPath, repoRoot, 'MetricsPath')
-        : resolveDefaultMetricsPath(repoRoot);
+/** Writes the checklist record, its metrics and the task event that binds it. Returns the sha256 of the record. */
+export function publishQualityChecklistArtifact(repoRoot: string, artifact: QualityChecklistArtifact,
+    { artifactPath, metricsPath, emitMetrics }: { artifactPath: string; metricsPath: string; emitMetrics: boolean }): string | null {
     writeJsonArtifact(artifactPath, artifact);
 
     const artifactHash = gateHelpers.fileSha256(artifactPath);
@@ -211,10 +190,10 @@ export function runQualityChecklistCommand(options: QualityChecklistCommandOptio
         skipped_by_scope_rule_count: artifact.skipped_by_scope_rule_count,
         answer_count: artifact.answers.length,
         action_required_count: artifact.actions_required.length
-    }, parseBooleanOption(options.emitMetrics, true));
+    }, emitMetrics);
 
     appendMandatoryTaskEvent(
-        orchestratorRoot,
+        resolveOrchestratorRoot(repoRoot),
         artifact.task_id,
         'QUALITY_CHECKLIST_RECORDED',
         artifact.outcome,
@@ -244,9 +223,39 @@ export function runQualityChecklistCommand(options: QualityChecklistCommandOptio
             actions_required: artifact.actions_required,
             action_taken_count: artifact.actions_taken.length,
             actions_taken: artifact.actions_taken,
-            violations: artifact.violations
+            violations: artifact.violations,
+            ...(artifact.carried_from ? { carried_from: artifact.carried_from } : {})
         }
     );
+    return artifactHash;
+}
+
+export function runQualityChecklistCommand(options: QualityChecklistCommandOptions): { outputLines: string[]; exitCode: number } {
+    const repoRoot = path.resolve(String(options.repoRoot || '.'));
+    const answers = resolveQualityChecklistAnswers(options, repoRoot);
+    const artifact = buildQualityChecklistArtifact({
+        repoRoot,
+        taskId: String(options.taskId || '').trim(),
+        preflightPath: options.preflightPath,
+        answers,
+        actionsTaken: [
+            ...toArray(options.actionTaken),
+            ...toArray(options.actionsTaken)
+        ],
+        actionsRequired: [
+            ...toArray(options.actionRequired),
+            ...toArray(options.actionsRequired)
+        ]
+    });
+
+    const artifactPath = options.artifactPath
+        ? resolveQualityChecklistOutputPath(options.artifactPath, repoRoot, 'ArtifactPath')
+        : resolveDefaultQualityChecklistArtifactPath(repoRoot, artifact.task_id);
+    const metricsPath = options.metricsPath
+        ? resolveQualityChecklistOutputPath(options.metricsPath, repoRoot, 'MetricsPath')
+        : resolveDefaultMetricsPath(repoRoot);
+    const artifactHash = publishQualityChecklistArtifact(repoRoot, artifact,
+        { artifactPath, metricsPath, emitMetrics: parseBooleanOption(options.emitMetrics, true) });
 
     const outputLines = formatQualityChecklistResult(artifact);
     outputLines.push(`QualityChecklistArtifactPath: ${gateHelpers.normalizePath(artifactPath)}`);

@@ -1,12 +1,64 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import * as audit from '../../../../src/gates/task-audit/task-audit-summary';
+import { resolveNextStep } from '../../../../src/gates/next-step';
+import { initGitRepo } from '../git-fixtures';
+import {
+    ALL_REVIEW_FLAGS, TASK_ID, makeTempRepo, materializeFinalCloseout, seedCompletionPass, seedDocImpactPass,
+    seedGitAutoCompilePass, seedReviewGatePass, seedStartedTask, writeGitAutoPreflight
+} from './next-step-completion-fixtures';
 
 import {
+    resolveCoverageAuditRepair,
     resolveCompletedCloseoutRouteFromState,
     resolvePostReviewCloseoutRouteFromState
 } from '../../../../src/gates/next-step/next-step-closeout-routing';
 
 describe('next-step closeout routing helpers', () => {
+    it('keeps the audit-only repair of a completed task when its files change later', t => {
+        const repoRoot = makeTempRepo();
+        initGitRepo(repoRoot);
+        const source = path.join(repoRoot, 'src/app.ts');
+        fs.appendFileSync(source, 'export const completed = true;\n');
+        seedStartedTask(repoRoot, TASK_ID);
+        writeGitAutoPreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS });
+        seedGitAutoCompilePass(repoRoot, TASK_ID);
+        seedReviewGatePass(repoRoot, TASK_ID);
+        seedDocImpactPass(repoRoot, TASK_ID);
+        seedCompletionPass(repoRoot, TASK_ID);
+        materializeFinalCloseout(repoRoot, TASK_ID);
+        const navigate = () => resolveNextStep({ repoRoot, taskId: TASK_ID });
+        assert.equal(navigate().status, 'DONE');
+        const inspect = audit.buildNavigationTaskAuditSummary;
+        t.mock.method(audit, 'buildNavigationTaskAuditSummary', (options: Parameters<typeof inspect>[0]) => ({
+            ...inspect(options), status: 'INCOMPLETE',
+            blockers: [{ gate: 'review-coverage', reason: 'Missing code:FILE-003' }]
+        }));
+        const route = navigate();
+        assert.equal(route.status, 'WAITING_FOR_OPERATOR', route.reason);
+        assert.equal(route.next_gate, 'task-audit-summary', route.reason);
+        assert.equal(route.route_decision, 'operator');
+        assert.equal(route.commands.length, 1);
+        assert.match(route.commands[0].command, /gate task-audit-summary --task-id "T-NEXT-1"/u);
+        fs.appendFileSync(source, 'export const laterWork = true;\n');
+        assert.equal(navigate().next_gate, 'task-audit-summary');
+    });
+
+    it('offers only a non-destructive audit retry for an isolated coverage block', () => {
+        const command = 'node bin/garda.js gate task-audit-summary --task-id "T-534" --repo-root "."';
+        const coverage = { gate: 'review-coverage', reason: 'Missing code:FILE-002' };
+        const route = resolveCoverageAuditRepair([coverage], command);
+        assert.equal(route?.status, 'BLOCKED');
+        assert.equal(route?.decision, 'operator');
+        assert.deepEqual(route?.commands.map(entry => entry.command), [command]);
+        assert.match(route!.reason, /code:FILE-002.*Preserve.*original snapshots/u);
+        assert.equal(resolveCoverageAuditRepair([], command), null);
+        const integrity = { gate: 'review-integrity', reason: 'Lost binding' };
+        assert.equal(resolveCoverageAuditRepair([coverage, integrity], command), null);
+        assert.equal(resolveCoverageAuditRepair([integrity], command), null);
+    });
     it('routes to project-memory before doc-impact when doc-impact will claim project-memory-updated evidence', () => {
         const route = resolvePostReviewCloseoutRouteFromState({
             requiredReviewsGatePassed: true,
@@ -205,8 +257,6 @@ describe('next-step closeout routing helpers', () => {
 
     it('builds completed closeout routing with final audit command label', () => {
         const route = resolveCompletedCloseoutRouteFromState({
-            postDoneDriftBlocked: false,
-            postDoneDriftReason: 'No materialized final closeout artifact exists yet.',
             finalReportContractReady: true,
             finalReportContractBlocker: '',
             finalReport: null,
@@ -222,7 +272,7 @@ describe('next-step closeout routing helpers', () => {
 
     it('names a fresh ordered-review recovery when completed closeout loses authenticated evidence', () => {
         const route = resolveCompletedCloseoutRouteFromState({
-            postDoneDriftBlocked: false, postDoneDriftReason: '', finalReportContractReady: false,
+            finalReportContractReady: false,
             finalReportContractBlocker: 'Review integrity blocked final closeout: receipt is missing.',
             finalReport: null, taskAuditCommand: 'garda gate task-audit-summary'
         });
@@ -242,8 +292,6 @@ describe('next-step closeout routing helpers', () => {
         };
 
         const route = resolveCompletedCloseoutRouteFromState({
-            postDoneDriftBlocked: false,
-            postDoneDriftReason: 'No drift.',
             finalReportContractReady: true,
             finalReportContractBlocker: '',
             finalReport,

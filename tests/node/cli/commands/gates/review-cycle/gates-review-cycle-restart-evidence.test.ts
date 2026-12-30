@@ -28,7 +28,7 @@ function fixture() {
             repoRoot, taskId: TASK_ID, eventType: 'REVIEW_CYCLE_RESTARTED' as const,
             artifactSuffix: '-review-cycle-restart.json' as const,
             message: 'Review cycle restarted.', taskModePath: evidencePaths[0],
-            preflightPath: evidencePaths[1], compileEvidencePath: evidencePaths[2],
+            preflightPath: evidencePaths[1], compile: { evidencePath: evidencePaths[2] },
             detectionSource: 'explicit_changed_files', plannedChangedFilesCount: 1,
             detectedChangedFilesCount: 1, elapsedMs: 1, restartReason: 'failed_review_remediation_cycle',
             nextStepSummary: 'Prepare fresh review.'

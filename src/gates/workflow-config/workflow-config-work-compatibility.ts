@@ -1,3 +1,5 @@
+import { normalizeTaskValidationConfigNames } from '../../core/task-validation-names';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -7,6 +9,7 @@ import {
     isExactLegacyProjectMemoryGeneratedDefault,
     normalizeFullSuiteValidationPlacement
 } from '../../core/workflow-config';
+import { isArchivedShippedOptionalQualityChecksDefault } from '../../core/optional-quality-checks';
 import { toPlainRecord } from '../shared/helpers';
 import {
     COMPATIBILITY_ALLOWED_TOP_LEVEL_KEY_SETS,
@@ -44,8 +47,13 @@ import {
 } from './workflow-config-work-compatibility-primitives';
 
 function isExactDefaultOptionalQualityChecksCompatibilityBaseline(input: unknown): boolean {
+    return matchesOptionalQualityChecksDefault(input,
+        SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE.optional_quality_checks as unknown as Record<string, unknown>)
+        || isArchivedShippedOptionalQualityChecksDefault(input);
+}
+
+function matchesOptionalQualityChecksDefault(input: unknown, defaultOptionalQualityChecks: Record<string, unknown>): boolean {
     const optionalQualityChecks = toPlainRecord(input);
-    const defaultOptionalQualityChecks = SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE.optional_quality_checks as unknown as Record<string, unknown>;
     const rules = optionalQualityChecks && Array.isArray(optionalQualityChecks.rules)
         ? optionalQualityChecks.rules
         : null;
@@ -92,23 +100,30 @@ function isExactDefaultOptionalQualityChecksCompatibilityBaseline(input: unknown
     });
 }
 
-function isSafeIgnoredWorkflowConfigCompatibilityBaseline(config: Record<string, unknown>): boolean {
-    if (
-        !hasExactOwnKeys(SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE as unknown as Record<string, unknown>, COMPATIBILITY_TOP_LEVEL_KEYS)
-        || !COMPATIBILITY_ALLOWED_TOP_LEVEL_KEY_SETS.some((keySet) => hasExactOwnKeys(config, keySet))
-    ) {
-        return false;
-    }
+type BaselineSectionKey = Extract<keyof typeof SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE, string>;
 
-    if (hasOwnKey(config, 'compact')) {
-        try {
-            compactSettingsFromConfig(config.compact);
-        } catch {
-            return false;
-        }
-    }
+function baselineSection(key: BaselineSectionKey): Record<string, unknown> {
+    return SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE[key] as unknown as Record<string, unknown>;
+}
 
-    const fullSuiteValidation = toPlainRecord(config.full_suite_validation);
+/** An absent optional section is compatible; a present one needs exactly the known keys and a compatible value. */
+function isCompatibleOptionalSection(
+    config: Record<string, unknown>,
+    key: BaselineSectionKey,
+    sectionKeys: readonly string[],
+    hasCompatibleValue: (section: Record<string, unknown>, defaults: Record<string, unknown>) => boolean
+): boolean {
+    if (!hasOwnKey(config, key)) return true;
+    const section = toPlainRecord(config[key]);
+    const defaults = baselineSection(key);
+    return !!section
+        && hasExactOwnKeys(defaults, sectionKeys)
+        && hasExactOwnKeys(section, sectionKeys)
+        && hasCompatibleValue(section, defaults);
+}
+
+function isCompatibleFullSuiteValidation(input: unknown): boolean {
+    const fullSuiteValidation = toPlainRecord(input);
     if (!fullSuiteValidation) {
         return false;
     }
@@ -116,7 +131,7 @@ function isSafeIgnoredWorkflowConfigCompatibilityBaseline(config: Record<string,
         fullSuiteValidation.out_of_scope_failure_policy || ''
     ).trim().toUpperCase();
     const command = String(fullSuiteValidation.command || '').trim();
-    const defaultFullSuiteValidation = SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE.full_suite_validation as unknown as Record<string, unknown>;
+    const defaultFullSuiteValidation = baselineSection('full_suite_validation');
     if (
         !hasExactOwnKeys(defaultFullSuiteValidation, COMPATIBILITY_FULL_SUITE_VALIDATION_KEYS)
         || !hasRequiredOwnKeysAndOnlyOptionalKeys(
@@ -159,52 +174,15 @@ function isSafeIgnoredWorkflowConfigCompatibilityBaseline(config: Record<string,
     ) {
         return false;
     }
-    if (fullSuiteValidation.enabled === true && command !== 'npm test') {
+    if (fullSuiteValidation.enabled === true && typeof fullSuiteValidation.command !== 'string') {
         return false;
     }
+    return true;
+}
 
-    if (hasOwnKey(config, 'compile_gate')) {
-        const compileGate = toPlainRecord(config.compile_gate);
-        const defaultCompileGate = SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE.compile_gate as unknown as Record<string, unknown>;
-        if (
-            !compileGate
-            || !hasExactOwnKeys(defaultCompileGate, COMPATIBILITY_COMPILE_GATE_KEYS)
-            || !hasExactOwnKeys(compileGate, COMPATIBILITY_COMPILE_GATE_KEYS)
-            || String(compileGate.command || '').trim() !== UNCONFIGURED_COMPILE_GATE_COMMAND
-        ) {
-            return false;
-        }
-    }
-
-    if (hasOwnKey(config, 'review_execution_policy')) {
-        const reviewExecutionPolicy = toPlainRecord(config.review_execution_policy);
-        const reviewExecutionMode = String(reviewExecutionPolicy?.mode || '').trim().toLowerCase();
-        const defaultReviewExecutionPolicy = SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE.review_execution_policy as unknown as Record<string, unknown>;
-        if (
-            !reviewExecutionPolicy
-            || !hasExactOwnKeys(defaultReviewExecutionPolicy, COMPATIBILITY_REVIEW_EXECUTION_POLICY_KEYS)
-            || !hasExactOwnKeys(reviewExecutionPolicy, COMPATIBILITY_REVIEW_EXECUTION_POLICY_KEYS)
-            || !['code_first_optional', 'strict_sequential'].includes(reviewExecutionMode)
-        ) {
-            return false;
-        }
-    }
-
-    if (hasOwnKey(config, 'review_delegation')) {
-        const reviewDelegation = toPlainRecord(config.review_delegation);
-        const defaultReviewDelegation = SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE.review_delegation as unknown as Record<string, unknown>;
-        if (
-            !reviewDelegation
-            || !hasExactOwnKeys(defaultReviewDelegation, COMPATIBILITY_REVIEW_DELEGATION_KEYS)
-            || !hasExactOwnKeys(reviewDelegation, COMPATIBILITY_REVIEW_DELEGATION_KEYS)
-            || reviewDelegation.no_delegate !== false
-        ) {
-            return false;
-        }
-    }
-
-    const scopeBudgetGuard = toPlainRecord(config.scope_budget_guard);
-    const defaultScopeBudgetGuard = SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE.scope_budget_guard as unknown as Record<string, unknown>;
+function isCompatibleScopeBudgetGuard(input: unknown): boolean {
+    const scopeBudgetGuard = toPlainRecord(input);
+    const defaultScopeBudgetGuard = baselineSection('scope_budget_guard');
     const scopeBudgetGuardAction = String(scopeBudgetGuard?.action || '').trim().toUpperCase();
     if (
         !scopeBudgetGuard
@@ -237,9 +215,12 @@ function isSafeIgnoredWorkflowConfigCompatibilityBaseline(config: Record<string,
             return false;
         }
     }
+    return true;
+}
 
-    const reviewCycleGuard = toPlainRecord(config.review_cycle_guard);
-    const defaultReviewCycleGuard = SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE.review_cycle_guard as unknown as Record<string, unknown>;
+function isCompatibleReviewCycleGuard(input: unknown): boolean {
+    const reviewCycleGuard = toPlainRecord(input);
+    const defaultReviewCycleGuard = baselineSection('review_cycle_guard');
     if (
         !reviewCycleGuard
         || !hasExactOwnKeys(defaultReviewCycleGuard, COMPATIBILITY_REVIEW_CYCLE_GUARD_KEYS)
@@ -256,9 +237,12 @@ function isSafeIgnoredWorkflowConfigCompatibilityBaseline(config: Record<string,
     ) {
         return false;
     }
+    return true;
+}
 
-    const projectMemoryMaintenance = toPlainRecord(config.project_memory_maintenance);
-    const defaultProjectMemoryMaintenance = SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE.project_memory_maintenance as unknown as Record<string, unknown>;
+function isCompatibleProjectMemoryMaintenance(input: unknown): boolean {
+    const projectMemoryMaintenance = toPlainRecord(input);
+    const defaultProjectMemoryMaintenance = baselineSection('project_memory_maintenance');
     const hasCurrentProjectMemoryMaintenance = !!projectMemoryMaintenance
         && projectMemoryMaintenance.enabled === true
         && String(projectMemoryMaintenance.mode || '').trim().toLowerCase() === 'update';
@@ -269,7 +253,7 @@ function isSafeIgnoredWorkflowConfigCompatibilityBaseline(config: Record<string,
         || !hasExactOwnKeys(projectMemoryMaintenance, COMPATIBILITY_PROJECT_MEMORY_MAINTENANCE_KEYS)
         || (!hasCurrentProjectMemoryMaintenance && !hasLegacyProjectMemoryMaintenance)
         || projectMemoryMaintenance.run_before_final_closeout !== true
-        || projectMemoryMaintenance.require_user_approval_for_writes !== true
+        || typeof projectMemoryMaintenance.require_user_approval_for_writes !== 'boolean'
         || !numberEquals(
             projectMemoryMaintenance,
             'max_compact_summary_chars',
@@ -285,100 +269,72 @@ function isSafeIgnoredWorkflowConfigCompatibilityBaseline(config: Record<string,
     ) {
         return false;
     }
+    return true;
+}
 
-    if (hasOwnKey(config, 'task_reset')) {
-        const taskReset = toPlainRecord(config.task_reset);
-        const defaultTaskReset = SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE.task_reset as unknown as Record<string, unknown>;
-        if (
-            !taskReset
-            || !hasExactOwnKeys(defaultTaskReset, COMPATIBILITY_TASK_RESET_KEYS)
-            || !hasExactOwnKeys(taskReset, COMPATIBILITY_TASK_RESET_KEYS)
-            || taskReset.enabled !== false
-        ) {
-            return false;
-        }
-    }
+function isCompatibleTaskTestSelection(input: unknown): boolean {
+    const taskTestSelection = toPlainRecord(input);
+    const defaultTaskTestSelection = baselineSection('task_test_selection');
+    return !!taskTestSelection
+        && hasExactOwnKeys(defaultTaskTestSelection, COMPATIBILITY_TASK_TEST_SELECTION_KEYS)
+        && defaultTaskTestSelection.require_operator_confirmation === false
+        && hasRequiredOwnKeysAndOnlyOptionalKeys(taskTestSelection, [], COMPATIBILITY_TASK_TEST_SELECTION_KEYS)
+        && (!hasOwnKey(taskTestSelection, 'require_operator_confirmation')
+            || typeof taskTestSelection.require_operator_confirmation === 'boolean');
+}
 
-    if (hasOwnKey(config, 'local_commit')) {
-        const localCommit = toPlainRecord(config.local_commit);
-        const defaultLocalCommit = SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE.local_commit as unknown as Record<string, unknown>;
-        if (
-            !localCommit
-            || !hasExactOwnKeys(defaultLocalCommit, COMPATIBILITY_LOCAL_COMMIT_KEYS)
-            || !hasExactOwnKeys(localCommit, COMPATIBILITY_LOCAL_COMMIT_KEYS)
-            || localCommit.enabled !== false
-        ) {
-            return false;
-        }
-    }
+function isCompatibleParentAudit(input: unknown): boolean {
+    const parentAudit = toPlainRecord(input);
+    return !!parentAudit && hasExactOwnKeys(parentAudit, ['enabled']) && typeof parentAudit.enabled === 'boolean';
+}
 
-    if (hasOwnKey(config, 'task_test_selection')) {
-        const taskTestSelection = toPlainRecord(config.task_test_selection);
-        const defaultTaskTestSelection = SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE.task_test_selection as unknown as Record<string, unknown>;
-        if (
-            !taskTestSelection
-            || !hasExactOwnKeys(defaultTaskTestSelection, COMPATIBILITY_TASK_TEST_SELECTION_KEYS)
-            || defaultTaskTestSelection.require_operator_confirmation !== false
-            || !hasRequiredOwnKeysAndOnlyOptionalKeys(taskTestSelection, [], COMPATIBILITY_TASK_TEST_SELECTION_KEYS)
-            || (hasOwnKey(taskTestSelection, 'require_operator_confirmation')
-                && typeof taskTestSelection.require_operator_confirmation !== 'boolean')
-        ) {
-            return false;
-        }
-    }
-
-    if (hasOwnKey(config, 'parent_audit')) {
-        const parentAudit = toPlainRecord(config.parent_audit);
-        if (!parentAudit || !hasExactOwnKeys(parentAudit, ['enabled'])
-            || typeof parentAudit.enabled !== 'boolean') {
-            return false;
-        }
-    }
-
-    if (hasOwnKey(config, 'auto_backup')) {
-        const autoBackup = toPlainRecord(config.auto_backup);
-        const defaultAutoBackup = SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE.auto_backup as unknown as Record<string, unknown>;
-        if (
-            !autoBackup
-            || !hasExactOwnKeys(defaultAutoBackup, COMPATIBILITY_AUTO_BACKUP_KEYS)
-            || !hasExactOwnKeys(autoBackup, COMPATIBILITY_AUTO_BACKUP_KEYS)
-            || autoBackup.enabled !== false
-            || !numberEquals(autoBackup, 'interval_days', defaultAutoBackup.interval_days)
-            || !numberEquals(autoBackup, 'keep_latest', defaultAutoBackup.keep_latest)
-        ) {
-            return false;
-        }
-    }
-
-    if (
-        hasOwnKey(config, 'optional_quality_checks')
-        && !isExactDefaultOptionalQualityChecksCompatibilityBaseline(config.optional_quality_checks)
-    ) {
+function isReadableCompactSection(input: unknown): boolean {
+    try {
+        compactSettingsFromConfig(input);
+        return true;
+    } catch {
         return false;
     }
+}
 
-    if (hasOwnKey(config, 'orchestrator_work_policy')) {
-        const orchestratorWorkPolicy = toPlainRecord(config.orchestrator_work_policy);
-        const defaultOrchestratorWorkPolicy = SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE.orchestrator_work_policy as unknown as Record<string, unknown>;
-        if (
-            !orchestratorWorkPolicy
-            || !hasExactOwnKeys(defaultOrchestratorWorkPolicy, COMPATIBILITY_ORCHESTRATOR_WORK_POLICY_KEYS)
-            || !hasExactOwnKeys(orchestratorWorkPolicy, COMPATIBILITY_ORCHESTRATOR_WORK_POLICY_KEYS)
-            || String(orchestratorWorkPolicy.mode || '').trim().toLowerCase() !== 'deny_agent_entry'
-        ) {
-            return false;
-        }
-    }
-
-    return true;
+function isSafeIgnoredWorkflowConfigCompatibilityBaseline(config: Record<string, unknown>): boolean {
+    config = normalizeTaskValidationConfigNames(config);
+    return hasExactOwnKeys(SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE as unknown as Record<string, unknown>, COMPATIBILITY_TOP_LEVEL_KEYS)
+        && COMPATIBILITY_ALLOWED_TOP_LEVEL_KEY_SETS.some((keySet) => hasExactOwnKeys(config, keySet))
+        && (!hasOwnKey(config, 'compact') || isReadableCompactSection(config.compact))
+        && isCompatibleFullSuiteValidation(config.full_suite_validation)
+        && isCompatibleOptionalSection(config, 'compile_gate', COMPATIBILITY_COMPILE_GATE_KEYS,
+            section => String(section.command || '').trim() === UNCONFIGURED_COMPILE_GATE_COMMAND)
+        && isCompatibleOptionalSection(config, 'review_execution_policy', COMPATIBILITY_REVIEW_EXECUTION_POLICY_KEYS,
+            section => ['code_first_optional', 'strict_sequential'].includes(String(section.mode || '').trim().toLowerCase()))
+        && isCompatibleOptionalSection(config, 'review_delegation', COMPATIBILITY_REVIEW_DELEGATION_KEYS,
+            section => section.no_delegate === false)
+        && isCompatibleScopeBudgetGuard(config.scope_budget_guard)
+        && isCompatibleReviewCycleGuard(config.review_cycle_guard)
+        && isCompatibleProjectMemoryMaintenance(config.project_memory_maintenance)
+        && isCompatibleOptionalSection(config, 'task_reset', COMPATIBILITY_TASK_RESET_KEYS, section => section.enabled === false)
+        && isCompatibleOptionalSection(config, 'local_commit', COMPATIBILITY_LOCAL_COMMIT_KEYS, section => section.enabled === false)
+        && (!hasOwnKey(config, 'task_test_selection') || isCompatibleTaskTestSelection(config.task_test_selection))
+        && (!hasOwnKey(config, 'parent_audit') || isCompatibleParentAudit(config.parent_audit))
+        && isCompatibleOptionalSection(config, 'auto_backup', COMPATIBILITY_AUTO_BACKUP_KEYS,
+            (section, defaults) => section.enabled === false
+                && numberEquals(section, 'interval_days', defaults.interval_days)
+                && numberEquals(section, 'keep_latest', defaults.keep_latest))
+        && (!hasOwnKey(config, 'optional_quality_checks')
+            || isExactDefaultOptionalQualityChecksCompatibilityBaseline(config.optional_quality_checks))
+        && isCompatibleOptionalSection(config, 'orchestrator_work_policy', COMPATIBILITY_ORCHESTRATOR_WORK_POLICY_KEYS,
+            section => String(section.mode || '').trim().toLowerCase() === 'deny_agent_entry');
 }
 
 export function hasUnsafeIgnoredWorkflowConfigCompatibilityBaseline(
     repoRoot: string,
-    relativePath: string
+    relativePath: string,
+    expectedSha256?: string
 ): boolean {
     try {
-        const parsed = JSON.parse(fs.readFileSync(path.join(repoRoot, ...relativePath.split('/')), 'utf8'));
+        const bytes = fs.readFileSync(path.join(repoRoot, ...relativePath.split('/')));
+        if (expectedSha256 !== undefined && createHash('sha256').update(bytes).digest('hex') !== expectedSha256) return true;
+        const parsed = JSON.parse(bytes.toString('utf8'));
         const config = toPlainRecord(parsed);
         if (!config) {
             return true;

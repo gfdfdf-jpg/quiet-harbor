@@ -24,7 +24,6 @@ import { buildChangedFileFingerprintEntries } from '../../../../src/gates/review
 import { buildReviewTreeState } from '../../../../src/gates/review/review-tree-state';
 import {
     getCanonicalReviewContextPath,
-    getLegacyDefaultReviewContextPath,
     resolveCanonicalReviewContextPath
 } from '../../../../src/gates/review-context/review-context-paths';
 import { computeReviewContextReuseHash } from '../../../../src/gates/review-reuse';
@@ -57,7 +56,6 @@ export {
     buildChangedFileFingerprintEntries,
     buildReviewTreeState,
     getCanonicalReviewContextPath,
-    getLegacyDefaultReviewContextPath,
     resolveCanonicalReviewContextPath,
     computeReviewContextReuseHash,
     buildTaskModeArtifact,
@@ -370,6 +368,7 @@ export function writeTaskModeArtifactFixture(
             plan_path: string;
             plan_sha256: string;
             plan_summary: string;
+            has_required_validation_commands?: boolean;
         } | null;
     }
 ): void {
@@ -408,7 +407,8 @@ export function writeTaskModeArtifactFixture(
             runtime_identity_status: options.runtimeIdentityStatus ?? null,
             plan_guided: true,
             plan_path: options.plan.plan_path,
-            plan_sha256: options.plan.plan_sha256
+            plan_sha256: options.plan.plan_sha256,
+            plan_has_required_validation_commands: options.plan.has_required_validation_commands ?? false
         });
     }
 }

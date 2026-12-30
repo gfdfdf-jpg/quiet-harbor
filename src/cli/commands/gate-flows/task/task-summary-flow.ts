@@ -1,5 +1,8 @@
+import { readNativeChildSourceAcceptance } from '../../../../gates/task-audit/task-audit-summary-decomposed-parent-proofs';
+import { readTaskQueueStatus } from './task-queue-sync';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { readGroupedCompletionForCloseout } from '../../../../gates/review/review-follow-up-lineage';
 import * as gateHelpers from '../../../../gates/shared/helpers';
 import {
     buildCompactLatestCycleTaskEventsSummary,
@@ -36,6 +39,7 @@ export interface TaskEventsSummaryCommandResult {
 
 export interface TaskAuditSummaryCommandOptions {
     taskId?: unknown;
+    preflightPath?: unknown;
     repoRoot?: unknown;
     eventsRoot?: unknown;
     reviewsRoot?: unknown;
@@ -88,21 +92,68 @@ export function runTaskEventsSummaryCommand(
     return { rendered };
 }
 
+export function usesCanonicalTaskAuditEvidence(
+    repoRoot: string, taskId: string, options: TaskAuditSummaryCommandOptions
+): boolean {
+    const matches = (value: unknown, expected: string) =>
+        !value || path.resolve(repoRoot, String(value)) === path.resolve(expected);
+    const eventsRoot = gateHelpers.joinOrchestratorPath(repoRoot, path.join('runtime', 'task-events'));
+    const reviewsRoot = gateHelpers.joinOrchestratorPath(repoRoot, path.join('runtime', 'reviews'));
+    return matches(options.eventsRoot, eventsRoot)
+        && matches(options.reviewsRoot, reviewsRoot)
+        && matches(options.preflightPath, path.join(reviewsRoot, `${taskId}-preflight.json`));
+}
+
+const INVALIDATED = 'Review artifact read snapshot was invalidated by a concurrent review publication.';
+
+export function rethrowAuditReadError(error: unknown, taskId: string): never {
+    if (error instanceof Error && error.message === INVALIDATED) {
+        throw new Error(error.message + ' Discard this result. Wait for publication to finish, then rerun gate task-audit-summary --task-id '
+            + taskId + ' on its own with the original options.', { cause: error });
+    }
+    throw error;
+}
+
+function readHistoricalAcceptance(repoRoot: string, taskId: string) {
+    try {
+        const accepted = readNativeChildSourceAcceptance(repoRoot, taskId);
+        return { status: 'VERIFIED', commit_sha: accepted.commitSha, tree_sha: accepted.treeSha };
+    } catch (error) {
+        if (error instanceof Error && error.message === INVALIDATED) throw error;
+        return { status: 'UNVERIFIED', commit_sha: null, tree_sha: null };
+    }
+}
+
 export function runTaskAuditSummaryCommand(
-    options: TaskAuditSummaryCommandOptions
+    options: TaskAuditSummaryCommandOptions, closeoutAlreadyPublished = false
 ): TaskAuditSummaryCommandResult {
     const repoRoot = normalizePathValue(options.repoRoot || '.');
     ensureDirectoryExists(repoRoot, 'Repo root');
+    const taskId = parseRequiredText(options.taskId, 'TaskId');
+    const canonical = usesCanonicalTaskAuditEvidence(repoRoot, taskId, options);
+    if (!canonical && options.outputPath) {
+        throw new Error('An audit using alternate evidence is read-only. Omit --output-path to inspect it.');
+    }
     const auditSummary = buildTaskAuditSummary({
-        taskId: parseRequiredText(options.taskId, 'TaskId'),
+        taskId,
         repoRoot,
         eventsRoot: options.eventsRoot ? String(options.eventsRoot) : null,
         reviewsRoot: options.reviewsRoot ? String(options.reviewsRoot) : null
     });
-    synchronizeFinalCloseoutArtifacts(auditSummary);
+    const canonicalEventsRoot = gateHelpers.joinOrchestratorPath(repoRoot, path.join('runtime', 'task-events'));
+    const groupedCloseout = canonical && readGroupedCompletionForCloseout(canonicalEventsRoot, taskId);
+    // A diagnostic on a later workspace must not delete or republish the original closeout or its ledger.
+    const historical = canonical && auditSummary.status === 'BLOCKED'
+        && auditSummary.blockers.some(item => item.gate === 'project-memory-impact' && item.reason.includes('STALE'))
+        && readTaskQueueStatus(repoRoot, taskId) === 'DONE'
+        ? readHistoricalAcceptance(repoRoot, taskId) : null;
+    if (canonical && !historical && !closeoutAlreadyPublished && !groupedCloseout) synchronizeFinalCloseoutArtifacts(auditSummary);
+    const historyLine = historical ? 'Historical source acceptance: ' + historical.status
+        + (historical.commit_sha ? ' commit=' + historical.commit_sha + ' tree=' + historical.tree_sha : '')
+        + '. Current closeout remains BLOCKED.\n' : '';
     const rendered = options.asJson === true
-        ? `${JSON.stringify(auditSummary, null, 2)}\n`
-        : `${formatTaskAuditSummaryText(auditSummary)}\n`;
+        ? JSON.stringify(historical ? { ...auditSummary, historical_source_acceptance: historical } : auditSummary, null, 2) + '\n'
+        : historyLine + formatTaskAuditSummaryText(auditSummary) + '\n';
     if (options.outputPath) {
         const outputPath = requireResolvedPath(
             gateHelpers.resolvePathInsideRepo(String(options.outputPath), repoRoot, { allowMissing: true }),

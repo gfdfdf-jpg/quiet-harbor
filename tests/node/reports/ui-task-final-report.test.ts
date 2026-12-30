@@ -90,6 +90,7 @@ test('changed files and malformed UTF-8 fail closed without publishing report te
     fs.writeFileSync(file, Buffer.from([0xc3, 0x28]));
     const invalid = readTaskFinalReport({ repoRoot, taskId: 'T-100' });
     assert.equal(invalid.state, 'unavailable');
+    assert.deepEqual(invalid.diagnostics, ['The final report could not be read.']);
     assert.equal(invalid.text, null);
 });
 

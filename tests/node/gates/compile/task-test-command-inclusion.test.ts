@@ -3,64 +3,30 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { createTaskTestCommandContainerChecker, taskTestCommandIncludesContainer } from '../../../../src/gates/full-suite/task-test-command-inclusion';
+import { buildTaskValidationPlan, taskValidationSemanticReviewViolations } from '../../../../src/core/task-validation-plan';
 import { startTaskTestExecutionProof, completeTaskTestExecutionProof, taskTestExecutionProofSatisfied } from '../../../../src/gates/full-suite/task-test-execution-proof';
 
-test('module inclusion requires a literal top-level reactor member and a test-running phase', () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-module-inclusion-'));
-    const target = 'application/src/test/java/example/StatusTest.java';
-    const command = 'mvn -f pom.xml -pl application -am verify';
-    try {
-        fs.mkdirSync(path.dirname(path.join(root, target)), { recursive: true });
-        fs.writeFileSync(path.join(root, target), 'class StatusTest {}');
-        fs.writeFileSync(path.join(root, 'application/pom.xml'), '<project/>');
-        const pom = path.join(root, 'pom.xml');
-        fs.writeFileSync(pom, '<project><modules><module>application</module></modules></project>');
-        assert.equal(taskTestCommandIncludesContainer(command, root, target), true);
-        for (const invalid of [command + ' -DskipTests', command.replace('verify', 'package'),
-            command.replace('application', 'other'), 'node --test application']) {
-            assert.equal(taskTestCommandIncludesContainer(invalid, root, target), false, invalid);
-        }
-        for (const content of [
-            '<project><profiles><profile><modules><module>application</module></modules></profile></profiles></project>',
-            '<project><build><plugins><plugin><configuration><module>application</module></configuration></plugin></plugins></build></project>',
-            '<project><modules><module>${selectedModule}</module></modules></project>',
-            '<project><modules><module>application</module></modules>',
-            '<!DOCTYPE project><project><modules><module>application</module></modules></project>'
-        ]) {
-            fs.writeFileSync(pom, content);
-            assert.equal(taskTestCommandIncludesContainer(command, root, target), false, content);
-        }
-    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+test('literal test files bind individually and an unselected companion cannot claim coverage', () => {
+    const files = ['first.test.js', 'second.test.js'].map((path, i) => ({ path, sha256: String(i).repeat(64) }));
+    const plan = buildTaskValidationPlan('node --test first.test.js second.test.js', files);
+    assert.deepEqual(plan.targets.map(t => [t.path, t.sha256, t.association]), files.map(f => [f.path, f.sha256, 'literal']));
+    assert.throws(() => buildTaskValidationPlan('node --test first.test.js', files), /no exact argv association/u);
 });
 
-test('Maven module and repository parent skip, excludes and ambiguous includes are refused', () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-maven-skip-'));
-    const target = 'application/src/test/java/example/StatusTest.java';
-    const command = 'mvn -f pom.xml -pl application verify';
-    try {
-        fs.mkdirSync(path.dirname(path.join(root, target)), { recursive: true });
-        fs.writeFileSync(path.join(root, target), 'package example; class StatusTest {}');
-        const reactor = '<modules><module>application</module></modules>';
-        for (const config of [
-            '<properties><skipTests>true</skipTests></properties>',
-            '<properties><maven.test.skip>true</maven.test.skip></properties>',
-            ...['maven-surefire-plugin', 'maven-failsafe-plugin'].flatMap(plugin => [
-                '<skip>true</skip>', '<skipTests>true</skipTests>', '<skipTests>${test.skip}</skipTests>',
-                '<excludes><exclude>**/StatusTest.java</exclude></excludes>',
-                '<includes><include>**/OtherTest.java</include></includes>'
-            ].map(configuration => `<build><plugins><plugin><artifactId>${plugin}</artifactId><configuration>${configuration}</configuration></plugin></plugins></build>`))
-        ]) {
-            for (const location of ['module', 'parent'] as const) {
-                fs.writeFileSync(path.join(root, 'pom.xml'), `<project>${reactor}${location === 'parent' ? config : ''}</project>`);
-                fs.writeFileSync(path.join(root, 'application/pom.xml'), `<project><parent><relativePath>../pom.xml</relativePath></parent>${location === 'module' ? config : ''}</project>`);
-                assert.equal(taskTestCommandIncludesContainer(command, root, target), false, location + config);
-            }
-        }
-        fs.writeFileSync(path.join(root, 'pom.xml'), `<project>${reactor}</project>`);
-        fs.writeFileSync(path.join(root, 'application/pom.xml'), '<project><parent><relativePath>../pom.xml</relativePath></parent><properties><skipTests>false</skipTests></properties></project>');
-        assert.equal(taskTestCommandIncludesContainer(command, root, target), true);
-    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+test('module and directory selection need an explicit association and test review, regardless of inherited defaults', () => {
+    for (const [command, entrypoint, path] of [
+        ['mvn -f pom.xml -pl application -am verify', 'application', 'application/src/test/java/example/StatusTest.java'],
+        ['pytest tests', 'tests', 'tests/test_queue.py']
+    ]) {
+        const files = [{ path, sha256: 'a'.repeat(64) }];
+        const claim = { path, entrypoint, reason: 'The selected module or directory contains this test.' };
+        assert.throws(() => buildTaskValidationPlan(command, files), /no exact argv association/u);
+        assert.throws(() => buildTaskValidationPlan(command.replace(entrypoint, 'other'), files, { targets: [claim] }), /no exact argv association/u);
+        assert.throws(() => buildTaskValidationPlan(command, files, { targets: [claim, claim] }), /distinct/u);
+        const plan = buildTaskValidationPlan(command, files, { targets: [claim] });
+        assert.equal(plan.targets[0].association, 'symbolic');
+        assert.equal(taskValidationSemanticReviewViolations(plan, [], [], { test: false }).length, 1);
+    }
 });
 
 test('Maven execution proof accepts a fresh executed class and refuses missing, stale, skipped or foreign reports', async () => {
@@ -73,16 +39,27 @@ test('Maven execution proof accepts a fresh executed class and refuses missing, 
         fs.writeFileSync(path.join(root, target), 'package example; class StatusTest {}');
         fs.mkdirSync(path.dirname(report), { recursive: true });
         fs.writeFileSync(report, '<testsuite><testcase classname="example.StatusTest" name="old"/></testsuite>');
-        for (const outcome of ['stale', 'missing', 'skipped', 'foreign', 'runs'] as const) {
-            const start = startTaskTestExecutionProof(root, command, [target]);
-            await new Promise(resolve => setTimeout(resolve, 5));
+        assert.deepEqual(startTaskTestExecutionProof(root, command, [target], ''), []);
+        for (const outcome of ['stale', 'missing', 'skipped', 'foreign', 'failed', 'log', 'truncated', 'runs'] as const) {
+            // Establish a real before observation after deletion: Windows file tunneling can
+            // otherwise preserve the deleted file's birth time and make the next write ambiguous.
+            if (!fs.existsSync(report)) fs.writeFileSync(report, '<testsuite><testcase classname="example.StatusTest" name="before"/></testsuite>');
+            const start = startTaskTestExecutionProof(root, command, [target], 'T-186-3');
+            await new Promise(resolve => setTimeout(resolve, 20));
             if (outcome === 'missing') fs.rmSync(report, { force: true });
+            else if (outcome === 'log') fs.writeFileSync(report,
+                '<testsuite><system-out><![CDATA[<testcase classname="example.StatusTest" name="example"/>]]></system-out></testsuite>');
+            else if (outcome === 'truncated') fs.writeFileSync(report,
+                '<testsuite><testcase classname="example.StatusTest" name="incomplete"/>');
             else if (outcome !== 'stale') fs.writeFileSync(report,
-                `<testsuite><testcase classname="${outcome === 'foreign' ? 'example.OtherTest' : 'example.StatusTest'}" name="${outcome}">${outcome === 'skipped' ? '<skipped/>' : ''}</testcase></testsuite>`);
+                `<testsuite><testcase classname="${outcome === 'foreign' ? 'example.OtherTest' : 'example.StatusTest'}" name="${outcome}">${outcome === 'skipped' ? '<skipped/>' : outcome === 'failed' ? '<failure message="expected 4"/>' : ''}</testcase></testsuite>`);
             const proof = completeTaskTestExecutionProof(root, start);
-            assert.equal(proof.violations.length, outcome === 'runs' ? 0 : 1, outcome);
-            assert.equal(proof.reports.length, outcome === 'runs' ? 1 : 0, outcome);
-            if (proof.reports.length) assert.match(proof.reports[0].start.anchor.identity.path, /(?:^|\/)runtime\/validation-output\/task-test-proof-/u);
+            assert.equal(proof.violations.length === 0, outcome === 'runs', outcome);
+            if (outcome === 'skipped' || outcome === 'failed') assert.match(proof.violations.join(' '), /skipped, failed or errored/u);
+            // A failed case ran: only the failed observation is reported, never a missing execution.
+            assert.equal(proof.violations.some(violation => /no fresh unskipped/u.test(violation)), outcome !== 'runs' && outcome !== 'failed', outcome);
+            assert.equal(proof.reports.length, ['runs', 'skipped', 'foreign', 'failed', 'log', 'truncated'].includes(outcome) ? 1 : 0, outcome);
+            if (proof.reports.length) assert.match(proof.reports[0].start.anchor.identity.path, /(?:^|\/)runtime\/validation-output\/task-test-proof-T-186-3-/u);
             assert.equal(taskTestExecutionProofSatisfied(command, [target], proof.reports), outcome === 'runs', outcome);
             assert.equal(taskTestExecutionProofSatisfied(command, [target], undefined), false);
             assert.equal(taskTestExecutionProofSatisfied(command, ['application/src/test/java/other/StatusTest.java'], proof.reports), false);
@@ -101,12 +78,13 @@ test('Maven root and arbitrarily nested modules bind fresh Surefire and Failsafe
             for (const directory of ['surefire-reports', 'failsafe-reports']) {
                 const reportRelative = path.posix.join(module, 'target', directory, 'TEST-example.StatusTest.xml');
                 const report = path.join(root, reportRelative);
-                const start = startTaskTestExecutionProof(root, command, [target]);
+                const start = startTaskTestExecutionProof(root, command, [target], 'T-186-3');
+                for (const capture of start[0].starts) assert.match(capture.anchor.identity.path, /task-test-proof-T-186-3-/u);
                 assert.deepEqual(start[0].starts.map(capture => capture.declarations[0].path),
                     ['surefire-reports', 'failsafe-reports'].map(dir => path.posix.join(module, 'target', dir, 'TEST-example.StatusTest.xml')));
-                await new Promise(resolve => setTimeout(resolve, 5));
+                await new Promise(resolve => setTimeout(resolve, 20));
                 fs.mkdirSync(path.dirname(report), { recursive: true });
-                fs.writeFileSync(report, '<testsuite><testcase classname="example.StatusTest" name="runs"/></testsuite>');
+                fs.writeFileSync(report, '<testsuite><testcase classname="example.StatusTest" name="runs"/><!-- <skipped/> --></testsuite>');
                 const proof = completeTaskTestExecutionProof(root, start);
                 assert.deepEqual(proof.violations, [], reportRelative);
                 assert.equal(taskTestExecutionProofSatisfied(command, [target], proof.reports), true, reportRelative);
@@ -114,51 +92,12 @@ test('Maven root and arbitrarily nested modules bind fresh Surefire and Failsafe
                 fs.rmSync(report);
             }
             fs.writeFileSync(path.join(root, target), 'package wrong; class StatusTest {}');
-            assert.throws(() => startTaskTestExecutionProof(root, command, [target]), /Ambiguous Maven class layout.*supported runner/u);
+            assert.deepEqual(startTaskTestExecutionProof(root, command, [target], 'T-186-3'), [], 'An inconclusive adapter falls back to generic execution.');
         }
         const ambiguous = 'src/test/java/nested/src/test/java/example/StatusTest.java';
         fs.mkdirSync(path.dirname(path.join(root, ambiguous)), { recursive: true });
         fs.writeFileSync(path.join(root, ambiguous), 'package example; class StatusTest {}');
-        assert.throws(() => startTaskTestExecutionProof(root, command, [ambiguous]), /Cannot prove Maven execution.*supported test runner/u);
+        assert.deepEqual(startTaskTestExecutionProof(root, command, [ambiguous], 'T-186-3'), []);
         assert.equal(taskTestExecutionProofSatisfied(command, [ambiguous], []), false);
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test('Maven container probes and POM reads stay constant for 100 targets in one invocation and refresh on the next', () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-maven-container-probes-'));
-    const command = 'mvn -f pom.xml -pl backend/application verify';
-    const native = require('node:fs') as { lstatSync: typeof fs.lstatSync; realpathSync: typeof fs.realpathSync; readFileSync: typeof fs.readFileSync };
-    const lstat = native.lstatSync, realpath = native.realpathSync.native, read = native.readFileSync;
-    try {
-        fs.mkdirSync(path.join(root, 'backend/application'), { recursive: true });
-        fs.writeFileSync(path.join(root, 'pom.xml'), '<project><modules><module>backend/application</module></modules></project>');
-        const modulePom = path.join(root, 'backend/application/pom.xml');
-        fs.writeFileSync(modulePom, '<project/>');
-        for (const inspectConfiguration of [false, true]) {
-            const measure = (count: number) => {
-                const counters = { lstat: 0, realpath: 0, pomReads: 0 };
-                native.lstatSync = ((...args: Parameters<typeof lstat>) => { counters.lstat++; return lstat(...args); }) as typeof lstat;
-                native.realpathSync.native = ((...args: Parameters<typeof realpath>) => { counters.realpath++; return realpath(...args); }) as typeof realpath;
-                native.readFileSync = ((...args: Parameters<typeof read>) => { counters.pomReads++; return read(...args); }) as typeof read;
-                try {
-                    const includes = createTaskTestCommandContainerChecker(command, root, inspectConfiguration);
-                    for (let index = 0; index < count; index++) {
-                        assert.equal(includes(`backend/application/src/test/java/example/Status${index}Test.java`), true);
-                    }
-                    assert.equal(includes('backend/unrelated/src/test/java/example/StatusTest.java'), false);
-                    return counters;
-                } finally { native.lstatSync = lstat; native.realpathSync.native = realpath; native.readFileSync = read; }
-            };
-            const one = measure(1), hundred = measure(100);
-            assert.ok(one.lstat > 0 && one.realpath > 0 && one.pomReads > 0);
-            assert.deepEqual(hundred, one, `inspectConfiguration=${inspectConfiguration}`);
-        }
-        fs.writeFileSync(modulePom, '<project><properties><skipTests>true</skipTests></properties></project>');
-        assert.equal(createTaskTestCommandContainerChecker(command, root)('backend/application/src/test/java/example/StatusTest.java'), false);
-        fs.rmSync(modulePom);
-        assert.equal(createTaskTestCommandContainerChecker(command, root, false)('backend/application/src/test/java/example/StatusTest.java'), false);
-    } finally {
-        native.lstatSync = lstat; native.realpathSync.native = realpath; native.readFileSync = read;
-        fs.rmSync(root, { recursive: true, force: true });
-    }
 });

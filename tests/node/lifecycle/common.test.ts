@@ -14,7 +14,6 @@ import {
     removePathRecursive,
     restoreRollbackSnapshot,
     restoreSyncedItemsFromBackup,
-    syncWorkingTreeBundleItems,
     validateTargetRoot,
     writeUninstallSentinel,
     writeRollbackRecords,
@@ -360,7 +359,6 @@ describe('createRollbackSnapshot and restoreRollbackSnapshot', () => {
     it('creates snapshot and restores it', () => {
         const dir = mkTmpDir();
         try {
-            // Set up initial state
             fs.writeFileSync(path.join(dir, 'file1.txt'), 'original');
             fs.mkdirSync(path.join(dir, 'subdir'));
             fs.writeFileSync(path.join(dir, 'subdir', 'file2.txt'), 'nested');
@@ -373,11 +371,9 @@ describe('createRollbackSnapshot and restoreRollbackSnapshot', () => {
             assert.ok(records.find((r) => r.relativePath === 'subdir' && r.existed && r.pathType === 'directory'));
             assert.ok(records.find((r) => r.relativePath === 'missing.txt' && !r.existed && r.pathType === 'missing'));
 
-            // Modify state
             fs.writeFileSync(path.join(dir, 'file1.txt'), 'modified');
             fs.writeFileSync(path.join(dir, 'missing.txt'), 'new-file');
 
-            // Restore
             restoreRollbackSnapshot(dir, snapshotRoot, records);
 
             assert.equal(fs.readFileSync(path.join(dir, 'file1.txt'), 'utf8'), 'original');
@@ -799,78 +795,6 @@ describe('copyDirectoryContentMerge', () => {
 
             assert.ok(fs.existsSync(path.join(dst, 'keep.txt')));
             assert.equal(fs.readFileSync(path.join(dst, 'keep.txt'), 'utf8'), 'keep-me');
-        } finally {
-            removePathRecursive(dir);
-        }
-    });
-});
-
-describe('syncWorkingTreeBundleItems', () => {
-    it('rejects a dangling later source before replacing an earlier item', (t) => {
-        const dir = mkTmpDir();
-        try {
-            const src = path.join(dir, 'src');
-            const dst = path.join(dir, 'dst');
-            fs.mkdirSync(src);
-            fs.mkdirSync(dst);
-            fs.writeFileSync(path.join(src, 'a.txt'), 'new-a');
-            fs.writeFileSync(path.join(dst, 'a.txt'), 'old-a');
-            try {
-                fs.symlinkSync(path.join(src, 'missing'), path.join(src, 'b.txt'), 'junction');
-            } catch (error: unknown) {
-                const code = (error as NodeJS.ErrnoException).code;
-                if (['EPERM', 'EACCES', 'ENOTSUP'].includes(code || '')) {
-                    t.skip(`Junctions unavailable: ${code}`);
-                    return;
-                }
-                throw error;
-            }
-
-            assert.throws(() => syncWorkingTreeBundleItems(src, dst, ['a.txt', 'b.txt']),
-                /symlink|junction/);
-            assert.equal(fs.readFileSync(path.join(dst, 'a.txt'), 'utf8'), 'old-a');
-        } finally {
-            removePathRecursive(dir);
-        }
-    });
-
-    it('rejects a hard-linked destination before replacing earlier items', () => {
-        const dir = mkTmpDir();
-        try {
-            const src = path.join(dir, 'src');
-            const dst = path.join(dir, 'dst');
-            fs.mkdirSync(src);
-            fs.mkdirSync(dst);
-            fs.writeFileSync(path.join(src, 'a.txt'), 'new-a');
-            fs.writeFileSync(path.join(src, 'b.txt'), 'new-b');
-            fs.writeFileSync(path.join(dst, 'a.txt'), 'old-a');
-            const outside = path.join(dir, 'outside.txt');
-            fs.writeFileSync(outside, 'outside');
-            fs.linkSync(outside, path.join(dst, 'b.txt'));
-            assert.throws(() => syncWorkingTreeBundleItems(src, dst, ['a.txt', 'b.txt']), /hard-linked/);
-            assert.equal(fs.readFileSync(path.join(dst, 'a.txt'), 'utf8'), 'old-a');
-            assert.equal(fs.readFileSync(outside, 'utf8'), 'outside');
-        } finally {
-            removePathRecursive(dir);
-        }
-    });
-
-    it('copies items from source to target', () => {
-        const dir = mkTmpDir();
-        try {
-            const src = path.join(dir, 'src');
-            fs.mkdirSync(src, { recursive: true });
-            fs.writeFileSync(path.join(src, 'VERSION'), '2.0.0');
-            fs.writeFileSync(path.join(src, 'README.md'), '# New README');
-
-            const dst = path.join(dir, 'dst');
-            fs.mkdirSync(dst, { recursive: true });
-            fs.writeFileSync(path.join(dst, 'VERSION'), '1.0.0');
-
-            syncWorkingTreeBundleItems(src, dst, ['VERSION', 'README.md']);
-
-            assert.equal(fs.readFileSync(path.join(dst, 'VERSION'), 'utf8'), '2.0.0');
-            assert.equal(fs.readFileSync(path.join(dst, 'README.md'), 'utf8'), '# New README');
         } finally {
             removePathRecursive(dir);
         }

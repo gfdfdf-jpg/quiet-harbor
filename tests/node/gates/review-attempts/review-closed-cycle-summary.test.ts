@@ -13,7 +13,7 @@ function fact(index: number, values: Partial<ValidatedReviewOutcome> = {}): Vali
             summary: 'validated failure', sequence: index, timestamp_utc: null }, ...values };
 }
 
-test('duplicate failure remains sticky while latest event outcome permits total-limit continuation', () => {
+test('a failed review stays counted after a repeated pass, and the total limit follows the latest outcome', () => {
     const state = createClosedReviewProducerState('T-1');
     appendValidatedReviewOutcome(state, fact(1, { failed: true, passed: false }));
     appendValidatedReviewOutcome(state, fact(2));
@@ -29,7 +29,7 @@ test('duplicate failure remains sticky while latest event outcome permits total-
     assert.equal(warning.evaluation.violations[0].metric, 'total_non_test_review_count');
 });
 
-test('reuse merges with AND and only first failure transitions update display', () => {
+test('a reused review that is later run for real counts as a failed attempt but names no latest failure', () => {
     const state = createClosedReviewProducerState('T-1');
     appendValidatedReviewOutcome(state, fact(1, { reused: true, failed: true, passed: false }));
     appendValidatedReviewOutcome(state, fact(2, { reused: false }));
@@ -40,7 +40,7 @@ test('reuse merges with AND and only first failure transitions update display', 
     assert.equal(result.latestFailedReview, null);
 });
 
-test('retains all scope memberships but diagnostics keep first non-null hash', () => {
+test('an attempt keeps every scope it was seen with and displays the first known one', () => {
     const state = createClosedReviewProducerState('T-1');
     appendValidatedReviewOutcome(state, fact(1, { scopeHash: null }));
     appendValidatedReviewOutcome(state, fact(2, { scopeHash: 'b'.repeat(64) }));
@@ -52,7 +52,7 @@ test('retains all scope memberships but diagnostics keep first non-null hash', (
     assert.equal(row.lastSequence, 3);
 });
 
-test('missing identity uses original line ordinal and restart never clears cumulative rows', () => {
+test('reviews without an identity are counted separately, and a restart clears no counts', () => {
     const state = createClosedReviewProducerState('T-1');
     appendValidatedReviewOutcome(state, fact(5, { reviewerIdentity: '' }));
     // A restart changes publication binding only; it does not reconstruct or clear state.

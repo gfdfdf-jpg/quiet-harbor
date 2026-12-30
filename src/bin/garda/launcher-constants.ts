@@ -1,7 +1,6 @@
 import * as path from 'node:path';
 
 export const PRODUCT_NAME = 'Garda Agent Orchestrator';
-export const DEFAULT_BUNDLE_NAME = 'garda-agent-orchestrator';
 export const PRIMARY_CLI_ENTRYPOINT = path.join('bin', 'garda.js');
 export const RECOGNIZED_PACKAGE_NAMES = new Set([
     'garda-agent-orchestrator'

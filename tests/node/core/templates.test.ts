@@ -15,16 +15,19 @@ import {
 } from '../../../src/core/templates';
 import { reviewFindingsReportJsonSchema } from '../../../src/gates/review/review-findings-schema';
 import { getRepoRoot } from '../../../scripts/node-foundation/build';
+import { buildReviewerFocusedSelfValidationContractLines } from '../../../src/gates/review/reviewer-execution-contract';
 
 const normalizeLf = (value: string): string => value.replace(/\r\n/gu, '\n');
 
-test('built-in reviewer prompt supports focused test and validation commands', () => {
+test('reviewer instructions prohibit test runs and retain focused non-test validation', () => {
     const definition = getMessageTemplateDefinition('reviewer-prompt');
 
-    assert.ok(definition.builtinContent.includes('focused test or validation execution'));
-    assert.ok(definition.builtinContent.includes('focused test or validation command yourself'));
-    assert.ok(definition.builtinContent.includes('failed command must link finding_ids'));
-    assert.ok(definition.builtinContent.includes('share at least one exact changed-file evidence location'));
+    assert.ok(definition.builtinContent.includes(buildReviewerFocusedSelfValidationContractLines().join('\n')));
+    assert.match(definition.builtinContent, /Do not run tests yourself\. For a relevant focused non-test check/u);
+    assert.match(definition.builtinContent, /report `F-000` with the canonical `test=` marker and a `focused-self-validation` note with the exact configured command, `command_outcome` set to `prohibited`/u);
+    assert.match(definition.builtinContent, /For a permitted non-test check, use the declared task command/u);
+    const workflow = fs.readFileSync(path.join(getRepoRoot(), 'template', 'docs', 'agent-rules', '80-task-workflow.md'), 'utf8');
+    assert.match(workflow, /Reviewers must not run tests\. Use Garda's recorded test evidence and report concrete coverage gaps as findings\./u);
     assert.ok(definition.builtinContent.includes(
         '[garda:evidence-only:missing-focused-validation] test=<exact-repository-relative-test-path>; action=run-and-record-focused-test'
     ));

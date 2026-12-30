@@ -31,7 +31,17 @@ function collectMatchingFiles(rootPath: string, extension: string): string[] {
 }
 
 function collectStaleJsFiles(distSrcDir: string, srcDir: string): string[] {
-    const distJsFiles = collectMatchingFiles(distSrcDir, '.js');
+    const bundlePath = path.join(distSrcDir, 'garda-runtime.js');
+    const distJsFiles = collectMatchingFiles(distSrcDir, '.js').filter(file => file !== bundlePath);
+    if (fs.existsSync(bundlePath)) {
+        const manifest = JSON.parse(fs.readFileSync(path.join(distSrcDir, '..', 'publish-runtime-manifest.json'), 'utf8')) as {
+            bundle: { file: string; sha256: string; modules: string[] };
+        };
+        assert.equal(manifest.bundle.file, 'src/garda-runtime.js');
+        assert.equal(createHash('sha256').update(fs.readFileSync(bundlePath)).digest('hex'), manifest.bundle.sha256);
+        assert.deepEqual(Object.keys(require(bundlePath)).sort(), manifest.bundle.modules);
+        distJsFiles.push(...manifest.bundle.modules.filter(id => id.endsWith('.js')).map(id => path.join(distSrcDir, id)));
+    }
     const staleFiles: string[] = [];
 
     for (const distFile of distJsFiles) {
@@ -75,7 +85,7 @@ test('dist directory does not contain stale JS files from renamed or deleted sou
         'Found stale generated JS files without a maintained source or declared generated-parser contract');
 });
 
-test('regression: renamed source module leaving an obsolete generated JS file is caught', () => {
+test('a generated JS file without a source module is reported as stale', () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-stale-dist-regression-'));
     const distSrcDir = path.join(tempRoot, 'dist', 'src');
     const srcDir = path.join(tempRoot, 'src');

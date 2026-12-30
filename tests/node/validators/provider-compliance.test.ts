@@ -128,20 +128,33 @@ test('scanProviderCompliance checks provider bridges for active entrypoints', ()
     try {
         writeFile(path.join(tmpDir, '.agents', 'workflows', 'start-task.md'), makeRouterContent());
         writeFile(
-            path.join(tmpDir, '.github', 'copilot-instructions.md'),
-            makeEntrypointContent('.github/copilot-instructions.md')
+            path.join(tmpDir, '.windsurf', 'rules', 'rules.md'),
+            makeEntrypointContent('.windsurf/rules/rules.md')
         );
         writeFile(
-            path.join(tmpDir, '.github', 'agents', 'orchestrator.md'),
-            makeBridgeContent('.github/agents/orchestrator.md')
+            path.join(tmpDir, '.windsurf', 'agents', 'orchestrator.md'),
+            makeBridgeContent('.windsurf/agents/orchestrator.md')
         );
 
-        const result = scanProviderCompliance(tmpDir, ['.github/copilot-instructions.md']);
+        const result = scanProviderCompliance(tmpDir, ['.windsurf/rules/rules.md']);
         assert.equal(result.passed, true);
         const bridge = result.entrypoints.find((e) => e.kind === 'provider-bridge');
         assert.ok(bridge);
         assert.equal(bridge.exists, true);
         assert.equal(bridge.referencesRouter, true);
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('scanProviderCompliance validates the rules that Claude loads via its import', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'compliance-claude-'));
+    try {
+        writeFile(path.join(tmpDir, '.agents', 'workflows', 'start-task.md'), makeRouterContent());
+        writeFile(path.join(tmpDir, 'CLAUDE.md'), '@AGENTS.md\n');
+        assert.equal(scanProviderCompliance(tmpDir, ['CLAUDE.md']).passed, false);
+        writeFile(path.join(tmpDir, 'AGENTS.md'), makeEntrypointContent('AGENTS.md'));
+        assert.equal(scanProviderCompliance(tmpDir, ['CLAUDE.md']).passed, true);
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -335,12 +348,10 @@ test('scanProviderCompliance detects missing provider bridge for bridge-based pr
     try {
         writeFile(path.join(tmpDir, '.agents', 'workflows', 'start-task.md'), makeRouterContent());
         writeFile(
-            path.join(tmpDir, '.github', 'copilot-instructions.md'),
-            makeEntrypointContent('.github/copilot-instructions.md')
+            path.join(tmpDir, '.windsurf', 'rules', 'rules.md'),
+            makeEntrypointContent('.windsurf/rules/rules.md')
         );
-        // .github/agents/orchestrator.md NOT created
-
-        const result = scanProviderCompliance(tmpDir, ['.github/copilot-instructions.md']);
+        const result = scanProviderCompliance(tmpDir, ['.windsurf/rules/rules.md']);
         const bridge = result.entrypoints.find((e) => e.kind === 'provider-bridge');
         assert.ok(bridge);
         assert.equal(bridge.exists, false);

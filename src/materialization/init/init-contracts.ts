@@ -14,6 +14,7 @@ export interface RunInitOptions {
     providerMinimalism?: boolean;
     activeAgentFilesSeed?: string | null;
     preserveLegacyReviewExecutionPolicyOmission?: boolean;
+    turnTaskTestsOn?: boolean;
     preservedCompileGateCommand?: string | null;
     lifecycleLockAlreadyHeld?: boolean;
 }
