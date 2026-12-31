@@ -1,5 +1,4 @@
 import '../../../../src/bin/garda/derivation-source-receipts';
-/** Real next-step and native authenticated history/completion fixtures. */
 import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -54,7 +53,7 @@ function paths(fixture: AuthenticatedHistoryFixture) {
 }
 
 // Serial because the native-vs-navigation comparison replaces one module export temporarily.
-test('Q7 real active, required-review, DONE and drift routes preserve complete next-step output', { concurrency: false }, async t => {
+test('navigation gives the same answer as the full audit on active, required-review and DONE routes', { concurrency: false }, async t => {
     const fixture = await createAuthenticatedNextStepHistoryFixture(2, 3, active => {
         const sample = assertEquivalent(active);
         assert.equal(sample.result.next_gate, 'record-review-result');
@@ -70,7 +69,7 @@ test('Q7 real active, required-review, DONE and drift routes preserve complete n
     const navigation = buildNavigationTaskAuditSummary(fixture), full = buildTaskAuditSummary(fixture);
     assert.equal(navigation.status, full.status); assert.deepEqual(navigation.blockers, full.blockers);
     assert.deepEqual(navigation.gates, full.gates); assert.deepEqual(navigation.review_coverage_summary, full.review_coverage_summary);
-    await t.test('only consumed report fields derive once inside their original invocation', () => {
+    await t.test('report fields are built once and only when they are read', () => {
         let measured: NextStepMeasurement | undefined;
         withNextStepMeasurement(() => withInvocationReadObservation(() => {
             const lazy = buildNavigationTaskAuditSummary(fixture);
@@ -93,7 +92,7 @@ test('Q7 real active, required-review, DONE and drift routes preserve complete n
         assert.throws(() => escaped.review_attempt_summary, /escaped its invocation/);
     });
     await completeAuthenticatedHistoryFixture(fixture);
-    assert.ok(fs.existsSync(paths(fixture).projection), 'real completion must publish the optional terminal acceleration for Q1');
+    assert.ok(fs.existsSync(paths(fixture).projection), 'real completion must publish the optional final projection');
     const done = assertEquivalent(fixture); assert.equal(done.result.status, 'DONE'); assertNoReportHistory(done.work);
     assert.ok(done.work.terminal_materialized_bytes_hashed > 0, 'all retained materialized bytes remain authenticated');
     assert.equal(done.work.terminal_materialized_projection_selected, 1, 'native published projection is selected');
@@ -104,18 +103,19 @@ test('Q7 real active, required-review, DONE and drift routes preserve complete n
             if (!fs.existsSync(file) || !fs.readFileSync(file).equals(bytes)) fs.writeFileSync(file, bytes);
         }
     };
-    fs.appendFileSync(path.join(fixture.repoRoot, fixture.files[0]), 'export const q7drift = true;\n');
-    const drift = assertEquivalent(fixture); assert.equal(drift.result.next_gate, 'post-done-drift'); assertNoReportHistory(drift.work);
+    fs.appendFileSync(path.join(fixture.repoRoot, fixture.files[0]), 'export const laterWork = true;\n');
+    const later = assertEquivalent(fixture); assert.equal(later.result.status, 'DONE'); assertNoReportHistory(later.work);
+    assert.deepEqual(later.result.final_report, done.result.final_report, 'later work leaves the published report');
     restore();
-    await t.test('Q7 cold terminal navigation preserves native results with present or missing projection', () => {
+    await t.test('a new process gives the same answer with or without the stored final projection', () => {
         try {
             for (const projectionPresent of [true, false]) {
-                for (const drifted of [false, true]) {
+                for (const changedLater of [false, true]) {
                     restore();
                     if (!projectionPresent) fs.rmSync(paths(fixture).projection);
-                    if (drifted) fs.appendFileSync(path.join(fixture.repoRoot, fixture.files[0]), 'export const coldDrift = true;\n');
+                    if (changedLater) fs.appendFileSync(path.join(fixture.repoRoot, fixture.files[0]), 'export const coldLaterWork = true;\n');
                     const expected = resolveNextStep(fixture);
-                    assert.equal(drifted ? expected.next_gate : expected.status, drifted ? 'post-done-drift' : 'DONE');
+                    assert.equal(expected.status, 'DONE', expected.reason);
                     const script = [
                         'const {resolveNextStep}=require(' + JSON.stringify(require.resolve('../../../../src/gates/next-step')) + ');',
                         'const {withNextStepMeasurement}=require(' + JSON.stringify(require.resolve('../../../../src/core/next-step-measurement')) + ');',
@@ -132,17 +132,17 @@ test('Q7 real active, required-review, DONE and drift routes preserve complete n
             }
         } finally { restore(); }
     });
-    await t.test('Q7 materialized old ledger without new projection uses existing checks without history rebuild', () => {
+    await t.test('a DONE task with a ledger but no stored projection is checked without rebuilding the history', () => {
         try {
             fs.rmSync(paths(fixture).projection, { force: true });
             const done = assertEquivalent(fixture);
             assert.equal(done.result.status, 'DONE'); assertNoReportHistory(done.work);
-            assert.equal(done.work.terminal_legacy_without_materialized_result || 0, 0, 'missing accelerator is NOT A6 legacy');
+            assert.equal(done.work.terminal_legacy_without_materialized_result || 0, 0, 'a missing projection is not a task without stored closeout files');
             assert.ok(Object.entries(done.work).some(([key, value]) => key.includes('task-audit-summary-renderers') && value > 0),
                 'existing materialized Markdown comparison still runs');
         } finally { restore(); }
     });
-    await t.test('Q7 report-only old materialization retains exact native fallback and rejects changed report', () => {
+    await t.test('a stored final report without a ledger is accepted unchanged and after a later change of the files, but not when edited', () => {
         try {
             const file = paths(fixture);
             fs.rmSync(file.projection, { force: true }); fs.rmSync(file.ledger);
@@ -150,11 +150,18 @@ test('Q7 real active, required-review, DONE and drift routes preserve complete n
             assert.equal(done.result.status, 'DONE', 'formerly accepted valid materialized report stays accepted without ledger');
             assert.ok((done.work['report_projection:closeout'] || 0) > 0, 'exact-match fallback is preserved, not silently waived');
             assert.equal(done.work.terminal_legacy_without_materialized_result || 0, 0);
+            const edited = retained.find(entry => entry.file === path.join(fixture.repoRoot, fixture.files[0]))!;
+            fs.appendFileSync(edited.file, '\nexport const legacyReportDrift = true;\n');
+            const later = assertEquivalent(fixture);
+            assert.equal(later.result.status, 'DONE', later.result.reason);
+            assert.deepEqual(later.result.final_report, done.result.final_report);
+            assert.deepEqual(buildTaskAuditSummary(fixture).final_closeout, JSON.parse(fs.readFileSync(file.json, 'utf8')),
+                'the audit keeps the closeout published for the accepted content');
+            fs.writeFileSync(edited.file, edited.bytes);
             const originalCloseout = fs.readFileSync(file.json, 'utf8');
             const tamperedCloseout = { ...JSON.parse(originalCloseout), q7_tampered_report: true };
             fs.writeFileSync(file.json, JSON.stringify(tamperedCloseout, null, 2) + '\n');
-            // All old renderer comparisons still match: only exact current-summary authority
-            // can reject the added field when both the ledger and signed proof are absent.
+            // Only the current-summary check can reject the added field when both the ledger and the signed proof are absent.
             assert.equal(fs.readFileSync(file.markdown, 'utf8'), formatFinalCloseoutMarkdown(tamperedCloseout) + '\n');
             assert.equal(fs.readFileSync(file.report, 'utf8'), formatFinalUserReport(tamperedCloseout) + '\n');
             const changedCloseout = assertEquivalent(fixture);
@@ -166,7 +173,7 @@ test('Q7 real active, required-review, DONE and drift routes preserve complete n
             assert.notEqual(rejected.result.status, 'DONE'); assert.equal(rejected.result.final_report, null);
         } finally { restore(); }
     });
-    await t.test('Q7 actual A6 legacy case has no materialized result and retains the old full computation', () => {
+    await t.test('a DONE task without stored closeout files uses the full audit', () => {
         try {
             for (const file of Object.values(paths(fixture))) fs.rmSync(file, { force: true });
             const legacy = assertEquivalent(fixture);
@@ -175,7 +182,7 @@ test('Q7 real active, required-review, DONE and drift routes preserve complete n
             assert.notEqual(legacy.result.status, 'DONE');
         } finally { restore(); }
     });
-    await t.test('native renderer timezone changes invalidate the materialized proof', context => {
+    await t.test('a changed time zone invalidates the stored projection', context => {
         const previous = process.env.TZ;
         const originalZone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
         try {
@@ -193,7 +200,7 @@ test('Q7 real active, required-review, DONE and drift routes preserve complete n
             assert.equal(new Intl.DateTimeFormat().resolvedOptions().timeZone, originalZone);
         }
     });
-    await t.test('terminal current bytes remain final invocation dependencies and public projections are isolated', () => {
+    await t.test('closeout files changed during the call are refused, and callers cannot change the shared projection', () => {
         try {
             const file = paths(fixture);
             withInvocationReadObservation(() => {
@@ -212,7 +219,7 @@ test('Q7 real active, required-review, DONE and drift routes preserve complete n
             }), /changed|unavailable/iu);
         } finally { restore(); }
     });
-    await t.test('optional terminal publication failure preserves native owner materialization', () => {
+    await t.test('a failed write of the optional projection keeps the final closeout files', () => {
         const failure = mock.method(terminalModule, 'publishMaterializedTerminalProjection', () => {
             throw new Error('Q7 optional publication unavailable');
         });
@@ -226,7 +233,7 @@ test('Q7 real active, required-review, DONE and drift routes preserve complete n
             assert.equal(assertEquivalent(fixture).result.status, 'DONE');
         } finally { failure.mock.restore(); restore(); }
     });
-    await t.test('Q7 signed terminal projection never skips altered current JSON, Markdown, report or ledger bytes', () => {
+    await t.test('a change of the stored JSON, Markdown, report or ledger disables the stored projection', () => {
         try {
             const file = paths(fixture);
             for (const target of [file.json, file.markdown, file.report, file.ledger]) {

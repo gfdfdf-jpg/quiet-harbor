@@ -23,7 +23,7 @@ describe('gates/next-step review reuse failed upstream routing', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'implementation');
         assert.equal(result.review.next_review_type, 'code');
         assert.match(result.title, /Fix failed 'code' review findings/);
@@ -37,7 +37,9 @@ describe('gates/next-step review reuse failed upstream routing', () => {
     it('returns to failed code remediation after independent reviews complete before downstream test', () => {
         const repoRoot = makeTempRepo();
         seedStartedTask(repoRoot, TASK_ID);
-        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true, security: true, refactor: true, test: true });
+        // Security and refactor are independent of code only outside code_first_optional.
+        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true, security: true, refactor: true, test: true },
+            { reviewPolicyMode: 'test_after_code' });
         seedCompilePass(repoRoot, TASK_ID);
         writeReviewEvidence(repoRoot, TASK_ID, 'code', { verdict: 'fail' });
         writeReviewEvidence(repoRoot, TASK_ID, 'security');
@@ -45,7 +47,7 @@ describe('gates/next-step review reuse failed upstream routing', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'implementation');
         assert.equal(result.review.next_review_type, 'code');
         assert.match(result.title, /Fix failed 'code' review findings/);
@@ -63,7 +65,7 @@ describe('gates/next-step review reuse failed upstream routing', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'implementation');
         assert.equal(result.review.next_review_type, 'security');
         assert.equal(result.review.failed_review_type, 'security');
@@ -91,7 +93,7 @@ describe('gates/next-step review reuse failed upstream routing', () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
         const text = formatNextStepText(result);
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'build-review-context');
         assert.equal(result.review.next_review_type, 'code');
         assert.equal(result.review.failed_review_type, null);
@@ -133,7 +135,7 @@ describe('gates/next-step review reuse failed upstream routing', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'implementation');
         assert.equal(result.review.next_review_type, 'code');
         assert.match(result.reason, /REVIEW FAILED/);

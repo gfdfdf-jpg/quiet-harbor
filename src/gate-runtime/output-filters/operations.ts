@@ -1,9 +1,6 @@
 import { toStringArray } from '../text-utils';
 import { getFilterPatterns, resolveFilterInt, selectHeadLines, selectTailLines } from './utils';
 
-/**
- * Apply a single output filter operation, matching Python apply_output_filter_operation.
- */
 export function applyOutputFilterOperation(
     lines: unknown,
     operation: Record<string, unknown>,

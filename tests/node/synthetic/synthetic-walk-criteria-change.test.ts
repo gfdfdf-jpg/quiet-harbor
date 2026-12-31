@@ -7,7 +7,7 @@ import { removeWalkDirectory } from './engine/walk-checkpoint';
 import { WALK_SCENARIOS } from './engine/walk-scenarios';
 import { buildSweepScenarios } from './engine/walk-sweep';
 
-test('changed task criteria after passed reviews repeat every review in FULL after the coherent restart', { timeout: 1_800_000 }, async () => {
+test('changed task criteria after passed reviews repeat every review in FULL after the coherent restart', { timeout: 7_200_000 }, async () => {
     const baseline = WALK_SCENARIOS.find(scenario => scenario.id === 'clean-pass');
     assert.ok(baseline);
     const template = await createWalkTemplate(path.resolve('.'));

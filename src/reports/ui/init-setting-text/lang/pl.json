@@ -68,7 +68,7 @@
     "description": "Polecenie kompilacji, buildu lub type-check zapisane w konfiguracji workflow podczas inicjalizacji."
   },
   "LastSeededFullSuiteCommand": {
-    "label": "Zapisane polecenie pełnej walidacji",
+    "label": "Polecenie testów zadania zapisane przy inicjalizacji",
     "description": "Polecenie testowe zapisane w konfiguracji workflow podczas inicjalizacji."
   },
   "reinit": {

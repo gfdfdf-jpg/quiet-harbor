@@ -4,6 +4,9 @@ import { handleStats } from './debug-command';
 import { handleGate } from './gate-command';
 import { ParsedOptionsRecord } from './shared-command-utils';
 import { handleTaskPlan } from './task-plan-command';
+import { handleTaskQueueRow } from './task-queue-command';
+import { describeUnknownCommand } from './cli-parsing';
+import { handleTaskComposite } from './task-composite/task-composite-command';
 
 function shouldPrintTaskHelp(commandArgv: string[]): boolean {
     return commandArgv.length === 0
@@ -71,6 +74,11 @@ export async function handleTask(commandArgv: string[], packageJson: PackageJson
     const action = String(commandArgv[1] || '').trim().toLowerCase();
     const actionArgv = commandArgv.slice(2);
 
+    if (action === 'show' || action === 'archive') {
+        handleTaskQueueRow(taskId, action, actionArgv);
+        return;
+    }
+
     if (action === 'stats') {
         handleStats(normalizeTaskStatsArgs(taskId, actionArgv), packageJson);
         return;
@@ -81,5 +89,11 @@ export async function handleTask(commandArgv: string[], packageJson: PackageJson
         return;
     }
 
-    throw new Error(`Unsupported task action: ${action || '(empty)'}. Supported actions: stats, events.`);
+    if (action === 'start' || action === 'advance' || action === 'finish') {
+        await handleTaskComposite(taskId, action, actionArgv);
+        return;
+    }
+
+    throw new Error(describeUnknownCommand(action || '(empty)', ['show', 'archive', 'stats', 'events', 'start', 'advance', 'finish'],
+        'garda task', 'Unsupported task action'));
 }

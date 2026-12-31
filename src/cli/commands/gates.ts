@@ -36,6 +36,7 @@ export {
 } from './gate-flows/command-run/command-run-flow';
 
 export {
+    formatClassifyChangeConsoleOutput,
     runClassifyChangeCommand,
     runCompileGateCommand
 } from './gate-flows/compile/compile-flow';
@@ -94,7 +95,6 @@ export {
 } from './gate-flows/completion/project-memory-flow';
 
 export {
-    executeCommand,
     executeCommandAsync,
     resolveExecutablePath,
     splitCommandLine

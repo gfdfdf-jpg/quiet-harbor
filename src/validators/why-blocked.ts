@@ -208,8 +208,8 @@ function detectBlockingReasons(
     if (failedGates.includes('FULL_SUITE_VALIDATION_FAILED')) {
         reasons.push({
             reason_code: 'FULL_SUITE_VALIDATION_FAILED',
-            description: 'Mandatory full-suite validation failed.',
-            remediation: `Fix the configured full-suite command failures and rerun: ${getBundleCliCommand()} gate full-suite-validation --task-id "${task.id}" ...`
+            description: 'Mandatory task-test validation failed.',
+            remediation: `Fix the configured task-test command failures and rerun: ${getBundleCliCommand()} gate task-test-validation --task-id "${task.id}" ...`
         });
     }
 

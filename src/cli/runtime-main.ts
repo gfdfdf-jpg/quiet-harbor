@@ -62,8 +62,8 @@ export async function runCliRuntimeMain(
         return;
     }
     if (effectiveArgv[0] === '--help' || effectiveArgv[0] === '-h') {
-        const { printHelp } = await import('./commands/cli-help-output');
-        printHelp(packageJson);
+        const { printHelpCommand } = await import('./commands/dispatch/help-routing');
+        printHelpCommand(effectiveArgv, packageJson);
         return;
     }
     if (effectiveArgv[0] === '--version' || effectiveArgv[0] === '-v') {

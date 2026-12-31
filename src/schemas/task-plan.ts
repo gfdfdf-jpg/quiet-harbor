@@ -1,3 +1,4 @@
+import { validationRelativePath } from '../core/validation-relative-path';
 /**
  * Optional task-plan artifact schema, validator, and helpers.
  *
@@ -11,6 +12,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { isPlainRecord } from '../core/records';
 import {
     ensurePlainObject,
     normalizeNonEmptyString,
@@ -53,6 +55,8 @@ export interface TaskPlan {
     verification_expectations?: string[];
     out_of_scope?: string[];
     required_reviews?: string[];
+    required_validation_commands?: string[];
+    required_validation_inputs?: string[][];
     validation_strategy?: TaskPlanValidationStrategy;
     notes?: string;
     created_by?: string;
@@ -60,99 +64,7 @@ export interface TaskPlan {
     plan_sha256?: string;
 }
 
-export const taskPlanSchema: Record<string, unknown> = Object.freeze({
-    $schema: 'http://json-schema.org/draft-07/schema#',
-    $id: 'garda-agent-orchestrator/task-plan.schema.json',
-    title: 'Task Plan',
-    description: 'Optional planner-generated execution brief for the planner/executor split workflow.',
-    type: 'object',
-    properties: {
-        schema_version: { type: 'integer', minimum: 1, description: 'Schema version of this plan artifact.' },
-        task_id: { type: 'string', minLength: 1, description: 'Task identifier.' },
-        status: {
-            type: 'string',
-            enum: [...PLAN_STATUS_VALUES],
-            description: 'Plan lifecycle status: draft, approved, or superseded.'
-        },
-        goal: { type: 'string', minLength: 1, description: 'High-level goal the plan addresses.' },
-        scope_files: {
-            type: 'array',
-            items: { type: 'string', minLength: 1 },
-            description: 'Files the plan expects to create or modify.',
-            minItems: 1
-        },
-        risk_level: {
-            type: 'string',
-            enum: [...RISK_LEVEL_VALUES],
-            description: 'Overall risk assessment for the planned change.'
-        },
-        acceptance_criteria: {
-            type: 'array',
-            items: { type: 'string', minLength: 1 },
-            description: 'Explicit acceptance criteria the implementation and reviewers should evaluate.'
-        },
-        verification_expectations: {
-            type: 'array',
-            items: { type: 'string', minLength: 1 },
-            description: 'Expected verification evidence or intentionally limited validation scope.'
-        },
-        out_of_scope: {
-            type: 'array',
-            items: { type: 'string', minLength: 1 },
-            description: 'Explicit exclusions that reviewers should not treat as active defects by default.'
-        },
-        required_reviews: {
-            type: 'array',
-            items: { type: 'string', pattern: '^[a-z][a-z0-9_-]*$' },
-            uniqueItems: true,
-            minItems: 1,
-            description: 'Review lanes this task must run in addition to the classified ones (lane ids from review-capabilities). classify-change applies them like the TASK.md "Required reviews:" Notes marker.'
-        },
-        steps: {
-            type: 'array',
-            items: {
-                type: 'object',
-                properties: {
-                    id: { type: 'string', minLength: 1, description: 'Step identifier (unique within the plan).' },
-                    title: { type: 'string', minLength: 1, description: 'Short step title.' },
-                    description: { type: 'string', description: 'Detailed step description.' },
-                    files: {
-                        type: 'array',
-                        items: { type: 'string', minLength: 1 },
-                        description: 'Files affected by this step.'
-                    },
-                    depends_on: {
-                        type: 'array',
-                        items: { type: 'string', minLength: 1 },
-                        description: 'Step ids this step depends on.'
-                    }
-                },
-                required: ['id', 'title']
-            },
-            description: 'Ordered execution steps.',
-            minItems: 1
-        },
-        validation_strategy: {
-            type: 'object',
-            properties: {
-                approach: { type: 'string', minLength: 1, description: 'Description of the validation approach.' },
-                commands: {
-                    type: 'array',
-                    items: { type: 'string', minLength: 1 },
-                    description: 'Optional validation commands.'
-                }
-            },
-            required: ['approach'],
-            description: 'How the executor should validate the implementation.'
-        },
-        notes: { type: 'string', description: 'Free-form planner notes.' },
-        created_by: { type: 'string', description: 'Identity of the planner agent or user.' },
-        created_at: { type: 'string', description: 'ISO 8601 timestamp of plan creation.' },
-        plan_sha256: { type: 'string', description: 'SHA-256 digest of the canonical plan content for drift detection.' }
-    },
-    required: ['schema_version', 'task_id', 'status', 'goal', 'scope_files', 'risk_level', 'steps'],
-    additionalProperties: true
-});
+const REQUIRED_VALIDATION_COMMAND_TEXT = /^(?=.*\S)[^\u0000-\u001f\u007f-\u009f\u2028\u2029]{1,4096}$/u;
 
 function validateStep(input: unknown, index: number): TaskPlanStep {
     const raw = ensurePlainObject(input, `steps[${index}]`);
@@ -248,6 +160,18 @@ function validateRequiredReviews(input: unknown): string[] {
     return lanes;
 }
 
+function validateRequiredInputs(inputs: unknown, required?: string[]): string[][] {
+    const commands = required?.map(command => command.trim());
+    if (!commands || !Array.isArray(inputs) || inputs.length !== commands.length || new Set(commands).size !== commands.length)
+        throw new Error('required_validation_inputs needs one list per distinct required command.');
+    return inputs.map(files => {
+        if (!Array.isArray(files) || files.length > 256 || files.some(file => typeof file !== 'string'
+            || /[?*]|(^|\/)\.git(\/|$)|^garda-agent-orchestrator\/runtime(\/|$)/iu.test(file)))
+            throw new Error('required_validation_inputs requires literal project paths.');
+        return files.map(file => validationRelativePath(file, 'required_validation_inputs'));
+    });
+}
+
 export function validateTaskPlan(input: unknown): TaskPlan {
     const raw = ensurePlainObject(input, 'task-plan');
 
@@ -320,6 +244,18 @@ export function validateTaskPlan(input: unknown): TaskPlan {
         plan.required_reviews = validateRequiredReviews(raw.required_reviews);
     }
 
+    if (raw.required_validation_commands !== undefined) {
+        const commands = raw.required_validation_commands;
+        if (!Array.isArray(commands) || commands.length === 0 || commands.length > 8
+            || commands.some(command => typeof command !== 'string' || !REQUIRED_VALIDATION_COMMAND_TEXT.test(command))) {
+            throw new Error('required_validation_commands must contain 1–8 single-line command strings (maximum 4096 characters each).');
+        }
+        plan.required_validation_commands = [...commands];
+    }
+
+    if (raw.required_validation_inputs !== undefined)
+        plan.required_validation_inputs = validateRequiredInputs(raw.required_validation_inputs, plan.required_validation_commands);
+
     if (raw.validation_strategy !== undefined) {
         plan.validation_strategy = validateValidationStrategy(raw.validation_strategy);
     }
@@ -388,11 +324,6 @@ export function isApprovedPlan(plan: TaskPlan): boolean {
 
 export type PlanDriftStatus = 'NO_DRIFT' | 'PLAN_DRIFT' | 'REPLAN_REQUIRED' | 'NO_PLAN';
 
-export interface PlanDriftFile {
-    path: string;
-    in_plan: boolean;
-}
-
 export interface PlanDriftResult {
     status: PlanDriftStatus;
     plan_guided: boolean;
@@ -401,6 +332,16 @@ export interface PlanDriftResult {
     missing_files: string[];
     matched_files: string[];
     violations: string[];
+}
+
+/** Recover the original justification from a bound compile result. */
+export function readPlanDriftOverrideReason(drift: unknown): string | null {
+    if (!isPlainRecord(drift) || drift.status !== 'PLAN_DRIFT' || !Array.isArray(drift.violations)) return null;
+    const [violation] = drift.violations;
+    const reason = typeof violation === 'string'
+        ? /^Plan drift overridden: \d+ file\(s\) outside plan scope\. Reason: ([\s\S]+)$/u.exec(violation)?.[1]?.trim()
+        : undefined;
+    return reason && reason.length >= 12 && !/<[^>]*>/u.test(reason) ? reason : null;
 }
 
 export interface DetectPlanDriftOptions {

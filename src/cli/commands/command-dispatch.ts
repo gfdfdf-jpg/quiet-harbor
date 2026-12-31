@@ -1,24 +1,25 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { PRIMARY_PACKAGE_NAME } from '../../core/constants';
 import {
     detectSourceBundleParity,
-    detectSourceCheckoutRuntimeStaleness
+    detectSourceCheckoutRuntimeStaleness,
+    findMainCheckoutWithGardaWorkspace
 } from '../../validators/workspace-layout';
-import { assertOfflinePolicy } from '../../policy/offline-mode';
+import { quoteCommandValue } from '../../core/command-quoting';
+import { evaluateOfflinePolicy } from '../../policy/offline-mode';
 import { EXIT_VALIDATION_FAILURE } from '../exit-codes';
-import {
-    buildParityBlockedCommandText,
-    buildParityWarningCommandText
-} from './cli-help-output';
 import { isFailedValidationResult } from './shared-command-utils';
-import { PackageJsonLike, printHelp } from './cli-helpers';
+import type { PackageJsonLike } from './cli-types';
 import {
     buildParityHelpText,
     isHelpOnlyRequest,
     isMissingDeployedBundleOnlyParityBlock,
     printCommandHelpIfRequested,
-    printHelpCommand
+    printHelpCommand,
+    unknownCliCommand
 } from './dispatch/help-routing';
-import { resolveCommandParityPolicy } from './dispatch/parity-policy';
+import { hasRemoteSourceOverride, resolveCommandParityPolicy, type CommandParityPolicy } from './dispatch/parity-policy';
 
 export interface DispatchCliCommandOptions {
     commandName: string;
@@ -31,69 +32,105 @@ export interface DispatchCliCommandOptions {
     };
 }
 
+/** An install preview from the complete local package needs no network; otherwise returns why offline install stays blocked. */
+function findOfflineInstallBlocker(commandArgv: string[], packageRoot: string): string | null {
+    if (!commandArgv.includes('--dry-run')) return 'Offline install runs only as --dry-run from the local package.';
+    if (hasRemoteSourceOverride(commandArgv)) return 'Offline install cannot fetch a --repo-url or --branch source.';
+    const missing = ['VERSION', 'template'].filter((name) => !fs.existsSync(path.join(packageRoot, name)));
+    return missing.length > 0 ? `The local package is missing ${missing.join(', ')}.` : null;
+}
+
+function assertOfflinePolicyAllows({ commandName, commandArgv, packageRoot, globalFlags }: DispatchCliCommandOptions): void {
+    const offlinePolicy = evaluateOfflinePolicy({
+        offlineFlag: globalFlags.offline,
+        offlineEnv: process.env.GARDA_OFFLINE,
+        forceNetwork: globalFlags.forceNetwork,
+        commandName
+    });
+    if (offlinePolicy.blocked) {
+        const installBlocker = commandName === 'install' ? findOfflineInstallBlocker(commandArgv, packageRoot) : '';
+        if (installBlocker !== null) throw new Error(`${offlinePolicy.reason} ${installBlocker}`.trim());
+    }
+}
+
+function assertCheckoutHoldsGardaWorkspace(repoRoot: string): void {
+    const main = findMainCheckoutWithGardaWorkspace(repoRoot);
+    if (main) {
+        throw new Error('PARITY_BLOCKED\nThis linked Git worktree has no Garda workspace. '
+            + 'The main checkout holds the task queue, rules and deployed bundle. '
+            + 'Run the task from that checkout.\n'
+            + `Change to the checkout that holds the Garda workspace: cd ${quoteCommandValue(main.replace(/\\/gu, '/'))}`);
+    }
+}
+
+async function enforceSourceBundleParity(
+    parityPolicy: CommandParityPolicy,
+    { commandName, commandArgv, packageJson }: DispatchCliCommandOptions
+): Promise<void> {
+    const parityRoot = parityPolicy.root;
+    const parityResult = detectSourceBundleParity(parityRoot);
+    if (!parityResult.isStale
+        || (isHelpOnlyRequest(commandArgv) && isMissingDeployedBundleOnlyParityBlock(parityResult.violations))) {
+        return;
+    }
+    const { buildParityBlockedCommandText, buildParityWarningCommandText } = await import('./cli-help-output');
+    const report = {
+        commandName,
+        violations: parityResult.violations,
+        remediation: parityResult.remediation || `Run "npm run build" then "npx ${PRIMARY_PACKAGE_NAME} setup".`,
+        parityRoot,
+        policyMode: parityPolicy.mode,
+        policyReason: parityPolicy.reason
+    };
+    if (parityPolicy.mode === 'block') {
+        throw new Error(buildParityBlockedCommandText({
+            ...report,
+            helpText: buildParityHelpText(commandName, commandArgv, packageJson, parityRoot)
+        }));
+    }
+    console.error(buildParityWarningCommandText(report));
+}
+
+function warnAboutStaleSourceRuntime(repoRoot: string): void {
+    const runtimeStaleness = detectSourceCheckoutRuntimeStaleness(repoRoot);
+    if (runtimeStaleness.isStale) {
+        console.error(
+            [
+                'Source Runtime Warning: source checkout generated runtime may be stale.',
+                ...runtimeStaleness.violations.map((violation) => `- ${violation}`),
+                `Remediation: ${runtimeStaleness.remediation || 'Run "npm run build" before continuing gate execution.'}`
+            ].join('\n')
+        );
+    }
+}
+
+function applyValidationExitCode(result: unknown): void {
+    if (isFailedValidationResult(result)) {
+        process.exitCode = EXIT_VALIDATION_FAILURE;
+    }
+}
+
 export async function dispatchCliCommand(options: DispatchCliCommandOptions): Promise<void> {
-    const { commandName, commandArgv, packageJson, packageRoot, globalFlags } = options;
+    const { commandName, commandArgv, packageJson } = options;
     const isIntrospection = commandArgv.some((arg) => arg === '--help' || arg === '-h' || arg === '--version' || arg === '-v');
-    const isHelpOnly = isHelpOnlyRequest(commandArgv);
     const isNextStepNavigatorCommand = commandName === 'next-step'
         || (commandName === 'gate' && String(commandArgv[0] || '').trim() === 'next-step');
 
     if (commandName === 'help') {
-        if (!printHelpCommand(commandArgv, packageJson)) {
-            printHelp(packageJson);
-        }
+        printHelpCommand(commandArgv, packageJson);
         return;
     }
 
-    if (!isIntrospection) {
-        assertOfflinePolicy({
-            offlineFlag: globalFlags.offline,
-            offlineEnv: process.env.GARDA_OFFLINE,
-            forceNetwork: globalFlags.forceNetwork,
-            commandName
-        });
-    }
+    if (!isIntrospection) assertOfflinePolicyAllows(options);
 
     const parityPolicy = resolveCommandParityPolicy(commandName, commandArgv);
+    if (!isIntrospection && (isNextStepNavigatorCommand || commandName === 'task' || commandName === 'gate')) {
+        assertCheckoutHoldsGardaWorkspace(parityPolicy.root);
+    }
     if (parityPolicy.mode !== 'skip') {
-        const parityRoot = parityPolicy.root;
-        const parityResult = detectSourceBundleParity(parityRoot);
-        if (parityResult.isStale && !(isHelpOnly && isMissingDeployedBundleOnlyParityBlock(parityResult.violations))) {
-            if (parityPolicy.mode === 'block') {
-                throw new Error(
-                    buildParityBlockedCommandText({
-                        commandName,
-                        helpText: buildParityHelpText(commandName, commandArgv, packageJson, parityRoot),
-                        violations: parityResult.violations,
-                        remediation: parityResult.remediation || `Run "npm run build" then "npx ${PRIMARY_PACKAGE_NAME} setup".`,
-                        parityRoot,
-                        policyMode: parityPolicy.mode,
-                        policyReason: parityPolicy.reason
-                    })
-                );
-            }
-            console.error(
-                buildParityWarningCommandText({
-                    commandName,
-                    violations: parityResult.violations,
-                    remediation: parityResult.remediation || `Run "npm run build" then "npx ${PRIMARY_PACKAGE_NAME} setup".`,
-                    parityRoot,
-                    policyMode: parityPolicy.mode,
-                    policyReason: parityPolicy.reason
-                })
-            );
-        }
+        await enforceSourceBundleParity(parityPolicy, options);
         if (!isIntrospection && (commandName === 'gate' || commandName === 'next-step') && !isNextStepNavigatorCommand) {
-            const runtimeStaleness = detectSourceCheckoutRuntimeStaleness(parityRoot);
-            if (runtimeStaleness.isStale) {
-                console.error(
-                    [
-                        'Source Runtime Warning: source checkout generated runtime may be stale.',
-                        ...runtimeStaleness.violations.map((violation) => `- ${violation}`),
-                        `Remediation: ${runtimeStaleness.remediation || 'Run "npm run build" before continuing gate execution.'}`
-                    ].join('\n')
-                );
-            }
+            warnAboutStaleSourceRuntime(parityPolicy.root);
         }
     }
 
@@ -101,6 +138,10 @@ export async function dispatchCliCommand(options: DispatchCliCommandOptions): Pr
         return;
     }
 
+    await runCliCommand(options);
+}
+
+async function runCliCommand({ commandName, commandArgv, packageJson, packageRoot }: DispatchCliCommandOptions): Promise<void> {
     switch (commandName) {
         case 'setup': {
             const { handleSetup } = await import('./setup');
@@ -110,7 +151,7 @@ export async function dispatchCliCommand(options: DispatchCliCommandOptions): Pr
         case 'agent-init': {
             const { handleAgentInit } = await import('./agent-init');
             const result = handleAgentInit(commandArgv, packageJson);
-            if (result && result.readyForTasks === false) {
+            if (result && !result.readyForTasks && !result.memoryStepPassed) {
                 process.exitCode = EXIT_VALIDATION_FAILURE;
             }
             return;
@@ -239,50 +280,32 @@ export async function dispatchCliCommand(options: DispatchCliCommandOptions): Pr
         }
         case 'skills': {
             const { handleSkills } = await import('./skills');
-            const result = handleSkills(commandArgv, packageJson);
-            if (isFailedValidationResult(result)) {
-                process.exitCode = EXIT_VALIDATION_FAILURE;
-            }
+            applyValidationExitCode(handleSkills(commandArgv, packageJson));
             return;
         }
         case 'review-capabilities': {
             const { handleReviewCapabilities } = await import('./review-capabilities-command');
-            const result = handleReviewCapabilities(commandArgv, packageJson);
-            if (isFailedValidationResult(result)) {
-                process.exitCode = EXIT_VALIDATION_FAILURE;
-            }
+            applyValidationExitCode(handleReviewCapabilities(commandArgv, packageJson));
             return;
         }
         case 'review-catalog': {
             const { handleReviewCatalog } = await import('./review-catalog-command');
-            const result = handleReviewCatalog(commandArgv, packageJson);
-            if (isFailedValidationResult(result)) {
-                process.exitCode = EXIT_VALIDATION_FAILURE;
-            }
+            applyValidationExitCode(handleReviewCatalog(commandArgv, packageJson));
             return;
         }
         case 'templates': {
             const { handleTemplates } = await import('./templates-command');
-            const result = handleTemplates(commandArgv, packageJson);
-            if (isFailedValidationResult(result)) {
-                process.exitCode = EXIT_VALIDATION_FAILURE;
-            }
+            applyValidationExitCode(handleTemplates(commandArgv, packageJson));
             return;
         }
         case 'profile': {
             const { handleProfile } = await import('./profile');
-            const profileResult = await Promise.resolve(handleProfile(commandArgv, packageJson));
-            if (isFailedValidationResult(profileResult)) {
-                process.exitCode = EXIT_VALIDATION_FAILURE;
-            }
+            applyValidationExitCode(await Promise.resolve(handleProfile(commandArgv, packageJson)));
             return;
         }
         case 'workflow': {
             const { handleWorkflow } = await import('./workflow-command');
-            const workflowResult = handleWorkflow(commandArgv, packageJson);
-            if (isFailedValidationResult(workflowResult)) {
-                process.exitCode = EXIT_VALIDATION_FAILURE;
-            }
+            applyValidationExitCode(handleWorkflow(commandArgv, packageJson));
             return;
         }
         case 'diff-managed': {
@@ -296,6 +319,6 @@ export async function dispatchCliCommand(options: DispatchCliCommandOptions): Pr
             return;
         }
         default:
-            throw new Error(`Unsupported command: ${commandName}`);
+            throw new Error(unknownCliCommand(commandName));
     }
 }

@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { buildCommitStagingCommand } from '../../../../src/gates/task-audit/task-audit-summary-commit-suggestion';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -14,8 +15,10 @@ import {
 import { getWorkspaceSnapshot } from '../../../../src/gates/compile/compile-gate';
 import { buildDomainScopeFingerprints } from '../../../../src/gates/scope/domain-scope-fingerprints';
 import {
-    buildPostDoneAuditedScopeFingerprint, readPostDoneAuditedScopeFingerprint, evaluateStagedPostDoneAuditedScope
+    ACCEPTED_CONTENT_GATE, buildAuditedScopeFingerprint, evaluateStagedAuditedScope, readAuditedScopeFingerprint
 } from '../../../../src/gates/task-audit/task-audit-summary-drift';
+import { buildTaskAuditSummary } from '../../../../src/gates/task-audit/task-audit-summary';
+import { runHumanCommitCommand } from '../../../../src/cli/commands/gates';
 
 const TRACKED_SCOPE = [
     'README.md', 'docs/!guidance.md', 'docs/Z-guide.md', 'docs/a-guide.md',
@@ -43,7 +46,8 @@ function nativeJson(repoRoot: string, args: string[]) {
         payload: JSON.parse(result.stdout) as Record<string, unknown> };
 }
 
-async function completedFixture(staged = false, protectedBaseline = false, trackedCloseoutExtra = false, historicalBinding = false, stagedPlusUntracked = false) {
+async function completedFixture(staged: boolean | 'pending' = false, protectedBaseline = false, trackedCloseoutExtra = false,
+    historicalBinding = false, stagedPlusUntracked = false) {
     const repoRoot = makeTempRepo();
     for (const file of TRACKED_SCOPE) writeFile(repoRoot, file, 'baseline\n');
     if (protectedBaseline) writeFile(repoRoot, PROTECTED_BASELINE_FILE, 'parent baseline\n');
@@ -113,8 +117,20 @@ async function completedFixture(staged = false, protectedBaseline = false, track
     const initial = await nativeJson(repoRoot, ['gate', 'task-audit-summary', '--task-id', TASK_ID]);
     assert.equal(initial.exitCode, 0, initial.errors.join('\n'));
     assert.equal(initial.payload.status, 'PASS');
+    if (stagedPlusUntracked) {
+        const report = initial.payload.final_report_contract as { required_order: string[] };
+        const staging = report.required_order.find(item => item.startsWith('git add '));
+        assert.ok(staging?.includes(ORIGINALLY_UNTRACKED_FILE), JSON.stringify(report.required_order));
+        assert.ok(!TRACKED_SCOPE.some(file => staging?.includes(file)));
+    }
+    if (!staged && trackedCloseoutExtra) {
+        const report = initial.payload.final_report_contract as { required_order: string[] };
+        const staging = report.required_order.find(item => item.startsWith('git add '));
+        assert.ok(staging && staging.includes(TRACKED_CLOSEOUT_FILE));
+        assert.ok(!staging.includes(PROTECTED_BASELINE_FILE) && !staging.includes(IGNORED_CLOSEOUT_FILE));
+    }
     if (historicalBinding) {
-        // Publish the historical optional-field shape with a genuine materialization ledger.
+        // Publish the older closeout shape without the optional field through the real materialization.
         const script = 'const fs=require("node:fs");const audit=JSON.parse(fs.readFileSync(0,"utf8"));' +
             'delete audit.final_closeout.implementation_summary.worktree_scope_content_sha256;' +
             'audit.final_closeout.implementation_summary.changed_files_sha256=' +
@@ -135,15 +151,41 @@ async function completedFixture(staged = false, protectedBaseline = false, track
         const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8'));
         assert.equal(summary.scope_content_sha256, preflight.metrics.scope_content_sha256);
         if (!historicalBinding) assert.equal(summary.worktree_scope_content_sha256,
-            buildPostDoneAuditedScopeFingerprint(repoRoot, summary.changed_files as string[]).scope_content_sha256);
+            buildAuditedScopeFingerprint(repoRoot, summary.changed_files as string[]).scope_content_sha256);
     }
     const originalCloseoutBytes = fs.readFileSync(closeoutPath);
+    if (staged === 'pending') return { repoRoot, closeoutPath, closeout, summary, originalCloseoutBytes };
     runGitFixtureCommand(repoRoot, ['add', '--', ...TRACKED_SCOPE, ...(trackedCloseoutExtra ? [TRACKED_CLOSEOUT_FILE] : []),
         ...(stagedPlusUntracked ? [ORIGINALLY_UNTRACKED_FILE] : [])]);
     runGitFixtureCommand(repoRoot, ['commit', '-m', 'commit unchanged completed scope']);
     assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: repoRoot, encoding: 'utf8' }).trim(),
         protectedBaseline ? `M ${PROTECTED_BASELINE_FILE}` : '');
     return { repoRoot, closeoutPath, closeout, summary, originalCloseoutBytes };
+}
+
+/** Later work on its files leaves a completed task DONE with its published closeout; only its commit is refused. */
+async function assertOnlyCommitRefused(fixture: Awaited<ReturnType<typeof completedFixture>>, reason: RegExp): Promise<void> {
+    const next = await nativeJson(fixture.repoRoot, ['next-step', TASK_ID]);
+    assert.equal(next.payload.status, 'DONE', String(next.payload.reason));
+    const audit = await nativeJson(fixture.repoRoot, ['gate', 'task-audit-summary', '--task-id', TASK_ID]);
+    assert.equal(audit.payload.status, 'PASS', JSON.stringify(audit.payload.blockers));
+    assert.deepEqual(fs.readFileSync(fixture.closeoutPath), fixture.originalCloseoutBytes);
+    const commit = buildTaskAuditSummary({ repoRoot: fixture.repoRoot, taskId: TASK_ID, isolatedTaskCommit: true });
+    assert.equal(commit.status, 'BLOCKED');
+    assert.match(commit.blockers.find(entry => entry.gate === ACCEPTED_CONTENT_GATE)?.reason ?? '', reason);
+}
+
+/** Edited closeout evidence proves nothing: the task has no final report and its audit is refused. */
+async function assertEvidenceRefused(fixture: Awaited<ReturnType<typeof completedFixture>>, reason = /./u): Promise<void> {
+    const bytes = fs.readFileSync(fixture.closeoutPath);
+    const next = await nativeJson(fixture.repoRoot, ['next-step', TASK_ID]);
+    assert.equal(next.payload.next_gate, 'task-audit-summary', JSON.stringify(next.payload));
+    assert.equal(next.payload.final_report, null);
+    const audit = await nativeJson(fixture.repoRoot, ['gate', 'task-audit-summary', '--task-id', TASK_ID]);
+    assert.notEqual(audit.exitCode, 0, JSON.stringify(audit.payload));
+    assert.equal(audit.payload.status, 'BLOCKED');
+    assert.match(JSON.stringify(audit.payload.blockers), reason);
+    assert.deepEqual(fs.readFileSync(fixture.closeoutPath), bytes);
 }
 
 test('unchanged mixed tracked and ignored closeout survives ordinary commit from an unstaged scope', async () => {
@@ -167,8 +209,9 @@ test('unchanged mixed tracked and ignored closeout survives ordinary commit from
     assert.equal(audit.payload.status, 'PASS');
 });
 
-test('committed explicit scope stays complete beside an unchanged protected parent WIP', async () => {
-    const fixture = await completedFixture(false, true);
+for (const extra of [false, true]) test('committed explicit scope stays complete beside an unchanged protected parent WIP'
+    + (extra ? ' with tracked closeout docs' : ''), async () => {
+    const fixture = await completedFixture(false, true, extra);
     const next = await nativeJson(fixture.repoRoot, ['next-step', TASK_ID]);
     assert.equal(next.payload.status, 'DONE', String(next.payload.reason));
     assert.deepEqual(fs.readFileSync(fixture.closeoutPath), fixture.originalCloseoutBytes);
@@ -192,48 +235,36 @@ test('committed staged scope stays complete beside an unchanged protected parent
     assert.equal(fs.readFileSync(path.join(fixture.repoRoot, PROTECTED_BASELINE_FILE), 'utf8'), 'parent work in progress\n');
 });
 
-test('changed protected parent WIP remains blocked after the completed scope is committed', async () => {
+test('changed parent WIP leaves a committed completed scope DONE and does not refuse its commit', async () => {
     const fixture = await completedFixture(false, true);
     writeFile(fixture.repoRoot, PROTECTED_BASELINE_FILE, 'changed parent WIP\n');
     const next = await nativeJson(fixture.repoRoot, ['next-step', TASK_ID]);
-    const audit = await nativeJson(fixture.repoRoot, ['gate', 'task-audit-summary', '--task-id', TASK_ID]);
-    assert.equal(next.payload.status, 'BLOCKED', String(next.payload.reason));
-    assert.equal(audit.payload.status, 'BLOCKED');
-    assert.match(String(next.payload.reason), /parent-wip/);
+    assert.equal(next.payload.status, 'DONE', String(next.payload.reason));
+    assert.deepEqual(fs.readFileSync(fixture.closeoutPath), fixture.originalCloseoutBytes);
+    const commit = buildTaskAuditSummary({ repoRoot: fixture.repoRoot, taskId: TASK_ID, isolatedTaskCommit: true });
+    assert.equal(commit.status, 'PASS', JSON.stringify(commit.blockers));
 });
 
-test('later committed staged implementation edits remain blocked by both native consumers', async () => {
+test('later committed edits of a staged implementation leave the task DONE', async () => {
     const fixture = await completedFixture(true);
     fs.appendFileSync(path.join(fixture.repoRoot, 'README.md'), 'later change\n');
     runGitFixtureCommand(fixture.repoRoot, ['add', '--', 'README.md']);
     runGitFixtureCommand(fixture.repoRoot, ['commit', '-m', 'change completed staged content']);
-    const next = await nativeJson(fixture.repoRoot, ['next-step', TASK_ID]);
-    const audit = await nativeJson(fixture.repoRoot, ['gate', 'task-audit-summary', '--task-id', TASK_ID]);
-    assert.equal(next.payload.status, 'BLOCKED', String(next.payload.reason));
-    assert.equal(audit.payload.status, 'BLOCKED');
-    assert.deepEqual(fs.readFileSync(fixture.closeoutPath), fixture.originalCloseoutBytes);
+    await assertOnlyCommitRefused(fixture, /README\.md/u);
 });
 
-test('later committed staged implementation deletion remains blocked by both native consumers', async () => {
+test('a later committed deletion of a staged implementation file leaves the task DONE', async () => {
     const fixture = await completedFixture(true);
     runGitFixtureCommand(fixture.repoRoot, ['rm', '--', 'README.md']);
     runGitFixtureCommand(fixture.repoRoot, ['commit', '-m', 'delete completed staged file']);
-    const next = await nativeJson(fixture.repoRoot, ['next-step', TASK_ID]);
-    const audit = await nativeJson(fixture.repoRoot, ['gate', 'task-audit-summary', '--task-id', TASK_ID]);
-    assert.equal(next.payload.status, 'BLOCKED', String(next.payload.reason));
-    assert.equal(audit.payload.status, 'BLOCKED');
-    assert.deepEqual(fs.readFileSync(fixture.closeoutPath), fixture.originalCloseoutBytes);
+    await assertOnlyCommitRefused(fixture, /README\.md/u);
 });
 
-test('later committed staged implementation rename remains blocked by both native consumers', async () => {
+test('a later committed rename of a staged implementation file leaves the task DONE', async () => {
     const fixture = await completedFixture(true);
     runGitFixtureCommand(fixture.repoRoot, ['mv', 'README.md', 'docs/renamed-staged.md']);
     runGitFixtureCommand(fixture.repoRoot, ['commit', '-m', 'rename completed staged file']);
-    const next = await nativeJson(fixture.repoRoot, ['next-step', TASK_ID]);
-    const audit = await nativeJson(fixture.repoRoot, ['gate', 'task-audit-summary', '--task-id', TASK_ID]);
-    assert.equal(next.payload.status, 'BLOCKED', String(next.payload.reason));
-    assert.equal(audit.payload.status, 'BLOCKED');
-    assert.deepEqual(fs.readFileSync(fixture.closeoutPath), fixture.originalCloseoutBytes);
+    await assertOnlyCommitRefused(fixture, /README\.md/u);
 });
 
 test('unchanged tracked closeout extra survives ordinary staged commit and repeated audit', async () => {
@@ -247,16 +278,12 @@ test('unchanged tracked closeout extra survives ordinary staged commit and repea
     assert.equal(repeated.payload.status, 'DONE', String(repeated.payload.reason));
 });
 
-test('later committed tracked closeout extra edits remain blocked by both native consumers', async () => {
+test('later committed edits of a tracked closeout extra leave the task DONE', async () => {
     const fixture = await completedFixture(true, false, true);
     fs.appendFileSync(path.join(fixture.repoRoot, TRACKED_CLOSEOUT_FILE), 'later extra change\n');
     runGitFixtureCommand(fixture.repoRoot, ['add', '--', TRACKED_CLOSEOUT_FILE]);
     runGitFixtureCommand(fixture.repoRoot, ['commit', '-m', 'change completed closeout extra']);
-    const next = await nativeJson(fixture.repoRoot, ['next-step', TASK_ID]);
-    const audit = await nativeJson(fixture.repoRoot, ['gate', 'task-audit-summary', '--task-id', TASK_ID]);
-    assert.equal(next.payload.status, 'BLOCKED', String(next.payload.reason));
-    assert.equal(audit.payload.status, 'BLOCKED');
-    assert.deepEqual(fs.readFileSync(fixture.closeoutPath), fixture.originalCloseoutBytes);
+    await assertOnlyCommitRefused(fixture, /closeout extra scope/u);
 });
 
 test('mixed case punctuation and Unicode scope hashes remain canonical across locale settings', async () => {
@@ -266,9 +293,9 @@ test('mixed case punctuation and Unicode scope hashes remain canonical across lo
     assert.equal(fixture.summary.changed_files_sha256, expected);
     const modulePath = require.resolve('../../../../src/gates/task-audit/task-audit-summary-drift');
     const script = [
-        'const {readPostDoneAuditedScopeFingerprint}=require(process.argv[1]);',
+        'const {readAuditedScopeFingerprint}=require(process.argv[1]);',
         'const [root,files,summary]=process.argv.slice(2).map(JSON.parse);',
-        'console.log(JSON.stringify(readPostDoneAuditedScopeFingerprint(root,files,summary)));'
+        'console.log(JSON.stringify(readAuditedScopeFingerprint(root,files,summary)));'
     ].join('\n');
     for (const locale of ['en_US.UTF-8', 'sv_SE.UTF-8', 'tr_TR.UTF-8']) {
         const output = execFileSync(process.execPath, ['-e', script, modulePath,
@@ -285,7 +312,7 @@ test('authenticated historical list order is preserved without rewriting the clo
     const fixture = await completedFixture();
     const files = fixture.summary.changed_files as string[];
     const historicalSummary = { ...fixture.summary, changed_files: [...files].reverse() };
-    const fingerprint = readPostDoneAuditedScopeFingerprint(fixture.repoRoot, files, historicalSummary);
+    const fingerprint = readAuditedScopeFingerprint(fixture.repoRoot, files, historicalSummary);
     assert.equal(fingerprint.changed_files_sha256, fixture.summary.changed_files_sha256);
     assert.equal(fingerprint.scope_content_sha256, fixture.summary.scope_content_sha256);
     assert.deepEqual(fs.readFileSync(fixture.closeoutPath), fixture.originalCloseoutBytes);
@@ -295,50 +322,40 @@ test('authenticated historical hashes without list metadata retain the complete 
     const fixture = await completedFixture();
     const historicalSummary = { ...fixture.summary };
     delete historicalSummary.changed_files;
-    const fingerprint = readPostDoneAuditedScopeFingerprint(fixture.repoRoot,
+    const fingerprint = readAuditedScopeFingerprint(fixture.repoRoot,
         fixture.summary.changed_files as string[], historicalSummary);
     assert.equal(fingerprint.changed_files_sha256, fixture.summary.changed_files_sha256);
     assert.equal(fingerprint.scope_content_sha256, fixture.summary.scope_content_sha256);
     assert.deepEqual(fs.readFileSync(fixture.closeoutPath), fixture.originalCloseoutBytes);
 });
 
-test('post-commit tracked content edits remain blocked by native next-step and task audit', async () => {
+test('post-commit tracked content edits leave the task DONE', async () => {
     const fixture = await completedFixture();
     fs.appendFileSync(path.join(fixture.repoRoot, 'README.md'), 'forged change\n');
     runGitFixtureCommand(fixture.repoRoot, ['add', '--', 'README.md']);
     runGitFixtureCommand(fixture.repoRoot, ['commit', '-m', 'change completed content']);
-    const next = await nativeJson(fixture.repoRoot, ['next-step', TASK_ID]);
-    assert.equal(next.payload.next_gate, 'post-done-drift');
-    const audit = await nativeJson(fixture.repoRoot, ['gate', 'task-audit-summary', '--task-id', TASK_ID]);
-    assert.notEqual(audit.exitCode, 0);
-    assert.equal(audit.payload.status, 'BLOCKED');
+    await assertOnlyCommitRefused(fixture, /changed audited closeout content/u);
 });
 
-test('post-commit ignored closeout content edits remain blocked', async () => {
+test('post-commit ignored closeout content edits leave the task DONE', async () => {
     const fixture = await completedFixture(true);
     fs.appendFileSync(path.join(fixture.repoRoot, IGNORED_CLOSEOUT_FILE), 'forged change\n');
-    const next = await nativeJson(fixture.repoRoot, ['next-step', TASK_ID]);
-    assert.equal(next.payload.next_gate, 'post-done-drift');
-    assert.match(String(next.payload.reason), /closeout extra scope/);
+    await assertOnlyCommitRefused(fixture, /closeout extra scope/u);
 });
 
-test('post-commit deletion of an audited file remains blocked', async () => {
+test('post-commit deletion of an audited file leaves the task DONE', async () => {
     const fixture = await completedFixture();
     fs.unlinkSync(path.join(fixture.repoRoot, 'README.md'));
     runGitFixtureCommand(fixture.repoRoot, ['add', '--', 'README.md']);
     runGitFixtureCommand(fixture.repoRoot, ['commit', '-m', 'delete completed file']);
-    const next = await nativeJson(fixture.repoRoot, ['next-step', TASK_ID]);
-    assert.equal(next.payload.next_gate, 'post-done-drift');
-    assert.equal(next.payload.status, 'BLOCKED');
+    await assertOnlyCommitRefused(fixture, /changed audited closeout content/u);
 });
 
-test('post-commit rename of an audited file remains blocked', async () => {
+test('post-commit rename of an audited file leaves the task DONE', async () => {
     const fixture = await completedFixture();
     runGitFixtureCommand(fixture.repoRoot, ['mv', 'README.md', 'docs/renamed.md']);
     runGitFixtureCommand(fixture.repoRoot, ['commit', '-m', 'rename completed file']);
-    const next = await nativeJson(fixture.repoRoot, ['next-step', TASK_ID]);
-    assert.equal(next.payload.next_gate, 'post-done-drift');
-    assert.equal(next.payload.status, 'BLOCKED');
+    await assertOnlyCommitRefused(fixture, /changed audited closeout content/u);
 });
 
 test('forged audited list hash remains blocked', async () => {
@@ -346,9 +363,7 @@ test('forged audited list hash remains blocked', async () => {
     writeJson(fixture.closeoutPath, { ...fixture.closeout, implementation_summary: {
         ...fixture.summary, changed_files_sha256: '0'.repeat(64)
     } });
-    const next = await nativeJson(fixture.repoRoot, ['next-step', TASK_ID]);
-    assert.equal(next.payload.next_gate, 'post-done-drift');
-    assert.match(String(next.payload.reason), /changed_files_sha256/);
+    await assertEvidenceRefused(fixture, /changed_files_sha256/u);
 });
 
 test('forged audited content hash remains blocked', async () => {
@@ -356,23 +371,21 @@ test('forged audited content hash remains blocked', async () => {
     writeJson(fixture.closeoutPath, { ...fixture.closeout, implementation_summary: {
         ...fixture.summary, scope_content_sha256: '0'.repeat(64)
     } });
-    const next = await nativeJson(fixture.repoRoot, ['next-step', TASK_ID]);
-    assert.equal(next.payload.next_gate, 'post-done-drift');
-    assert.match(String(next.payload.reason), /scope_content_sha256/);
+    await assertEvidenceRefused(fixture, /scope_content_sha256/u);
 });
 
 test('an arbitrary replacement list remains blocked from authenticating the completed audited scope', async () => {
     const fixture = await completedFixture();
-    const replacement = buildPostDoneAuditedScopeFingerprint(fixture.repoRoot, ['src/app.ts']);
-    const fingerprint = readPostDoneAuditedScopeFingerprint(fixture.repoRoot,
+    const replacement = buildAuditedScopeFingerprint(fixture.repoRoot, ['src/app.ts']);
+    const fingerprint = readAuditedScopeFingerprint(fixture.repoRoot,
         fixture.summary.changed_files as string[], { ...fixture.summary, ...replacement });
     assert.notEqual(fingerprint.changed_files_sha256, replacement.changed_files_sha256);
     assert.notEqual(fingerprint.scope_content_sha256, replacement.scope_content_sha256);
 });
 
-async function forgedResidualScope(replaceList: boolean, staged = false, historicalBinding = false) {
+async function assertForgedResidualScopeRefused(replaceList: boolean, staged = false, historicalBinding = false) {
     const fixture = await completedFixture(staged, false, false, historicalBinding);
-    const replacement = buildPostDoneAuditedScopeFingerprint(fixture.repoRoot, [IGNORED_CLOSEOUT_FILE]);
+    const replacement = buildAuditedScopeFingerprint(fixture.repoRoot, [IGNORED_CLOSEOUT_FILE]);
     const forgedFields = replaceList ? { ...replacement, changed_files_count: 1 } : {
         changed_files_sha256: replacement.changed_files_sha256,
         scope_content_sha256: replacement.scope_content_sha256
@@ -380,53 +393,23 @@ async function forgedResidualScope(replaceList: boolean, staged = false, histori
     writeJson(fixture.closeoutPath, { ...fixture.closeout, implementation_summary: {
         ...fixture.summary, ...forgedFields
     } });
-    const forgedCloseoutBytes = fs.readFileSync(fixture.closeoutPath);
-    const next = await nativeJson(fixture.repoRoot, ['next-step', TASK_ID]);
-    const audit = await nativeJson(fixture.repoRoot, ['gate', 'task-audit-summary', '--task-id', TASK_ID]);
-    return { fixture, next, audit, forgedCloseoutBytes };
+    await assertEvidenceRefused(fixture);
 }
 
-test('forged audited scope matching only the remaining ignored Git diff stays blocked', async () => {
-    const { fixture, next, audit, forgedCloseoutBytes } = await forgedResidualScope(true);
-    assert.equal(next.payload.status, 'BLOCKED', JSON.stringify(next.payload));
-    assert.notEqual(audit.exitCode, 0, JSON.stringify(audit.payload));
-    assert.equal(audit.payload.status, 'BLOCKED');
-    assert.deepEqual(fs.readFileSync(fixture.closeoutPath), forgedCloseoutBytes);
-});
+test('forged audited scope matching only the remaining ignored Git diff stays blocked', () => assertForgedResidualScopeRefused(true));
 
-test('forged audited hashes matching only the remaining ignored Git diff stays blocked', async () => {
-    const { fixture, next, audit, forgedCloseoutBytes } = await forgedResidualScope(false);
-    assert.equal(next.payload.status, 'BLOCKED', JSON.stringify(next.payload));
-    assert.notEqual(audit.exitCode, 0, JSON.stringify(audit.payload));
-    assert.equal(audit.payload.status, 'BLOCKED');
-    assert.deepEqual(fs.readFileSync(fixture.closeoutPath), forgedCloseoutBytes);
-});
+test('forged audited hashes matching only the remaining ignored Git diff stays blocked', () => assertForgedResidualScopeRefused(false));
 
-test('forged staged audited list matching only the residual Git diff stays blocked', async () => {
-    const { fixture, next, audit, forgedCloseoutBytes } = await forgedResidualScope(true, true);
-    assert.equal(next.payload.status, 'BLOCKED', JSON.stringify(next.payload));
-    assert.equal(audit.payload.status, 'BLOCKED');
-    assert.deepEqual(fs.readFileSync(fixture.closeoutPath), forgedCloseoutBytes);
-});
+test('forged staged audited list matching only the residual Git diff stays blocked', () => assertForgedResidualScopeRefused(true, true));
 
-test('forged staged audited hashes matching only the residual Git diff stays blocked', async () => {
-    const { fixture, next, audit, forgedCloseoutBytes } = await forgedResidualScope(false, true);
-    assert.equal(next.payload.status, 'BLOCKED', JSON.stringify(next.payload));
-    assert.equal(audit.payload.status, 'BLOCKED');
-    assert.deepEqual(fs.readFileSync(fixture.closeoutPath), forgedCloseoutBytes);
-});
+test('forged staged audited hashes matching only the residual Git diff stays blocked', () => assertForgedResidualScopeRefused(false, true));
 
 test('invalid staged worktree binding null blocks both native consumers', async () => {
     const fixture = await completedFixture(true);
     writeJson(fixture.closeoutPath, { ...fixture.closeout, implementation_summary: {
         ...fixture.summary, worktree_scope_content_sha256: null
     } });
-    const originalBytes = fs.readFileSync(fixture.closeoutPath);
-    const next = await nativeJson(fixture.repoRoot, ['next-step', TASK_ID]);
-    const audit = await nativeJson(fixture.repoRoot, ['gate', 'task-audit-summary', '--task-id', TASK_ID]);
-    assert.equal(next.payload.status, 'BLOCKED', JSON.stringify(next.payload));
-    assert.equal(audit.payload.status, 'BLOCKED');
-    assert.deepEqual(fs.readFileSync(fixture.closeoutPath), originalBytes);
+    await assertEvidenceRefused(fixture);
 });
 
 test('invalid staged worktree binding forged blocks both native consumers', async () => {
@@ -434,18 +417,13 @@ test('invalid staged worktree binding forged blocks both native consumers', asyn
     writeJson(fixture.closeoutPath, { ...fixture.closeout, implementation_summary: {
         ...fixture.summary, worktree_scope_content_sha256: '0'.repeat(64)
     } });
-    const originalBytes = fs.readFileSync(fixture.closeoutPath);
-    const next = await nativeJson(fixture.repoRoot, ['next-step', TASK_ID]);
-    const audit = await nativeJson(fixture.repoRoot, ['gate', 'task-audit-summary', '--task-id', TASK_ID]);
-    assert.equal(next.payload.status, 'BLOCKED', JSON.stringify(next.payload));
-    assert.equal(audit.payload.status, 'BLOCKED');
-    assert.deepEqual(fs.readFileSync(fixture.closeoutPath), originalBytes);
+    await assertEvidenceRefused(fixture);
 });
 
 test('authenticated historical staged index remains valid after unchanged commit without a worktree binding', async () => {
     const fixture = await completedFixture(true, false, false, true);
     assert.equal(fixture.summary.worktree_scope_content_sha256, undefined);
-    assert.notEqual(fixture.summary.changed_files_sha256, buildPostDoneAuditedScopeFingerprint(
+    assert.notEqual(fixture.summary.changed_files_sha256, buildAuditedScopeFingerprint(
         fixture.repoRoot, fixture.summary.changed_files as string[]).changed_files_sha256);
     const next = await nativeJson(fixture.repoRoot, ['next-step', TASK_ID]);
     assert.equal(next.payload.status, 'DONE', JSON.stringify(next.payload));
@@ -454,18 +432,13 @@ test('authenticated historical staged index remains valid after unchanged commit
     assert.equal(audit.payload.status, 'PASS', JSON.stringify(audit.payload.blockers));
 });
 
-test('historical staged index without a worktree binding rejects later committed content', async () => {
+test('later committed content of a historical staged index without a worktree binding leaves the task DONE', async () => {
     const fixture = await completedFixture(true, false, false, true);
     assert.equal(fixture.summary.worktree_scope_content_sha256, undefined);
-    const originalBytes = fs.readFileSync(fixture.closeoutPath);
     fs.appendFileSync(path.join(fixture.repoRoot, 'README.md'), 'later historical change\n');
     runGitFixtureCommand(fixture.repoRoot, ['add', '--', 'README.md']);
     runGitFixtureCommand(fixture.repoRoot, ['commit', '-m', 'change historical staged content']);
-    const next = await nativeJson(fixture.repoRoot, ['next-step', TASK_ID]);
-    const audit = await nativeJson(fixture.repoRoot, ['gate', 'task-audit-summary', '--task-id', TASK_ID]);
-    assert.equal(next.payload.status, 'BLOCKED', JSON.stringify(next.payload));
-    assert.equal(audit.payload.status, 'BLOCKED');
-    assert.deepEqual(fs.readFileSync(fixture.closeoutPath), originalBytes);
+    await assertOnlyCommitRefused(fixture, /README\.md|staged/u);
 });
 
 test('historical staged closeout rejects missing extra scope hashes', async () => {
@@ -479,12 +452,7 @@ test('historical staged closeout rejects missing extra scope hashes', async () =
             ...extra, changed_files_sha256: null, scope_content_sha256: null
         } }
     } });
-    const originalBytes = fs.readFileSync(fixture.closeoutPath);
-    const next = await nativeJson(fixture.repoRoot, ['next-step', TASK_ID]);
-    const audit = await nativeJson(fixture.repoRoot, ['gate', 'task-audit-summary', '--task-id', TASK_ID]);
-    assert.equal(next.payload.status, 'BLOCKED', JSON.stringify(next.payload));
-    assert.equal(audit.payload.status, 'BLOCKED');
-    assert.deepEqual(fs.readFileSync(fixture.closeoutPath), originalBytes);
+    await assertEvidenceRefused(fixture);
 });
 
 test('authenticated historical staged header preserves unchanged tracked closeout extras', async () => {
@@ -512,6 +480,37 @@ test('authenticated historical staged plus untracked scope survives unchanged co
     assert.equal(repeated.payload.status, 'DONE', JSON.stringify(repeated.payload));
 });
 
+function commitTask(repoRoot: string) {
+    return runHumanCommitCommand(['--task-id', TASK_ID, '--operator-confirmed', 'yes',
+        '--operator-confirmed-at-utc', new Date().toISOString(), '-m', 'test: commit task'], { cwd: repoRoot });
+}
+
+test('commit audit accepts a formerly untracked file only with its completed content and mode', async () => {
+    const { repoRoot } = await completedFixture('pending', false, false, false, true);
+    const audit = () => buildTaskAuditSummary({ repoRoot, taskId: TASK_ID, isolatedTaskCommit: true });
+    const file = ORIGINALLY_UNTRACKED_FILE;
+    const accepted = fs.readFileSync(path.join(repoRoot, file));
+    await assert.rejects(() => commitTask(repoRoot), /not staged: src\/new-untracked\.ts/u);
+    runGitFixtureCommand(repoRoot, ['add', '--', file]);
+    const staged = audit();
+    assert.equal(staged.status, 'PASS', JSON.stringify(staged.blockers));
+    runGitFixtureCommand(repoRoot, ['update-index', '--chmod=+x', '--', file]);
+    assert.equal(audit().status, 'BLOCKED');
+    runGitFixtureCommand(repoRoot, ['update-index', '--chmod=-x', '--', file]);
+    fs.appendFileSync(path.join(repoRoot, file), 'later edit\n');
+    runGitFixtureCommand(repoRoot, ['add', '--', file]);
+    assert.equal(audit().status, 'BLOCKED');
+    fs.writeFileSync(path.join(repoRoot, file), accepted);
+    runGitFixtureCommand(repoRoot, ['add', '--', file]);
+    assert.equal(await commitTask(repoRoot), 0);
+});
+
+test('human commit names the accepted tracked file removed from the index', async () => {
+    const { repoRoot } = await completedFixture('pending');
+    runGitFixtureCommand(repoRoot, ['restore', '--staged', '--', 'src/app.ts']);
+    await assert.rejects(() => commitTask(repoRoot), /requires completion and task audit PASS.*src\/app\.ts/u);
+});
+
 test('current staged plus untracked scope preserves complete worktree binding after commit', async () => {
     const fixture = await completedFixture(true, false, false, false, true);
     assert.equal(typeof fixture.summary.worktree_scope_content_sha256, 'string');
@@ -521,45 +520,33 @@ test('current staged plus untracked scope preserves complete worktree binding af
     assert.equal(audit.payload.status, 'PASS', JSON.stringify(audit.payload.blockers));
 });
 
-test('historical staged plus untracked scope rejects later committed untracked content edits', async () => {
+test('later committed content of a historical staged plus untracked scope leaves the task DONE', async () => {
     const fixture = await completedFixture(true, false, false, true, true);
     fs.appendFileSync(path.join(fixture.repoRoot, ORIGINALLY_UNTRACKED_FILE), 'later committed change\n');
     runGitFixtureCommand(fixture.repoRoot, ['add', '--', ORIGINALLY_UNTRACKED_FILE]);
     runGitFixtureCommand(fixture.repoRoot, ['commit', '-m', 'change formerly untracked content']);
-    const next = await nativeJson(fixture.repoRoot, ['next-step', TASK_ID]);
-    const audit = await nativeJson(fixture.repoRoot, ['gate', 'task-audit-summary', '--task-id', TASK_ID]);
-    assert.equal(next.payload.status, 'BLOCKED', JSON.stringify(next.payload));
-    assert.equal(audit.payload.status, 'BLOCKED');
-    assert.deepEqual(fs.readFileSync(fixture.closeoutPath), fixture.originalCloseoutBytes);
+    await assertOnlyCommitRefused(fixture, /staged/u);
 });
 
-test('historical staged plus untracked scope rejects later committed untracked deletion', async () => {
+test('a later committed deletion in a historical staged plus untracked scope leaves the task DONE', async () => {
     const fixture = await completedFixture(true, false, false, true, true);
     runGitFixtureCommand(fixture.repoRoot, ['rm', '--', ORIGINALLY_UNTRACKED_FILE]);
     runGitFixtureCommand(fixture.repoRoot, ['commit', '-m', 'delete formerly untracked content']);
-    const next = await nativeJson(fixture.repoRoot, ['next-step', TASK_ID]);
-    const audit = await nativeJson(fixture.repoRoot, ['gate', 'task-audit-summary', '--task-id', TASK_ID]);
-    assert.equal(next.payload.status, 'BLOCKED', JSON.stringify(next.payload));
-    assert.equal(audit.payload.status, 'BLOCKED');
-    assert.deepEqual(fs.readFileSync(fixture.closeoutPath), fixture.originalCloseoutBytes);
+    await assertOnlyCommitRefused(fixture, /staged/u);
 });
 
-test('historical staged plus untracked scope rejects later committed untracked rename', async () => {
+test('a later committed rename in a historical staged plus untracked scope leaves the task DONE', async () => {
     const fixture = await completedFixture(true, false, false, true, true);
     runGitFixtureCommand(fixture.repoRoot, ['mv', ORIGINALLY_UNTRACKED_FILE, 'src/renamed-untracked.ts']);
     runGitFixtureCommand(fixture.repoRoot, ['commit', '-m', 'rename formerly untracked content']);
-    const next = await nativeJson(fixture.repoRoot, ['next-step', TASK_ID]);
-    const audit = await nativeJson(fixture.repoRoot, ['gate', 'task-audit-summary', '--task-id', TASK_ID]);
-    assert.equal(next.payload.status, 'BLOCKED', JSON.stringify(next.payload));
-    assert.equal(audit.payload.status, 'BLOCKED');
-    assert.deepEqual(fs.readFileSync(fixture.closeoutPath), fixture.originalCloseoutBytes);
+    await assertOnlyCommitRefused(fixture, /staged/u);
 });
 
 test('historical mixed staged scope rejects missing original classification', async () => {
     const fixture = await completedFixture(true, false, false, true, true);
     const preflight = JSON.parse(fs.readFileSync(path.join(reviewsRoot(fixture.repoRoot), `${TASK_ID}-preflight.json`), 'utf8'));
     delete preflight.git_change_classification;
-    const decision = evaluateStagedPostDoneAuditedScope({ repoRoot: fixture.repoRoot,
+    const decision = evaluateStagedAuditedScope({ repoRoot: fixture.repoRoot,
         auditedFiles: fixture.summary.changed_files as string[], currentChangedFiles: [],
         finalCloseoutJsonPath: fixture.closeoutPath, preflight });
     assert.equal(decision?.blocked, true);
@@ -571,7 +558,7 @@ test('historical mixed staged scope rejects forged original staged and untracked
     const fixture = await completedFixture(true, false, false, true, true);
     const preflight = JSON.parse(fs.readFileSync(path.join(reviewsRoot(fixture.repoRoot), `${TASK_ID}-preflight.json`), 'utf8'));
     preflight.git_change_classification.untracked_files.push('README.md');
-    const decision = evaluateStagedPostDoneAuditedScope({ repoRoot: fixture.repoRoot,
+    const decision = evaluateStagedAuditedScope({ repoRoot: fixture.repoRoot,
         auditedFiles: fixture.summary.changed_files as string[], currentChangedFiles: [],
         finalCloseoutJsonPath: fixture.closeoutPath, preflight });
     assert.equal(decision?.blocked, true);
@@ -579,9 +566,18 @@ test('historical mixed staged scope rejects forged original staged and untracked
     assert.deepEqual(fs.readFileSync(fixture.closeoutPath), fixture.originalCloseoutBytes);
 });
 
-test('forged historical staged residual scope remains blocked by both native consumers', async () => {
-    const { fixture, next, audit, forgedCloseoutBytes } = await forgedResidualScope(true, true, true);
-    assert.equal(next.payload.status, 'BLOCKED', JSON.stringify(next.payload));
-    assert.equal(audit.payload.status, 'BLOCKED');
-    assert.deepEqual(fs.readFileSync(fixture.closeoutPath), forgedCloseoutBytes);
+test('forged historical staged residual scope remains blocked by both native consumers', () => assertForgedResidualScopeRefused(true, true, true));
+
+test('staging a bracketed path preserves a later edit to an adjacent tracked file', () => {
+    const root = makeTempRepo();
+    try {
+        writeFile(root, 'pages/i.ts', 'original');
+        initGitRepo(root);
+        writeFile(root, 'pages/i.ts', 'later');
+        writeFile(root, 'pages/[id].ts', 'new');
+        const command = buildCommitStagingCommand(['pages/[id].ts']);
+        assert.equal(command, 'git add -- ":(literal)pages/[id].ts"');
+        runGitFixtureCommand(root, ['add', '--', command.split('"')[1]]);
+        assert.equal(execFileSync('git', ['diff', '--cached', '--name-only'], { cwd: root, encoding: 'utf8' }).trim(), 'pages/[id].ts');
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

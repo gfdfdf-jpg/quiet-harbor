@@ -26,6 +26,7 @@ import {
     type ReviewsIndex
 } from '../../../src/gate-runtime/reviews-index';
 import { normalizeReviewCatalog } from '../../../src/core/review-catalog';
+import { withInvocationReadObservation } from '../../../src/core/invocation-read-observation';
 import type { ReviewCapabilitiesConfigMap } from '../../../src/core/review-capabilities';
 import { buildEffectiveReviewSnapshot } from '../../../src/policy/effective-review-snapshot';
 import { resolveProfileReviewCatalogPolicy } from '../../../src/policy/profile-review-catalog-policy';
@@ -145,6 +146,14 @@ describe('reviews-index', () => {
     });
 
     describe('rebuildIndex', () => {
+        it('keeps exact filenames when the review directory contains spaces and non-ASCII characters', () => {
+            const nested = path.join(reviewsDir, 'Règles de revue');
+            fs.mkdirSync(nested);
+            const fileName = 'T-001-preflight.json';
+            writeArtifact(nested, fileName, '{"task_id":"T-001"}');
+            assert.deepEqual(rebuildIndex(nested).entries.map(item => item.fileName), [fileName]);
+        });
+
         it('returns empty entries for empty directory', () => {
             const index = rebuildIndex(reviewsDir);
             assert.equal(index.version, 4);
@@ -614,7 +623,6 @@ describe('reviews-index', () => {
             const { index } = loadIndex(reviewsDir);
             const indexPath = resolveIndexPath(reviewsDir);
 
-            // Make index appear very old
             const staleIndex: ReviewsIndex = {
                 ...index,
                 generatedAtMs: Date.now() - 200_000
@@ -633,7 +641,6 @@ describe('reviews-index', () => {
             assert.equal(result.source, 'rebuilt');
             assert.equal(result.index.entries.length, 1);
 
-            // Should have persisted the index
             assert.ok(fs.existsSync(resolveIndexPath(reviewsDir)));
         });
 
@@ -822,6 +829,20 @@ describe('reviews-index', () => {
             }
         });
 
+        it('rechecks preflight authority at exit when a task view is rebuilt', () => {
+            const snapshot = buildCustomReviewSnapshot('architecture-code');
+            writeArtifact(reviewsDir, 'T-1-preflight.json', JSON.stringify({
+                task_id: 'T-1', required_reviews: snapshot.required_reviews, effective_review_snapshot: snapshot
+            }));
+            writeArtifact(reviewsDir, 'T-1-architecture-code.md', JSON.stringify({ task_id: 'T-1', review_type: 'architecture-code' }));
+            assert.throws(() => withInvocationReadObservation(() => {
+                const index = loadTaskIndex(reviewsDir, 'T-1').index;
+                assert.ok(index.entries.some(entry => entry.fileName === 'T-1-architecture-code.md'));
+                writeArtifact(reviewsDir, 'T-1-preflight.json', '{}');
+            }), /Invocation .*changed/u);
+            assert.ok(!loadTaskIndex(reviewsDir, 'T-1').index.entries.some(entry => entry.fileName === 'T-1-architecture-code.md'));
+        });
+
         it('keeps overlapping parent and child artifact ownership fail-closed in a task view', () => {
             const parentSnapshot = buildCustomReviewSnapshot('architecture-code');
             writeArtifact(reviewsDir, 'T-1-preflight.json', JSON.stringify({
@@ -928,6 +949,23 @@ describe('reviews-index', () => {
     });
 
     describe('upsertEntry', () => {
+        it('skips unrelated preflights without losing ambiguous parent and child ownership during upsert', t => {
+            const parent = buildCustomReviewSnapshot('architecture-code');
+            fs.writeFileSync(path.join(reviewsDir, 'T-1-preflight.json.gz'), zlib.gzipSync(JSON.stringify({
+                task_id: 'T-1', required_reviews: parent.required_reviews, effective_review_snapshot: parent
+            })));
+            writeArtifact(reviewsDir, 'T-1-architecture-preflight.json', JSON.stringify({ task_id: 'T-1-architecture' }));
+            const unrelated = writeArtifact(reviewsDir, 'T-10-preflight.json', JSON.stringify({ task_id: 'T-10' }));
+            const name = 'T-1-architecture-code.md';
+            writeArtifact(reviewsDir, name, '# Ambiguous ownership');
+            const reads = t.mock.method(require('node:fs') as typeof fs, 'readFileSync');
+            assert.equal(upsertEntry(reviewsDir, name).status, 'skipped_unparseable_name');
+            const paths = reads.mock.calls.map(call => String(call.arguments[0]));
+            assert.ok(paths.includes(path.join(reviewsDir, 'T-1-preflight.json.gz')));
+            assert.ok(paths.includes(path.join(reviewsDir, 'T-1-architecture-preflight.json')));
+            assert.ok(!paths.includes(unrelated));
+        });
+
         it('rebuilds a stale index before updating an entry', () => {
             const olderPath = writeArtifact(reviewsDir, 'T-001-task-mode.json');
             writeArtifact(reviewsDir, 'T-002-preflight.json');
@@ -983,7 +1021,6 @@ describe('reviews-index', () => {
             writeArtifact(reviewsDir, 'T-001-task-mode.json', '{"v":1}');
             loadIndex(reviewsDir);
 
-            // Overwrite with larger content
             writeArtifact(reviewsDir, 'T-001-task-mode.json', '{"v":2,"extra":"data"}');
             upsertEntry(reviewsDir, 'T-001-task-mode.json');
 
@@ -1159,7 +1196,7 @@ describe('reviews-index', () => {
             assert.equal(before, after);
         });
 
-        it('rebuilds when no index exists', () => {
+        it('removing an entry rebuilds the index when none exists', () => {
             writeArtifact(reviewsDir, 'T-002-task-mode.json');
             removeEntries(reviewsDir, ['T-001-task-mode.json']);
             assert.ok(fs.existsSync(resolveIndexPath(reviewsDir)));
@@ -1375,7 +1412,6 @@ describe('reviews-index', () => {
             const ids = taskIds(result.index);
             assert.equal(ids.length, 200);
 
-            // Second load from cache
             const cached = loadIndex(reviewsDir);
             assert.equal(cached.source, 'cache');
             assert.equal(cached.index.entries.length, 400);

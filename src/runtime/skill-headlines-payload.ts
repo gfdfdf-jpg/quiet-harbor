@@ -5,6 +5,7 @@ import { pathExists } from '../core/filesystem';
 import {
     BASELINE_SKILL_DIRECTORIES,
     asObjectRecord,
+    isRetiredBaselineSkillDirectory,
     listBuiltinSkillPacks,
     type BuiltinSkillPackDefinition,
     type SkillManifestDefinition
@@ -97,7 +98,9 @@ export function collectCurrentSkillsHeadlinesState(bundleRoot: string): CurrentS
     const liveSkillManifestSnapshotsByDirectory = collectLiveSkillManifestSnapshots(bundleRoot, snapshots);
     const liveSkillDirectories = collectLiveSkillDirectories(bundleRoot);
     const customSkillIds = liveSkillDirectories
-        .filter((skillId) => !BASELINE_SKILL_DIRECTORIES.includes(skillId) && !installedOptionalSkillSet.has(skillId))
+        .filter((skillId) => !BASELINE_SKILL_DIRECTORIES.includes(skillId)
+            && !isRetiredBaselineSkillDirectory(skillId)
+            && !installedOptionalSkillSet.has(skillId))
         .sort();
 
     const baselineSkills = buildBaselineSkillEntries(liveSkillManifestSnapshotsByDirectory);
@@ -396,7 +399,9 @@ export function buildSkillsHeadlinesPayload(
     const installedOptionalSkillSet = new Set(installedOptionalSkillIds);
     const liveSkillDirectories = collectLiveSkillDirectories(bundleRoot);
     const customSkillIds = liveSkillDirectories
-        .filter((skillId) => !BASELINE_SKILL_DIRECTORIES.includes(skillId) && !installedOptionalSkillSet.has(skillId))
+        .filter((skillId) => !BASELINE_SKILL_DIRECTORIES.includes(skillId)
+            && !isRetiredBaselineSkillDirectory(skillId)
+            && !installedOptionalSkillSet.has(skillId))
         .sort();
 
     return {

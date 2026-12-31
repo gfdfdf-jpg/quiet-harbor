@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import { isPlainRecord } from '../../core/records';
 import {
     readReviewArtifactFileSnapshot,
-    readReviewArtifactJsonSnapshot
+    readObservedReviewArtifactJsonSnapshot
 } from '../../gate-runtime/review-artifacts';
 import { resolveEffectiveReviewLaneSetOrLegacy } from '../../policy/effective-review-lane-set';
 import { fileSha256 } from '../shared/helpers';
@@ -109,13 +109,13 @@ export function getCanonicalReviewContextPath(reviewsRoot: string, taskId: strin
 }
 
 export function safeReadJson(filePath: string): Record<string, unknown> | null {
-    const snapshot = readReviewArtifactJsonSnapshot(filePath);
+    const snapshot = readObservedReviewArtifactJsonSnapshot(filePath);
     if (snapshot.active) {
         return snapshot.valid ? snapshot.value as Record<string, unknown> : null;
     }
     try {
         if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return null;
-        return JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>;
+        return JSON.parse(readInvocationTextFile(filePath)) as Record<string, unknown>;
     } catch {
         return null;
     }
@@ -128,3 +128,4 @@ export function safeReviewArtifactFileSha256(filePath: string): string | null {
     }
     return fileSha256(filePath);
 }
+import { readInvocationTextFile } from '../../core/invocation-file-observation';

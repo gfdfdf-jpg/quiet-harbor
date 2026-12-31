@@ -20,7 +20,7 @@ test('performance reviewer materializes proportional risk guidance compatible wi
         assert.equal(path.dirname(bundleRoot), path.resolve(os.tmpdir()));
         fs.rmSync(bundleRoot, { recursive: true, force: true });
     });
-    const sourceRoot = path.join(getRepoRoot(), 'template', 'skill-packs', 'quality-architecture', 'skills', 'performance-review');
+    const sourceRoot = path.join(getRepoRoot(), 'template', 'skills', 'performance-review');
     const skillRoot = path.join(bundleRoot, 'live', 'skills', 'performance-review');
     const customPath = path.join(bundleRoot, 'live', 'skills', 'project-specialist', 'SKILL.md');
     fs.mkdirSync(path.dirname(customPath), { recursive: true });
@@ -37,7 +37,7 @@ test('performance reviewer materializes proportional risk guidance compatible wi
     assert.equal(manifest.id, 'performance-review');
     assert.ok(manifest.references.includes('checklist.md'));
     assert.match(instructions, /sole instruction and output-format authority/u);
-    assert.match(instructions, /only permitted write is the exact `ReviewOutputPath`/u);
+    assert.match(instructions, /Garda alone writes the report to `ReviewOutputPath`/u);
     assert.match(instructions, /every coverage-ledger obligation/u);
     assert.match(instructions, /F-000/u);
     assert.match(instructions, /advisory/u);

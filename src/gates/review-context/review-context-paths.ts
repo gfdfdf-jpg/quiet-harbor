@@ -14,22 +14,6 @@ export function getCanonicalReviewContextPath(reviewsRoot: string, taskId: strin
     return path.join(reviewsRoot, `${taskId}-${normalizedReviewType}-review-context.json`);
 }
 
-export function getLegacyDefaultReviewContextPath(reviewsRoot: string, taskId: string | null, reviewType: string): string {
-    const normalizedReviewType = String(reviewType || '').trim().toLowerCase();
-    if (!taskId) {
-        return path.join(reviewsRoot, `${normalizedReviewType}-context.json`);
-    }
-    return path.join(reviewsRoot, `${taskId}-${normalizedReviewType}-context.json`);
-}
-
-function materializeCanonicalCopyFromLegacy(canonicalPath: string, legacyPath: string): string {
-    if (!isFile(canonicalPath) && isFile(legacyPath)) {
-        fs.mkdirSync(path.dirname(canonicalPath), { recursive: true });
-        fs.copyFileSync(legacyPath, canonicalPath);
-    }
-    return canonicalPath;
-}
-
 function assertReviewContextPathRealpathSafe(options: {
     candidatePath: string;
     reviewsRoot: string;
@@ -57,7 +41,6 @@ export function resolveCanonicalReviewContextPath(options: {
     repoRoot?: string | null | undefined;
 }): string {
     const canonicalPath = getCanonicalReviewContextPath(options.reviewsRoot, options.taskId, options.reviewType);
-    const legacyPath = getLegacyDefaultReviewContextPath(options.reviewsRoot, options.taskId, options.reviewType);
     const rawExplicitPath = String(options.explicitPath || '').trim();
     if (!rawExplicitPath) {
         if (isFile(canonicalPath)) {
@@ -66,20 +49,6 @@ export function resolveCanonicalReviewContextPath(options: {
                 reviewsRoot: options.reviewsRoot,
                 repoRoot: options.repoRoot
             });
-        }
-        if (isFile(legacyPath)) {
-            const safeLegacyPath = assertReviewContextPathRealpathSafe({
-                candidatePath: legacyPath,
-                reviewsRoot: options.reviewsRoot,
-                repoRoot: options.repoRoot
-            });
-            const safeCanonicalPath = assertReviewContextPathRealpathSafe({
-                candidatePath: canonicalPath,
-                reviewsRoot: options.reviewsRoot,
-                repoRoot: options.repoRoot,
-                allowMissing: true
-            });
-            return materializeCanonicalCopyFromLegacy(safeCanonicalPath, safeLegacyPath);
         }
         return assertReviewContextPathRealpathSafe({
             candidatePath: canonicalPath,
@@ -96,20 +65,10 @@ export function resolveCanonicalReviewContextPath(options: {
         return canonicalPath;
     }
 
-    const safeExplicitPath = assertReviewContextPathRealpathSafe({
+    return assertReviewContextPathRealpathSafe({
         candidatePath: resolvedExplicitPath,
         reviewsRoot: options.reviewsRoot,
         repoRoot: options.repoRoot,
         allowMissing: true
     });
-    if (normalizePath(safeExplicitPath) === normalizePath(legacyPath)) {
-        const safeCanonicalPath = assertReviewContextPathRealpathSafe({
-            candidatePath: canonicalPath,
-            reviewsRoot: options.reviewsRoot,
-            repoRoot: options.repoRoot,
-            allowMissing: true
-        });
-        return materializeCanonicalCopyFromLegacy(safeCanonicalPath, safeExplicitPath);
-    }
-    return safeExplicitPath;
 }

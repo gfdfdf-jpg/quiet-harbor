@@ -35,7 +35,7 @@ export async function runCoverageProcess(
     let trackingError: unknown;
     try {
         const result = await spawnStreamed(process.execPath, [
-            require.resolve('c8/bin/c8.js'),
+            path.join(__dirname, 'coverage-c8-entry.js'),
             '--temp-directory', run.scratchDir,
             '--reports-dir', run.reportsDir,
             ...testArgs

@@ -2,9 +2,7 @@ interface ToStringArrayOptions {
     trimValues?: boolean;
 }
 
-/**
- * Convert any value to a string array, matching Python/PS gate_utils.to_string_array.
- */
+/** Drops null and blank entries; a scalar becomes a one-item array. */
 export function toStringArray(value: unknown, options: ToStringArrayOptions = {}): string[] {
     const trimValues = options.trimValues || false;
 
@@ -40,7 +38,7 @@ export function toStringArray(value: unknown, options: ToStringArrayOptions = {}
 }
 
 /**
- * Count total characters of lines joined by newlines, matching Python count_text_chars.
+ * Count total characters of lines joined by newlines.
  */
 export function countTextChars(lines: unknown): number {
     const normalized = toStringArray(lines);

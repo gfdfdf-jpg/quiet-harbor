@@ -16,7 +16,7 @@ metadata:
   role: specialist
   scope: implementation
   output-format: code-and-review
-  related-skills: llm-app-basics, multi-agent-review, orchestration, code-review
+  related-skills: llm-app-basics, multi-agent-review, code-review
 ---
 
 # Tool Calling Patterns

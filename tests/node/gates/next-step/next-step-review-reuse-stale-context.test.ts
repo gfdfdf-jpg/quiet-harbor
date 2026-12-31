@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fx from './next-step-review-reuse-fixtures';
+import { readNextStepCommandExecution } from '../../../../src/gates/next-step/next-step-command-execution';
+import { selectTaskCompositeAction } from '../../../../src/gates/next-step/next-step-composite-action';
 import {
     resolveReviewerResultRecoveryIdentity
 } from '../../../../src/gates/review/security/reviewer-result-recovery-identity';
@@ -171,11 +173,15 @@ describe('gates/next-step review reuse stale context routing', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'build-review-context');
         assert.equal(result.review.next_review_type, 'code');
         assert.match(result.title, /Refresh 'code' review context/);
         assert.match(result.reason, /no longer current after the latest compile cycle/);
+        if (process.env.GARDA_STAND_CHECK_EVIDENCE) {
+            const observer: typeof import('../../synthetic/engine/walk-routes') = require('../../synthetic/engine/walk-routes');
+            observer.recordCompatibilityDecision(result);
+        }
         assert.ok(result.commands[0].command.includes('--review-type "code"'));
         assert.ok(!result.commands[0].command.includes('--review-type "test"'));
     });
@@ -205,12 +211,21 @@ describe('gates/next-step review reuse stale context routing', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'build-scoped-diff');
         assert.equal(result.review.next_review_type, 'security');
         assert.match(result.title, /Prepare 'security' scoped diff metadata/);
+        if (process.env.GARDA_STAND_CHECK_EVIDENCE) {
+            const observer: typeof import('../../synthetic/engine/walk-routes') = require('../../synthetic/engine/walk-routes');
+            observer.recordCompatibilityDecision(result);
+        }
         assert.ok(result.commands[0].command.includes('gate build-scoped-diff'));
         assert.ok(result.commands[0].command.includes('--review-type "security"'));
+        const execution = readNextStepCommandExecution(result.commands[0]);
+        assert.equal(execution?.boundary, 'mechanical');
+        assert.equal(execution?.operation?.operation_id, 'build-scoped-diff');
+        assert.equal(execution?.operation?.arguments.review_type, 'security');
+        assert.equal(selectTaskCompositeAction(result, 'advance', null).kind, 'execute');
     });
 
     it('rebuilds stale failed downstream review after test-only remediation despite lane-domain match', () => {
@@ -251,7 +266,7 @@ describe('gates/next-step review reuse stale context routing', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'build-review-context', result.reason);
         assert.equal(result.review.next_review_type, 'api');
         assert.match(result.title, /Refresh 'api' review context/);
@@ -416,9 +431,10 @@ describe('gates/next-step review reuse stale context routing', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.next_gate, 'record-review-result');
+        // The changed context no longer matches the recorded launch, so Garda repeats only this review.
+        assert.equal(result.next_gate, 'restart-review-cycle');
         assert.equal(result.review.next_review_type, 'code');
-        assert.ok(result.reason.includes('review context is missing tree_state.tree_state_sha256'));
+        assert.match(result.commands[0].command, /--review-type "code" --review-evidence-only/u);
         assert.ok(!result.commands[0].command.includes('--review-type "test"'));
     });
 

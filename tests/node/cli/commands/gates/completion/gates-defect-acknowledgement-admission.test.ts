@@ -1,8 +1,10 @@
 import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
+import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import * as path from 'node:path';
 import { runLogTaskEventCommand } from '../../../../../../src/cli/commands/gate-flows/completion/completion-flow';
+import { splitCommandLine } from '../../../../../../src/core/command-line';
 import { appendTaskEvent } from '../../../../../../src/gate-runtime/task-events';
 import { buildOrchestratorDefectCaptureSummary } from '../../../../../../src/gates/task-audit/task-audit-summary-orchestrator-defects';
 import {
@@ -76,6 +78,7 @@ test('rejects invalid defect acknowledgements without changing existing logs', a
             ['invalid follow-up', { ...details, follow_up_task_id: 'invalid/path' }, /valid follow_up_task_id/],
             ['missing task row', { ...details, follow_up_task_id: 'T-ABSENT' }, /missing from TASK.md/],
             ['missing problem ID', { ...details, problem_record_id: undefined }, /valid problem_record_id/],
+            ['missing T- prefix', { ...details, problem_record_id: 'OBS-PARALLEL-SCOPE' }, /valid problem_record_id/],
             ['invalid problem ID', { ...details, problem_record_id: 'invalid/path' }, /valid problem_record_id/],
             ['unlinked problem', { ...details, problem_record_id: 'T-ABSENT' }, /no linked record/],
             ['unsupported resolution', { ...details, resolution: 'ignored' }, /must declare resolution/],
@@ -95,6 +98,56 @@ test('rejects invalid defect acknowledgements without changing existing logs', a
         fs.unlinkSync(taskPath);
         assert.throws(() => acknowledge(repoRoot), /TASK.md is missing/);
         assert.deepEqual(eventBytes(eventsRoot), before);
+    } finally { removeTempRepoWithRetry(repoRoot); }
+});
+
+function readExampleArguments(repoRoot: string, commands: string[]): string[] {
+    assert.equal(commands.length, 2);
+    const [portable, windows] = commands;
+    assert.ok(portable.includes(`--details-json '{"`));
+    assert.ok(windows.includes('--details-json "{\\"'));
+    assert.deepEqual(splitCommandLine(windows), splitCommandLine(portable));
+    const example = process.platform === 'win32' ? windows : portable;
+    const args = example.slice(example.indexOf(' gate log-task-event'));
+    // Pass the printed arguments through cmd.exe or /bin/sh before the in-process CLI.
+    assert.match(args, /^[a-zA-Z0-9 ._:,{}'"\\-]+$/u);
+    fs.writeFileSync(path.join(repoRoot, 'argv.cjs'), 'console.log(JSON.stringify(process.argv.slice(2)))');
+    const argv: string[] = JSON.parse(execSync(`node argv.cjs${args}`, { cwd: repoRoot, encoding: 'utf8' }));
+    assert.deepEqual(argv, splitCommandLine(portable).slice(2));
+    return argv;
+}
+
+test('log-task-event help supplies a runnable defect acknowledgement and matching TASK.md entries', async () => {
+    const { repoRoot, eventsRoot, taskPath } = fixture();
+    try {
+        const help = await runCliWithCapturedOutput(['gate', 'log-task-event', '--help'], { cwd: repoRoot });
+        assert.equal(help.exitCode, 0, help.errors.join('\n'));
+        const output = help.logs.join('\n');
+        assert.match(output, /^  --details-json$/mu);
+        assert.match(output, /problem_record_id must use task ID syntax \(T-/u);
+        const lines = output.split('\n').map(line => line.trim());
+        const row = lines.find(line => line.startsWith('| T-007 |'));
+        const bullet = lines.find(line => line.startsWith('- T-OBS-LOG-EVENT-HELP:'));
+        assert.ok(row && bullet);
+        assert.match(output, /first acknowledgement command in POSIX sh or PowerShell 7\.3\+/u);
+        assert.match(output, /second in cmd\.exe/u);
+        const argv = readExampleArguments(repoRoot, lines.filter(line => line.includes('gate log-task-event') && line.includes(eventType)));
+        const base = taskContent(false, false).replace(taskId, 'T-006');
+        const linked = base.replace('\n## Orchestrator Problems', `${row}\n\n## Orchestrator Problems\n${bullet}`);
+        fs.writeFileSync(taskPath, linked.replace(bullet, bullet.replace('T-007', 'T-008')));
+        const rejected = await runCliWithCapturedOutput(argv, { cwd: repoRoot });
+        assert.notEqual(rejected.exitCode, 0);
+        assert.match(rejected.errors.join('\n'), /no linked record/u);
+        assert.equal(fs.existsSync(eventsRoot), false);
+
+        fs.writeFileSync(taskPath, linked);
+        const accepted = await runCliWithCapturedOutput(argv, { cwd: repoRoot });
+        assert.equal(accepted.exitCode, 0, accepted.errors.join('\n'));
+        const events = readTaskTimelineEvents(repoRoot, 'T-006');
+        assert.partialDeepStrictEqual(events.at(-1), {
+            event_type: eventType,
+            details: { problem_record_id: 'T-OBS-LOG-EVENT-HELP', follow_up_task_id: 'T-007' }
+        });
     } finally { removeTempRepoWithRetry(repoRoot); }
 });
 

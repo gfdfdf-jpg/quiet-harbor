@@ -1,8 +1,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { initGitRepo } from '../git-fixtures';
+import { readCompileReadiness } from '../../../../src/gates/next-step/next-step-compile-readiness';
+import { resolveMarkdownWorkingPlanPath } from '../../../../src/gates/task-mode/task-mode-plan';
 import {
     buildDomainScopeFingerprints,
     getWorkspaceSnapshot,
@@ -30,7 +33,116 @@ import {
     writeReviewEvidence,
     seedReviewGatePass} from './next-step-doc-impact-fixtures';
 
+import { unchangedDocumentationRoute } from '../../../../src/cli/commands/gate-flows/recovery/recovery-flow-restart-requirement';
+
+it('field: ordinary docs at closeout preserve reviews for both new and edited README files', () => {
+    for (const existing of [false, true]) {
+        const repoRoot = makeTempRepo();
+        initGitRepo(repoRoot);
+        const source = path.join(repoRoot, 'src', 'app.ts');
+        const readme = path.join(repoRoot, 'module', 'README.md');
+        fs.mkdirSync(path.dirname(readme), { recursive: true });
+        fs.appendFileSync(source, 'export const reviewed = 2;\n');
+        if (existing) fs.writeFileSync(readme, '# Module\n');
+        seedStartedTask(repoRoot, TASK_ID);
+        writeGitAutoPreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true, test: true });
+        seedGitAutoCompilePass(repoRoot, TASK_ID);
+        writeReviewEvidence(repoRoot, TASK_ID, 'code');
+        writeReviewEvidence(repoRoot, TASK_ID, 'test');
+        seedReviewGatePass(repoRoot, TASK_ID);
+        if (!existing) {
+            assert.ok(unchangedDocumentationRoute(repoRoot, TASK_ID, ['module/README.md']));
+            for (const file of ['AGENTS.md', 'src/other.ts', 'package.json']) {
+                assert.equal(unchangedDocumentationRoute(repoRoot, TASK_ID, ['module/README.md', file]), null);
+            }
+        }
+        fs.appendFileSync(readme, 'Updated module guide.\n');
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(result.next_gate, 'doc-impact-gate', result.reason);
+        assert.match(result.commands[0].command, /--docs-updated "module\/README\.md"/u);
+        if (existing) {
+            fs.writeFileSync(path.join(repoRoot, 'module', 'guide.md'), 'Guide.\n');
+            fs.appendFileSync(path.join(repoRoot, 'TASK.md'), '\nCloseout note for reviewed implementation.\n');
+            const mixed = resolveNextStep({ taskId: TASK_ID, repoRoot });
+            assert.doesNotMatch(mixed.commands[0].command, /--docs-updated "TASK\.md"/u);
+            assert.equal(mixed.next_gate, 'doc-impact-gate', mixed.reason);
+            assert.match(mixed.commands[0].command, /--docs-updated "module\/README\.md"/u);
+            assert.match(mixed.commands[0].command, /--docs-updated "module\/guide\.md"/u);
+        }
+        fs.appendFileSync(source, 'export const later = 3;\n');
+        assert.notEqual(resolveNextStep({ taskId: TASK_ID, repoRoot }).next_gate, 'doc-impact-gate');
+    }
+});
+
+it('keeps failed review remediation active when only the reported README defect was fixed', () => {
+    const repoRoot = makeTempRepo();
+    initGitRepo(repoRoot);
+    fs.appendFileSync(path.join(repoRoot, 'src/app.ts'), 'export const reviewed = 2;\n');
+    const readme = path.join(repoRoot, 'README.md');
+    fs.writeFileSync(readme, 'Wrong signature.\n');
+    seedStartedTask(repoRoot, TASK_ID);
+    writeGitAutoPreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true, test: true });
+    seedGitAutoCompilePass(repoRoot, TASK_ID);
+    writeReviewEvidence(repoRoot, TASK_ID, 'code', { verdict: 'fail', body: 'REVIEW FAILED\nF-001 README.md:1 incorrect signature' });
+    fs.writeFileSync(readme, 'Correct signature.\n');
+    const step = resolveNextStep({ taskId: TASK_ID, repoRoot });
+    assert.equal(step.next_gate, 'classify-change', step.reason);
+    assert.match(step.reason, /Stale failed review detected: 'code'/u);
+});
+
+it('does not exempt the reviewed document itself, project instructions or configuration edited in place', () => {
+    for (const file of ['README.md', 'AGENTS.md', 'package.json']) {
+        const root = makeTempRepo();
+        initGitRepo(root);
+        if (file !== 'README.md') fs.appendFileSync(path.join(root, 'src/app.ts'), 'export const reviewed = 2;\n');
+        const target = path.join(root, file);
+        fs.writeFileSync(target, '{}\n');
+        seedStartedTask(root, TASK_ID);
+        const preflight = writeGitAutoPreflight(root, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true });
+        seedGitAutoCompilePass(root, TASK_ID);
+        const dir = reviewsRoot(root);
+        assert.equal(readCompileReadiness(root, dir, dir, TASK_ID, preflight).ready, true, file);
+        fs.writeFileSync(target, '{"value":1}\n');
+        assert.equal(readCompileReadiness(root, dir, dir, TASK_ID, preflight).ready, false, file);
+    }
+});
+
 describe('gates/next-step', () => {
+    it('accepts a planned README beside prior work but rejects unknown source and changes to controls', () => {
+        const root = makeTempRepo();
+        initGitRepo(root);
+        const prior = 'src/prior.ts';
+        const control = 'AGENTS.md';
+        fs.appendFileSync(path.join(root, control), 'Prior instructions.\n');
+        fs.writeFileSync(path.join(root, prior), 'export const prior = 1;\n');
+        fs.appendFileSync(path.join(root, 'src/app.ts'), 'export const reviewed = 2;\n');
+        seedStartedTask(root, TASK_ID);
+        const preflight = writePreflight(root, TASK_ID, ALL_REVIEW_FLAGS, { includeDomainScopeFingerprints: true });
+        const data = JSON.parse(fs.readFileSync(preflight, 'utf8'));
+        writeJson(preflight, { ...data, triggers: { ...data.triggers, dirty_workspace_protected_files: [prior, control],
+            dirty_workspace_protected_file_hashes: {
+                [prior]: fileSha256(path.join(root, prior)), [control]: fileSha256(path.join(root, control))
+            } } });
+        seedCompilePass(root, TASK_ID);
+        const reviews = reviewsRoot(root);
+        const compile = path.join(reviews, TASK_ID + '-compile-gate.json');
+        const authorized = ['README.md', 'src/app.ts'];
+        writeJson(compile, { ...JSON.parse(fs.readFileSync(compile, 'utf8')), scope_authorized_files: authorized,
+            scope_authorized_files_count: authorized.length,
+            scope_authorized_files_sha256: createHash('sha256').update(authorized.join('\n')).digest('hex') });
+        const ready = () => readCompileReadiness(root, reviews, reviews, TASK_ID, preflight).ready;
+        fs.appendFileSync(path.join(root, 'README.md'), 'New example.\n');
+        assert.equal(ready(), true);
+        const unknown = path.join(root, 'src/unknown.ts');
+        fs.writeFileSync(unknown, 'export const extra = 1;\n');
+        assert.equal(ready(), false);
+        fs.unlinkSync(unknown);
+        fs.appendFileSync(path.join(root, prior), '// edited\n');
+        assert.equal(ready(), true);
+        fs.appendFileSync(path.join(root, control), 'New instructions.\n');
+        assert.equal(ready(), false);
+    });
+
     it('routes to completion when doc-impact accepted declared post-review docs and changelog updates', () => {
         const repoRoot = makeTempRepo();
         initGitRepo(repoRoot);
@@ -282,6 +394,33 @@ describe('gates/next-step', () => {
         assert.ok(!result.commands[0].command.includes('--docs-updated "TASK.md"'));
     });
 
+    it('rechecks the reviewed source on resume without treating a pause note as a source edit', () => {
+        const repoRoot = makeTempRepo();
+        initGitRepo(repoRoot);
+        const source = path.join(repoRoot, 'src', 'app.ts');
+        fs.appendFileSync(source, 'export const reviewed = 2;\n');
+        seedStartedTask(repoRoot, TASK_ID);
+        writeGitAutoPreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true });
+        seedGitAutoCompilePass(repoRoot, TASK_ID);
+        writeReviewEvidence(repoRoot, TASK_ID, 'code');
+        seedReviewGatePass(repoRoot, TASK_ID);
+        const receipt = path.join(reviewsRoot(repoRoot), `${TASK_ID}-code-receipt.json`);
+        const originalReceipt = fs.readFileSync(receipt);
+        const plan = resolveMarkdownWorkingPlanPath(repoRoot, TASK_ID);
+        fs.mkdirSync(path.dirname(plan), { recursive: true });
+        fs.writeFileSync(plan, 'Paused pending original inputs.\n');
+        const navigate = () => resolveNextStep({ taskId: TASK_ID, repoRoot });
+        const unchanged = navigate();
+        assert.equal(unchanged.next_gate, 'doc-impact-gate', unchanged.reason);
+        const originalSource = fs.readFileSync(source);
+        fs.appendFileSync(source, 'export const afterReview = 3;\n');
+        const edited = navigate();
+        assert.equal(edited.next_gate, 'restart-coherent-cycle', edited.reason);
+        fs.writeFileSync(source, originalSource);
+        assert.equal(navigate().next_gate, unchanged.next_gate);
+        assert.deepEqual(fs.readFileSync(receipt), originalReceipt);
+    });
+
     it('routes back to preflight when closeout delta is combined with undeclared source drift', () => {
         const repoRoot = makeTempRepo();
         initGitRepo(repoRoot);
@@ -319,7 +458,7 @@ describe('gates/next-step', () => {
         assert.ok(result.commands[0].command.includes('--behavior-changed true'));
         assert.ok(result.commands[0].command.includes('--changelog-updated false'));
         assert.ok(result.commands[0].command.includes('--project-memory-update-not-needed true'));
-        assert.ok(result.commands[0].command.includes('--rationale "Implementation files changed with no user-facing documentation paths; recording internal-only behavior evidence. Update task-scoped project memory before running if this command reports missing internal evidence."'));
+        assert.ok(result.commands[0].command.includes('--rationale "Implementation files changed with no user-facing documentation paths; recording internal-only behavior evidence."'));
     });
 
     it('infers internal-only behavior evidence for runtime webhook response scope', () => {

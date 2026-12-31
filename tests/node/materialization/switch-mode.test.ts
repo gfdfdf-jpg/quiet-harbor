@@ -471,3 +471,18 @@ test('runInstall reapplies off mode after materializing managed root instruction
 
     fs.rmSync(workspaceRoot, { recursive: true, force: true });
 });
+
+test('runSwitchMode off moves a CLAUDE.md with user text and the Garda import line, so no dangling import stays', () => {
+    const workspaceRoot = createWorkspace();
+    const claudePath = path.join(workspaceRoot, 'CLAUDE.md');
+    const claudeContent = '# My Claude notes\n@AGENTS.md\n';
+    fs.writeFileSync(path.join(workspaceRoot, 'AGENTS.md'), managedFile('Garda rules'), 'utf8');
+    fs.writeFileSync(claudePath, claudeContent, 'utf8');
+
+    assert.equal(runSwitchMode({ targetRoot: workspaceRoot, mode: 'off' }).status, 'UPDATED');
+    assert.ok(!fs.existsSync(claudePath));
+    assert.equal(runSwitchMode({ targetRoot: workspaceRoot, mode: 'on' }).status, 'UPDATED');
+    assert.equal(fs.readFileSync(claudePath, 'utf8'), claudeContent);
+
+    fs.rmSync(workspaceRoot, { recursive: true, force: true });
+});

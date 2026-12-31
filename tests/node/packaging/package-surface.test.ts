@@ -598,7 +598,9 @@ test('published package files retain review defaults and public guidance', () =>
         'docs/configuration.md',
         'docs/parent-task-completion.md',
         'docs/cli-reference.md',
-        'docs/compatibility-matrix.md'
+        'docs/compatibility-matrix.md',
+        'docs/doctor-selftest-design.md',
+        'docs/release-2.0-acceptance.md'
     ]) {
         assert.ok(fs.existsSync(path.join(repoRoot, relativePath)), `${relativePath} should be package-visible`);
         assert.ok(

@@ -20,7 +20,6 @@ import { getWindowsSystemDirectory } from '../../../src/core/windows-native-envi
 import {
     buildCanonicalCatalogProjection,
     CanonicalCatalogInputError,
-    canonicalFirstCatalogWrite,
     flushScheduledDerivedSqliteCatalogReconciliation,
     inspectDerivedCatalogHealth,
     openDerivedSqliteCatalog,
@@ -1438,29 +1437,6 @@ sqliteCatalogTest('confirmed repair quarantines a corrupt catalog and rebuilds f
         assert.ok(repaired.quarantinePath);
         assert.equal(fs.existsSync(String(repaired.quarantinePath)), true);
         assert.equal(inspectDerivedCatalogHealth(workspaceRoot).status, 'healthy');
-    } finally {
-        removeWorkspace(workspaceRoot);
-    }
-});
-
-test('canonical-first wrapper preserves a successful canonical write when projection refresh fails', () => {
-    const workspaceRoot = createWorkspace('garda-sqlite-reconcile-canonical-first-');
-    try {
-        const markerPath = path.join(workspaceRoot, 'canonical.txt');
-        const result = canonicalFirstCatalogWrite(
-            () => {
-                fs.writeFileSync(markerPath, 'committed\n', 'utf8');
-                return 'canonical-result';
-            },
-            () => {
-                throw new Error('projection unavailable');
-            }
-        );
-
-        assert.equal(result.canonicalResult, 'canonical-result');
-        assert.equal(result.projectionStatus, 'deferred');
-        assert.match(result.diagnostic || '', /projection unavailable/u);
-        assert.equal(fs.readFileSync(markerPath, 'utf8'), 'committed\n');
     } finally {
         removeWorkspace(workspaceRoot);
     }

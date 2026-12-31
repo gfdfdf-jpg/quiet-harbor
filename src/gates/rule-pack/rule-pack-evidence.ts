@@ -1,41 +1,45 @@
+import { readInvocationTextFile } from '../../core/invocation-file-observation';
 import * as fs from 'node:fs';
 import { assertValidTaskId } from '../../gate-runtime/task-events';
 import { fileSha256, normalizePath, resolvePathInsideRepo } from '../shared';
 import { validatePreflightForReview } from '../required-reviews';
 import { getTaskModeEvidence, getTaskModeEvidenceViolations } from '../task-mode';
-import { buildRulePackBindingSha256, getStageRulePackBindingSha256 } from './rule-pack-binding';
+import { buildCompatibleRulePackBindings, classificationBindsRulePack, getStageRulePackBindingSha256 } from './rule-pack-binding';
 import { resolveRulePackArtifactPath } from './rule-pack-artifact-store';
 import { isRecord } from './rule-pack-records';
 import {
     findStaleLoadedRuleFile,
-    getLegacyPostPreflightRulePackFiles,
     getRulePackRequiredEntryFiles,
     getRulePackRequiredFilesFromPreflight,
     getRulePackStageKey,
     isCompatiblePostPreflightRuleFileSet,
-    isCompatibleTaskEntryRuleFileSet
+    isCompatibleTaskEntryRuleFileSet,
+    ruleFileSet
 } from './rule-pack-selection';
 import {
     collectOrderedTimelineEvents,
+    compareRulePackStageWithEvent,
     getLatestRulePackTimelineArtifactPath,
+    getLatestRulePackTimelineEvent,
     getTaskTimelinePath
 } from './rule-pack-timeline';
 import {
     type RulePackEvidenceResult,
-    type RulePackStageLabel
+    type RulePackStageLabel,
+    type TimelineEventEntry
 } from './rule-pack-types';
 
-export function getRulePackEvidence(
-    repoRoot: string,
-    taskId: string | null,
-    stage: RulePackStageLabel,
-    options: {
-        artifactPath?: string;
-        preflightPath?: string;
-        taskModePath?: string;
-    } = {}
-): RulePackEvidenceResult {
-    const result: RulePackEvidenceResult = {
+interface RulePackEvidenceOptions {
+    artifactPath?: string;
+    preflightPath?: string;
+    taskModePath?: string;
+}
+
+/** What the stage must have loaded, or the evidence status that refuses it. */
+type StageExpectation = { ruleFiles: string[]; recordedRuleSetCompatible: boolean } | { refusal: string };
+
+function createEvidenceResult(taskId: string | null, stage: RulePackStageLabel): RulePackEvidenceResult {
+    return {
         task_id: taskId,
         stage,
         evidence_path: null,
@@ -56,6 +60,143 @@ export function getRulePackEvidence(
         missing_rule_files: [],
         stale_loaded_rule_file: null
     };
+}
+
+function normalizePathList(value: unknown): string[] {
+    return Array.isArray(value) ? value.map(function (item) { return normalizePath(item); }) : [];
+}
+
+function applyStageArtifact(result: RulePackEvidenceResult, stageArtifact: Record<string, unknown>): void {
+    result.evidence_stage = String(stageArtifact.stage || '').trim() || null;
+    result.evidence_status = String(stageArtifact.status || '').trim().toUpperCase();
+    result.evidence_outcome = String(stageArtifact.outcome || '').trim().toUpperCase() || null;
+    result.evidence_preflight_path = String(stageArtifact.preflight_path || '').trim() || null;
+    result.evidence_preflight_hash = String(stageArtifact.preflight_hash_sha256 || '').trim() || null;
+    result.evidence_preflight_rule_pack_binding_sha256 = getStageRulePackBindingSha256(stageArtifact);
+    result.effective_depth = typeof stageArtifact.effective_depth === 'number' ? stageArtifact.effective_depth : null;
+    result.required_rule_files = normalizePathList(stageArtifact.required_rule_files);
+    result.loaded_rule_files = normalizePathList(stageArtifact.loaded_rule_files);
+    result.missing_rule_files = normalizePathList(stageArtifact.missing_rule_files);
+}
+
+/** The ordered task events, or null when the timeline is missing or damaged. */
+function readIntactTimeline(repoRoot: string, taskId: string): TimelineEventEntry[] | null {
+    const violations: string[] = [];
+    const events = collectOrderedTimelineEvents(getTaskTimelinePath(repoRoot, taskId), violations);
+    return violations.length === 0 ? events : null;
+}
+
+function findTimelineRefusal(
+    result: RulePackEvidenceResult,
+    timelineEvents: TimelineEventEntry[],
+    stageArtifact: Record<string, unknown>
+): string | null {
+    result.timeline_artifact_path = getLatestRulePackTimelineArtifactPath(
+        timelineEvents,
+        result.stage,
+        result.evidence_preflight_path
+    );
+    if (
+        result.timeline_artifact_path
+        && result.evidence_path
+        && result.timeline_artifact_path.toLowerCase() !== result.evidence_path.toLowerCase()
+    ) {
+        return 'EVIDENCE_ARTIFACT_PATH_MISMATCH';
+    }
+    // Every reader accepts a passed stage only as the exact stage its latest event recorded: an edited stage, a
+    // stage whose newer event was appended but never published, and a stage without a recorded digest are all
+    // loaded again. A failed stage is refused by its own status.
+    const latestEvent = getLatestRulePackTimelineEvent(timelineEvents, result.stage, result.evidence_preflight_path);
+    return latestEvent && result.evidence_status === 'PASSED' && !compareRulePackStageWithEvent(stageArtifact, latestEvent).matches
+        ? 'EVIDENCE_EVENT_STAGE_MISMATCH'
+        : null;
+}
+
+function resolveTaskEntryExpectation(
+    repoRoot: string,
+    taskId: string,
+    taskModePath: string,
+    recordedRuleFiles: string[]
+): StageExpectation {
+    const taskModeEvidence = getTaskModeEvidence(repoRoot, taskId, taskModePath);
+    if (getTaskModeEvidenceViolations(taskModeEvidence).length > 0) {
+        return { refusal: 'EVIDENCE_TASK_MODE_INVALID' };
+    }
+    const effectiveDepth = taskModeEvidence.effective_depth || 2;
+    return {
+        ruleFiles: getRulePackRequiredEntryFiles(repoRoot, effectiveDepth),
+        recordedRuleSetCompatible: isCompatibleTaskEntryRuleFileSet(repoRoot, recordedRuleFiles, effectiveDepth)
+    };
+}
+
+function resolvePostPreflightExpectation(
+    result: RulePackEvidenceResult,
+    repoRoot: string,
+    taskId: string,
+    options: RulePackEvidenceOptions,
+    stageArtifact: Record<string, unknown>,
+    timelineEvents: TimelineEventEntry[] | null,
+    artifactPath: string
+): StageExpectation {
+    const resolvedPreflightPath = resolvePathInsideRepo(String(options.preflightPath || '').trim(), repoRoot);
+    if (!resolvedPreflightPath) {
+        return { refusal: 'EVIDENCE_PREFLIGHT_REQUIRED' };
+    }
+    const taskModePath = String(options.taskModePath || '');
+    const validatedPreflight = validatePreflightForReview(resolvedPreflightPath, taskId, taskModePath);
+    const taskModeEvidence = getTaskModeEvidence(repoRoot, taskId, taskModePath);
+    if (getTaskModeEvidenceViolations(taskModeEvidence).length > 0) {
+        return { refusal: 'EVIDENCE_TASK_MODE_INVALID' };
+    }
+    // Prefer risk-aware promoted depth from preflight when available.
+    const riskAwareDepth = validatedPreflight.preflight?.risk_aware_depth;
+    const effectiveDepth = riskAwareDepth && typeof riskAwareDepth.effective_depth === 'number'
+        ? riskAwareDepth.effective_depth
+        : taskModeEvidence.effective_depth || 2;
+    const requiredReviews = validatedPreflight.required_reviews;
+    const ruleFiles = getRulePackRequiredFilesFromPreflight(repoRoot, requiredReviews, effectiveDepth);
+    const bindings = buildCompatibleRulePackBindings({
+        repoRoot,
+        preflightPath: validatedPreflight.preflight_path,
+        preflightPayload: validatedPreflight.preflight,
+        effectiveDepth,
+        requiredRuleFiles: ruleFiles,
+        requiredReviews
+    });
+    result.binding_equivalent_to_current_preflight = !!(
+        result.evidence_preflight_rule_pack_binding_sha256
+        && bindings.compatibleBindingSha256s.includes(result.evidence_preflight_rule_pack_binding_sha256)
+    ) || (timelineEvents !== null && classificationBindsRulePack(timelineEvents, stageArtifact, artifactPath,
+        validatedPreflight.preflight_path, validatedPreflight.preflight_hash, bindings.bindingSha256));
+
+    const normalizedPreflightPath = normalizePath(validatedPreflight.preflight_path);
+    if ((result.evidence_preflight_path || '').toLowerCase() !== normalizedPreflightPath.toLowerCase()) {
+        return { refusal: 'EVIDENCE_PREFLIGHT_PATH_MISMATCH' };
+    }
+    if (
+        (result.evidence_preflight_hash || '').toLowerCase() !== String(validatedPreflight.preflight_hash || '').toLowerCase()
+        && !result.binding_equivalent_to_current_preflight
+    ) {
+        return { refusal: 'EVIDENCE_PREFLIGHT_HASH_MISMATCH' };
+    }
+    return {
+        ruleFiles,
+        recordedRuleSetCompatible: isCompatiblePostPreflightRuleFileSet(
+            repoRoot,
+            result.required_rule_files,
+            requiredReviews || {},
+            effectiveDepth
+        )
+    };
+}
+
+export function getRulePackEvidence(
+    repoRoot: string,
+    taskId: string | null,
+    stage: RulePackStageLabel,
+    options: RulePackEvidenceOptions = {}
+): RulePackEvidenceResult {
+    const result = createEvidenceResult(taskId, stage);
 
     if (!taskId) {
         result.evidence_status = 'TASK_ID_MISSING';
@@ -75,7 +216,7 @@ export function getRulePackEvidence(
 
     let artifact: Record<string, unknown>;
     try {
-        const parsedArtifact = JSON.parse(fs.readFileSync(resolvedPath, 'utf8'));
+        const parsedArtifact = JSON.parse(readInvocationTextFile(resolvedPath));
         artifact = isRecord(parsedArtifact) ? parsedArtifact : {};
     } catch {
         result.evidence_status = 'EVIDENCE_INVALID_JSON';
@@ -101,159 +242,38 @@ export function getRulePackEvidence(
         return result;
     }
 
-    result.evidence_stage = String(stageArtifact.stage || '').trim() || null;
-    result.evidence_status = String(stageArtifact.status || '').trim().toUpperCase();
-    result.evidence_outcome = String(stageArtifact.outcome || '').trim().toUpperCase() || null;
-    result.evidence_preflight_path = String(stageArtifact.preflight_path || '').trim() || null;
-    result.evidence_preflight_hash = String(stageArtifact.preflight_hash_sha256 || '').trim() || null;
-    result.evidence_preflight_rule_pack_binding_sha256 = getStageRulePackBindingSha256(stageArtifact);
-    result.effective_depth = typeof stageArtifact.effective_depth === 'number' ? stageArtifact.effective_depth : null;
-    result.required_rule_files = Array.isArray(stageArtifact.required_rule_files)
-        ? stageArtifact.required_rule_files.map(function (item) { return normalizePath(item); })
-        : [];
-    result.loaded_rule_files = Array.isArray(stageArtifact.loaded_rule_files)
-        ? stageArtifact.loaded_rule_files.map(function (item) { return normalizePath(item); })
-        : [];
-    result.missing_rule_files = Array.isArray(stageArtifact.missing_rule_files)
-        ? stageArtifact.missing_rule_files.map(function (item) { return normalizePath(item); })
-        : [];
-
+    applyStageArtifact(result, stageArtifact);
     if (result.evidence_stage !== stage) {
         result.evidence_status = 'EVIDENCE_STAGE_INVALID';
         return result;
     }
 
-    const timelineViolations: string[] = [];
-    const timelineEvents = collectOrderedTimelineEvents(getTaskTimelinePath(repoRoot, resolvedTaskId), timelineViolations);
-    if (timelineViolations.length === 0) {
-        result.timeline_artifact_path = getLatestRulePackTimelineArtifactPath(
-            timelineEvents,
-            stage,
-            result.evidence_preflight_path
-        );
-        if (
-            result.timeline_artifact_path
-            && result.evidence_path
-            && result.timeline_artifact_path.toLowerCase() !== result.evidence_path.toLowerCase()
-        ) {
-            result.evidence_status = 'EVIDENCE_ARTIFACT_PATH_MISMATCH';
-            return result;
-        }
+    const timelineEvents = readIntactTimeline(repoRoot, resolvedTaskId);
+    const timelineRefusal = timelineEvents ? findTimelineRefusal(result, timelineEvents, stageArtifact) : null;
+    if (timelineRefusal) {
+        result.evidence_status = timelineRefusal;
+        return result;
     }
 
-    let expectedRuleFiles: string[] = [];
-    let artifactRuleSetCompatible = false;
-    let postPreflightRequiredReviews: Record<string, boolean> | null = null;
-    let postPreflightEffectiveDepth: number | null = null;
-    if (stage === 'TASK_ENTRY') {
-        const taskModeEvidence = getTaskModeEvidence(repoRoot, resolvedTaskId, String(options.taskModePath || ''));
-        if (getTaskModeEvidenceViolations(taskModeEvidence).length > 0) {
-            result.evidence_status = 'EVIDENCE_TASK_MODE_INVALID';
-            return result;
-        }
-        const expectedEffectiveDepth = taskModeEvidence.effective_depth || 2;
-        expectedRuleFiles = getRulePackRequiredEntryFiles(repoRoot, expectedEffectiveDepth);
-        artifactRuleSetCompatible = isCompatibleTaskEntryRuleFileSet(
-            repoRoot,
-            result.required_rule_files,
-            expectedEffectiveDepth
-        );
-    } else {
-        const resolvedPreflightPath = resolvePathInsideRepo(String(options.preflightPath || '').trim(), repoRoot);
-        if (!resolvedPreflightPath) {
-            result.evidence_status = 'EVIDENCE_PREFLIGHT_REQUIRED';
-            return result;
-        }
-        const validatedPreflight = validatePreflightForReview(
-            resolvedPreflightPath,
-            resolvedTaskId,
-            String(options.taskModePath || '')
-        );
-        const taskModeEvidence = getTaskModeEvidence(repoRoot, resolvedTaskId, String(options.taskModePath || ''));
-        if (getTaskModeEvidenceViolations(taskModeEvidence).length > 0) {
-            result.evidence_status = 'EVIDENCE_TASK_MODE_INVALID';
-            return result;
-        }
-        // Prefer risk-aware promoted depth from preflight when available.
-        let evidenceEffectiveDepth = taskModeEvidence.effective_depth || 2;
-        const evidenceRiskAwareDepth = validatedPreflight.preflight?.risk_aware_depth;
-        if (evidenceRiskAwareDepth && typeof evidenceRiskAwareDepth.effective_depth === 'number') {
-            evidenceEffectiveDepth = evidenceRiskAwareDepth.effective_depth;
-        }
-        postPreflightRequiredReviews = validatedPreflight.required_reviews;
-        postPreflightEffectiveDepth = evidenceEffectiveDepth;
-        expectedRuleFiles = getRulePackRequiredFilesFromPreflight(
-            repoRoot,
-            validatedPreflight.required_reviews,
-            evidenceEffectiveDepth
-        );
-        const legacyRuleFiles = getLegacyPostPreflightRulePackFiles(
-            repoRoot,
-            validatedPreflight.required_reviews,
-            evidenceEffectiveDepth
-        );
-        const expectedBindingSha256 = buildRulePackBindingSha256({
-            repoRoot,
-            preflightPath: validatedPreflight.preflight_path,
-            preflightPayload: validatedPreflight.preflight,
-            effectiveDepth: evidenceEffectiveDepth,
-            requiredRuleFiles: expectedRuleFiles,
-            requiredReviews: validatedPreflight.required_reviews
-        });
-        const legacyBindingSha256 = buildRulePackBindingSha256({
-            repoRoot,
-            preflightPath: validatedPreflight.preflight_path,
-            preflightPayload: validatedPreflight.preflight,
-            effectiveDepth: evidenceEffectiveDepth,
-            requiredRuleFiles: legacyRuleFiles,
-            requiredReviews: validatedPreflight.required_reviews
-        });
-        result.binding_equivalent_to_current_preflight = !!(
-            result.evidence_preflight_rule_pack_binding_sha256
-            && (
-                expectedBindingSha256 === result.evidence_preflight_rule_pack_binding_sha256
-                || legacyBindingSha256 === result.evidence_preflight_rule_pack_binding_sha256
-            )
-        );
-
-        const normalizedPreflightPath = normalizePath(validatedPreflight.preflight_path);
-        if ((result.evidence_preflight_path || '').toLowerCase() !== normalizedPreflightPath.toLowerCase()) {
-            result.evidence_status = 'EVIDENCE_PREFLIGHT_PATH_MISMATCH';
-            return result;
-        }
-        if (
-            (result.evidence_preflight_hash || '').toLowerCase() !== String(validatedPreflight.preflight_hash || '').toLowerCase()
-            && !result.binding_equivalent_to_current_preflight
-        ) {
-            result.evidence_status = 'EVIDENCE_PREFLIGHT_HASH_MISMATCH';
-            return result;
-        }
+    const expectation = stage === 'TASK_ENTRY'
+        ? resolveTaskEntryExpectation(repoRoot, resolvedTaskId, String(options.taskModePath || ''), result.required_rule_files)
+        : resolvePostPreflightExpectation(result, repoRoot, resolvedTaskId, options, stageArtifact, timelineEvents, resolvedPath);
+    if ('refusal' in expectation) {
+        result.evidence_status = expectation.refusal;
+        return result;
     }
-
-    if (stage !== 'TASK_ENTRY') {
-        artifactRuleSetCompatible = isCompatiblePostPreflightRuleFileSet(
-            repoRoot,
-            result.required_rule_files,
-            postPreflightRequiredReviews || {},
-            postPreflightEffectiveDepth
-        );
-    }
-    if (!artifactRuleSetCompatible) {
+    if (!expectation.recordedRuleSetCompatible) {
         result.evidence_status = 'EVIDENCE_RULE_SET_INVALID';
         return result;
     }
 
-    const loadedSet = new Set(result.loaded_rule_files.map(function (ruleFile) {
-        return ruleFile.toLowerCase();
-    }));
-    const requiredRecordedSet = new Set(result.required_rule_files.map(function (ruleFile) {
-        return ruleFile.toLowerCase();
-    }));
+    const loadedSet = ruleFileSet(result.loaded_rule_files);
+    const requiredRecordedSet = ruleFileSet(result.required_rule_files);
     if (
         result.missing_rule_files.length > 0
-        || expectedRuleFiles.some(function (ruleFile) { return !loadedSet.has(ruleFile.toLowerCase()); })
-        || result.required_rule_files.some(function (ruleFile) { return !loadedSet.has(ruleFile.toLowerCase()); })
-        || expectedRuleFiles.some(function (ruleFile) { return !requiredRecordedSet.has(ruleFile.toLowerCase()); })
+        || !expectation.ruleFiles.every(loadedSet.has)
+        || !result.required_rule_files.every(loadedSet.has)
+        || !expectation.ruleFiles.every(requiredRecordedSet.has)
     ) {
         result.evidence_status = 'EVIDENCE_REQUIRED_RULES_MISSING';
         return result;

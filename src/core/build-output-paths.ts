@@ -1,8 +1,9 @@
-import * as fs from 'node:fs';
+import { captureWorkspacePlannedFiles, type WorkspacePlannedFiles } from './workspace-planned-files';
+import { readInvocationTextFile } from './invocation-file-observation';
 import * as path from 'node:path';
 import { isRecognizedPackageName } from './constants';
 import { joinOrchestratorPath } from './orchestrator-paths';
-import { runGit } from './git-helpers';
+import { createGitPathSelector, GIT_PATH_LISTING_MAX_BUFFER_BYTES, runGit } from './git-helpers';
 import { splitNulRecords } from './git-path-output';
 import { DEFAULT_GIT_TIMEOUT_MS } from './subprocess';
 
@@ -16,7 +17,7 @@ const SOURCE_CHECKOUT_EXECUTABLE_PREFIX = 'dist/src/';
 
 function isGardaSourceCheckout(repoRoot: string): boolean {
     try {
-        const value: unknown = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+        const value: unknown = JSON.parse(readInvocationTextFile(path.join(repoRoot, 'package.json')));
         return value !== null && typeof value === 'object' && 'name' in value
             && isRecognizedPackageName(value.name);
     } catch {
@@ -34,40 +35,53 @@ export function normalizeUntrackedBuildOutputRegexes(value: unknown): string[] {
     return [...value];
 }
 
-function readBuildOutputMatchers(repoRoot: string): RegExp[] {
+export function readUntrackedBuildOutputRegexes(repoRoot: string): string[] {
     const configPath = joinOrchestratorPath(repoRoot, 'live/config/paths.json');
     let data: Record<string, unknown> = {};
-    try { data = JSON.parse(fs.readFileSync(configPath, 'utf8')); }
+    try { data = JSON.parse(readInvocationTextFile(configPath)); }
     catch (error) {
         if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
     }
-    const patterns = data[UNTRACKED_BUILD_OUTPUT_CONFIG_KEY] === undefined
-        ? DEFAULT_UNTRACKED_BUILD_OUTPUT_REGEXES
+    return data[UNTRACKED_BUILD_OUTPUT_CONFIG_KEY] === undefined
+        ? [...DEFAULT_UNTRACKED_BUILD_OUTPUT_REGEXES]
         : normalizeUntrackedBuildOutputRegexes(data[UNTRACKED_BUILD_OUTPUT_CONFIG_KEY]);
-    return patterns.map(pattern => new RegExp(pattern, 'i'));
 }
 
-export function filterUntrackedBuildOutputPaths(repoRoot: string, untrackedPaths: readonly string[]): string[] {
-    const matchers = readBuildOutputMatchers(repoRoot);
+export function filterUntrackedBuildOutputPaths(repoRoot: string, untrackedPaths: readonly string[],
+    planned: WorkspacePlannedFiles = captureWorkspacePlannedFiles(repoRoot)): string[] {
+    const plannedPaths = new Set(planned.paths);
+    const matchers = readUntrackedBuildOutputRegexes(repoRoot).map(pattern => new RegExp(pattern, 'i'));
     // The source checkout launches dist/src before any other runtime candidate.
     const retainExecutableRuntime = untrackedPaths.some(file => file.startsWith(SOURCE_CHECKOUT_EXECUTABLE_PREFIX))
         && isGardaSourceCheckout(repoRoot);
-    return untrackedPaths.filter(file => (retainExecutableRuntime && file.startsWith(SOURCE_CHECKOUT_EXECUTABLE_PREFIX))
+    return untrackedPaths.filter(file => plannedPaths.has(file) || (retainExecutableRuntime && file.startsWith(SOURCE_CHECKOUT_EXECUTABLE_PREFIX))
         || !matchers.some(regex => regex.test(file)));
 }
 
+/** Diagnostics stay outside scope fingerprints, because excluded output may change independently. */
+export function collectUntrackedBuildOutputExclusions(repoRoot: string,
+    planned: WorkspacePlannedFiles = captureWorkspacePlannedFiles(repoRoot)): { count: number; files: string[] } {
+    const untracked = splitNulRecords(runGit(repoRoot, ['ls-files', '--others', '--exclude-standard', '-z'],
+        { timeoutMs: DEFAULT_GIT_TIMEOUT_MS }));
+    const retained = new Set(filterUntrackedBuildOutputPaths(repoRoot, untracked, planned));
+    const excluded = untracked.filter(file => !retained.has(file)).sort();
+    return { count: excluded.length, files: excluded.slice(0, 20) };
+}
+
 /** Scope lists may include tracked files, including staged deletions; protect both. */
-export function filterBuildOutputScopePaths(repoRoot: string, paths: readonly string[]): string[] {
-    const retained = new Set(filterUntrackedBuildOutputPaths(repoRoot, paths));
+export function filterBuildOutputScopePaths(repoRoot: string, paths: readonly string[],
+    planned: WorkspacePlannedFiles = captureWorkspacePlannedFiles(repoRoot)): string[] {
+    const retained = new Set(filterUntrackedBuildOutputPaths(repoRoot, paths, planned));
     const candidates = paths.filter(file => !retained.has(file));
     if (!candidates.length) return [...paths];
-    const pathspecs = candidates.map(file => `:(literal)${file}`);
-    const options = { timeoutMs: DEFAULT_GIT_TIMEOUT_MS };
-    // Both queries must return paths relative to the supplied project directory.
+    const selected = createGitPathSelector(candidates);
+    const options = { timeoutMs: DEFAULT_GIT_TIMEOUT_MS, maxBuffer: GIT_PATH_LISTING_MAX_BUFFER_BYTES };
+    // Both queries must return paths relative to the supplied project directory. Whole listings are filtered here,
+    // so a long candidate list never reaches the command line.
     const tracked = new Set([
-        ...splitNulRecords(runGit(repoRoot, ['ls-files', '-z', '--cached', '--', ...pathspecs], options)),
+        ...splitNulRecords(runGit(repoRoot, ['ls-files', '-z', '--cached'], options)),
         ...splitNulRecords(runGit(repoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--relative', '--cached',
-            '--name-only', '-z', '--diff-filter=D', '--', ...pathspecs], options))
-    ]);
+            '--name-only', '-z', '--diff-filter=D'], options))
+    ].filter(selected));
     return paths.filter(file => retained.has(file) || tracked.has(file));
 }

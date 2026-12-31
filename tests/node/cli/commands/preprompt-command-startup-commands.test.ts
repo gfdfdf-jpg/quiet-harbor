@@ -6,7 +6,7 @@ import * as childProcess from 'node:child_process';
 import { createHash } from 'node:crypto';
 
 import { COMMAND_SUMMARY } from '../../../../src/cli/commands/cli-helpers';
-import { buildTaskBrief, readJsonArtifactIfExists } from '../../../../src/cli/commands/preprompt/preprompt-task-context';
+import { buildTaskBrief, listTaskArtifacts, readJsonArtifactIfExists } from '../../../../src/cli/commands/preprompt/preprompt-task-context';
 import { resolveNextStep } from '../../../../src/gates/next-step/next-step';
 import { formatTaskBriefText } from '../../../../src/cli/commands/preprompt/preprompt-task-format';
 import { projectTaskContinuation, type PrepromptContinuation } from '../../../../src/cli/commands/preprompt/preprompt-task-commands';
@@ -80,7 +80,7 @@ test('preprompt selects controller instructions by the current action and keeps 
         advisory_only: true,
         revalidate_before_action: true,
         navigator_command: 'node bin/garda.js next-step "T-NEXT-1" --repo-root "."',
-        status: 'BLOCKED',
+        status: 'READY',
         next_gate: 'compile-gate',
         title: 'Current action',
         reason: 'Current navigator evidence',
@@ -116,6 +116,19 @@ test('preprompt selects controller instructions by the current action and keeps 
         const workflowRead = selected.controller_read_set.find(entry => entry.path.endsWith('/80-task-workflow.md'));
         assert.ok(workflowRead?.sections.includes(expectedPhase === 'implementation' ? '*' : 'Task Execution And Approval'));
         if (expectedPhase === 'completion') assert.ok(workflowRead?.sections.includes('Final User Report And Commit'));
+        if (expectedPhase === 'review_orchestration') {
+            for (const section of ['Review Orchestration', 'Reviewer Independence', 'Remediation Review Modes']) {
+                assert.ok(workflowRead?.sections.includes(section), `${gate}: ${section}`);
+            }
+        }
+        for (const entry of [...selected.controller_read_set, ...selected.before_code_edit_read_set]) {
+            assert.ok(!/\/live\/skills\/orchestration(?:-depth1)?\//u.test(entry.path), `${gate}: retired skill read ${entry.path}`);
+            if (entry.path.endsWith('/80-task-workflow.md')) {
+                const text = fs.readFileSync(path.join(process.cwd(), 'template/docs/agent-rules/80-task-workflow.md'), 'utf8');
+                const headings = new Set(text.split(/\r?\n/u).filter(line => /^#{1,6} /u.test(line)).map(line => line.replace(/^#{1,6} /u, '')));
+                assert.ok(entry.sections.every(section => section === '*' || headings.has(section)), `${gate}: ${entry.sections.join(', ')}`);
+            }
+        }
     }
     for (const status of ['UNKNOWN', 'DECOMPOSED', 'SPLIT_REQUIRED'] as const) {
         const selected = buildTaskContextSelection({
@@ -136,7 +149,7 @@ test('preprompt selects controller instructions by the current action and keeps 
         projectMemoryReadFirst: []
     });
     assert.equal(completed.phase, 'completion');
-    for (const source of completed.controller_read_set.filter(entry => entry.path.endsWith('/80-task-workflow.md') || entry.path.endsWith('/orchestration/SKILL.md'))) {
+    for (const source of completed.controller_read_set.filter(entry => entry.path.endsWith('/80-task-workflow.md'))) {
         const templatePath = source.path.replace('garda-agent-orchestrator/live/', 'template/');
         const text = fs.readFileSync(path.join(process.cwd(), templatePath), 'utf8');
         const headings = new Set(text.split(/\r?\n/u).filter(line => /^#{1,6} /u.test(line)).map(line => line.replace(/^#{1,6} /u, '')));
@@ -370,7 +383,8 @@ test('preprompt task --help renders command help', async () => {
     const result = await runCliWithCapturedOutput(['preprompt', 'task', '--help']);
     assert.equal(result.exitCode, 0);
     const output = result.logs.join('\n');
-    assert.ok(output.includes('Command: preprompt task'));
+    assert.ok(output.includes('GARDA_COMMAND_HELP'));
+    assert.ok(output.includes('garda preprompt task'));
     assert.ok(output.includes('--task-id "<task-id>"'));
     assert.ok(output.includes('--json'));
 });
@@ -416,8 +430,9 @@ test('preprompt rejects incomplete preflight as authority for future command bat
         const postImplementationCommands = commands.post_implementation_commands as string[];
         assert.deepEqual(postImplementationCommands, []);
         const continuation = payload.continuation as Record<string, unknown>;
-        assert.equal(continuation.status, 'UNKNOWN');
-        assert.equal(continuation.action, null);
+        // A recorded preflight without its history offers only the read-only reset preview.
+        assert.equal(continuation.status, 'WAITING_FOR_OPERATOR');
+        assert.match(String((continuation.action as Record<string, unknown>).command), /gate task-reset .*--dry-run/u);
         assert.ok((commands.startup_commands as string[]).length <= 1);
 
         const latestPreflight = diagnostics.latest_preflight as Record<string, unknown>;
@@ -526,8 +541,9 @@ test('preprompt does not replay historical rule-pack paths as startup instructio
         assert.ok(startupCommands.length <= 1);
         assert.ok(!startupCommands.some((line) => line.includes('load-rule-pack')));
         const continuation = payload.continuation as Record<string, unknown>;
-        assert.equal(continuation.status, 'UNKNOWN');
-        assert.equal(continuation.action, null);
+        // A recorded preflight without its history offers only the read-only reset preview.
+        assert.equal(continuation.status, 'WAITING_FOR_OPERATOR');
+        assert.match(String((continuation.action as Record<string, unknown>).command), /gate task-reset .*--dry-run/u);
     } finally {
         fs.rmSync(repoRoot, { recursive: true, force: true });
     }
@@ -623,6 +639,88 @@ test('preprompt task --json preserves staged scope diagnostics without queuing f
         assert.equal(commands.startup_scope_blocker, null);
     } finally {
         fs.rmSync(repoRoot, { recursive: true, force: true });
+    }
+});
+
+test('preprompt lists only the requested task before ordering and bounding nested review artifacts', t => {
+    const repoRoot = createTempRepo(t);
+    const reviewsRoot = path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'reviews');
+    fs.mkdirSync(reviewsRoot, { recursive: true });
+    const parent = 'T-008-1';
+    const child = 'T-008-1-1';
+    function writeArtifact(id: string, suffix: string, order: number): string {
+        const name = `${id}-${suffix}`;
+        const file = path.join(reviewsRoot, name);
+        fs.writeFileSync(file, '{}');
+        const timestamp = new Date(Date.UTC(2026, 0, 1, 0, 0, order));
+        fs.utimesSync(file, timestamp, timestamp);
+        return `garda-agent-orchestrator/runtime/reviews/${name}`;
+    }
+
+    const expected = new Map<string, string[]>();
+    for (const [index, id] of [parent, child, 'T-008-1-code'].entries()) {
+        expected.set(id, [
+            writeArtifact(id, 'code-receipt.json', 50 + index),
+            writeArtifact(id, 'code-review-context.json', 40 + index),
+            writeArtifact(id, 'v2-local-notes.txt', 30 + index),
+            writeArtifact(id, '2026-12-12.log', 20 + index),
+            writeArtifact(id, '2-local-notes.txt', 15 + index)
+        ]);
+    }
+    for (const id of ['T-008-1-1-1', 'T-008-1-1-F1']) {
+        const trace = writeArtifact(id, 'unusual.trace', 60);
+        const receipt = writeArtifact(id, 'code-receipt.json', 59);
+        assert.deepEqual(listTaskArtifacts(repoRoot, id).review_artifacts, [trace, receipt]);
+    }
+    writeArtifact('T-008-1-F1', 'code-review-context.md', 61);
+    writeArtifact('T-008-1-api', 'code-receipt.json.gz', 62);
+    writeArtifact('T-008-1-api', 'extra.log', 63);
+
+    const semanticChild = 'T-008-1-ui';
+    seedTaskQueue(repoRoot, parent);
+    fs.appendFileSync(path.join(repoRoot, 'TASK.md'),
+        `\n| ${semanticChild} | TODO | P2 | ui | Child | unassigned | 2026-03-28 | default | fixture |\n`);
+    const customLog = writeArtifact(semanticChild, 'extra.log', 64);
+    const childListing = listTaskArtifacts(repoRoot, semanticChild);
+    assert.deepEqual(childListing.review_artifacts, [customLog]);
+    assert.equal(childListing.review_artifacts_total_count, 1);
+
+    for (const [id, files] of expected) {
+        const listing = listTaskArtifacts(repoRoot, id);
+        assert.deepEqual(listing.review_artifacts, files);
+        assert.equal(listing.review_artifacts_total_count, 5);
+        assert.equal(listing.review_artifacts_truncated, false);
+        assert.equal(listing.review_artifacts_omitted_count, 0);
+    }
+    // A numeric local suffix is ambiguous until a queue row, a known artifact or history establishes ownership.
+    const ambiguous = parent + '-2';
+    fs.appendFileSync(path.join(repoRoot, 'TASK.md'), '| ' + ambiguous + ' | TODO | P2 | app | More work | unassigned | 2026-03-28 | default | fixture |\n');
+    const notes = 'garda-agent-orchestrator/runtime/reviews/' + ambiguous + '-local-notes.txt';
+    assert.ok(!listTaskArtifacts(repoRoot, parent).review_artifacts.includes(notes));
+    assert.deepEqual(listTaskArtifacts(repoRoot, ambiguous).review_artifacts, [notes]);
+    // Simulate a queue replacement while the child's history and lone custom log survive.
+    seedTaskQueue(repoRoot, parent);
+    for (const [directory, extension] of [['task-events', '.jsonl'], ['task-ledger', '.json']]) {
+        const root = path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', directory);
+        fs.mkdirSync(root, { recursive: true });
+        const record = path.join(root, semanticChild + extension);
+        fs.writeFileSync(record, JSON.stringify({ task_id: semanticChild }) + '\n');
+        assert.deepEqual(listTaskArtifacts(repoRoot, parent).review_artifacts, expected.get(parent));
+        assert.deepEqual(listTaskArtifacts(repoRoot, semanticChild).review_artifacts, [customLog]);
+        if (directory === 'task-events') fs.unlinkSync(record);
+    }
+    for (const [id, files] of expected) {
+        const count = id === parent ? 13 : 15;
+        for (let order = count - files.length; order > 0; order--) {
+            files.push(writeArtifact(id, `artifact-${order}.json`, order));
+        }
+    }
+    for (const [id, files] of expected) {
+        const listing = listTaskArtifacts(repoRoot, id);
+        assert.deepEqual(listing.review_artifacts, files.slice(0, 12));
+        assert.equal(listing.review_artifacts_total_count, files.length);
+        assert.equal(listing.review_artifacts_truncated, true);
+        assert.equal(listing.review_artifacts_omitted_count, files.length - 12);
     }
 });
 

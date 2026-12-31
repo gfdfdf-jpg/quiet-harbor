@@ -161,6 +161,13 @@ export function evaluateCompileWorkflowConfigGuard(params: {
     };
 }
 
+export function formatCompileWorkflowConfigGuardFailure(guard: CompileWorkflowConfigGuardResult): string | null {
+    if (guard.violations.length === 0) {
+        return null;
+    }
+    return guard.violations.join(' ') + (guard.scanError ? ` Workspace scan warning: ${guard.scanError}` : '');
+}
+
 export function evaluateCompileProtectedManifestGuard(params: {
     repoRoot: string;
     taskModeEvidence: TaskModeEvidence;

@@ -5,6 +5,8 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 
 import { runInit, mergeConfig, USAGE_CONTRACT_MARKERS } from '../../../src/materialization/init';
+import { buildBuiltInReviewTypeDefinitions } from '../../../src/core/review-catalog';
+import { resolveCatalogReviewSkillBinding } from '../../../src/gates/review-context/review-context-skill-binding';
 import { handleWorkflow } from '../../../src/cli/commands/workflow-command';
 import { getLifecycleOperationLockPath } from '../../../src/lifecycle/common';
 import { PROJECT_MEMORY_INIT_REFRESH_PROMPT } from '../../../src/core/project-memory-rollout';
@@ -107,6 +109,7 @@ describe('runInit', () => {
             assert.ok(fs.existsSync(path.join(bundleRoot, 'live/docs/agent-rules/00-core.md')));
             assert.ok(fs.existsSync(path.join(bundleRoot, 'live/docs/agent-rules/15-project-memory.md')));
             assert.ok(fs.existsSync(path.join(bundleRoot, 'live/docs/agent-rules/40-command-reference.md')));
+            assert.ok(fs.existsSync(path.join(bundleRoot, 'live/docs/agent-rules/90-review-trigger-matrix.md')));
             assert.ok(fs.existsSync(path.join(bundleRoot, 'live/docs/agent-rules/80-task-workflow.md')));
             assert.ok(fs.existsSync(path.join(bundleRoot, 'live/docs/agent-rules/90-skill-catalog.md')));
         } finally {
@@ -458,7 +461,9 @@ describe('runInit', () => {
             assert.ok(fs.existsSync(path.join(bundleRoot, 'live/config')));
             assert.ok(fs.existsSync(path.join(bundleRoot, 'live/skills')));
             assert.ok(fs.existsSync(path.join(bundleRoot, 'live/schemas/review-findings-report.schema.json')));
-            assert.ok(fs.existsSync(path.join(bundleRoot, 'live/skills/orchestration/skill.json')));
+            assert.ok(fs.existsSync(path.join(bundleRoot, 'live/skills/code-review/skill.json')));
+            assert.ok(!fs.existsSync(path.join(bundleRoot, 'live/skills/orchestration')), 'retired baseline skill is not shipped');
+            assert.ok(!fs.existsSync(path.join(bundleRoot, 'live/skills/orchestration-depth1')), 'retired baseline skill is not shipped');
             assert.deepEqual(
                 JSON.parse(fs.readFileSync(
                     path.join(bundleRoot, 'live/schemas/review-findings-report.schema.json'),
@@ -513,9 +518,9 @@ describe('runInit', () => {
         }
     });
 
-    it('updates round-2 managed test lists independently while preserving custom lists', () => {
+    it('updates each earlier managed test path list on its own and preserves custom lists', () => {
         const previous = JSON.parse(fs.readFileSync(
-            path.join(repoRoot, 'tests/node/materialization/fixtures/round-2-path-defaults.json'), 'utf8'
+            path.join(repoRoot, 'tests/node/materialization/fixtures/previous-path-defaults.json'), 'utf8'
         ));
         for (const customTest of [false, true]) {
             for (const customStructural of [false, true]) {
@@ -601,7 +606,7 @@ describe('runInit', () => {
         }
     });
 
-    it('materializes strict_sequential review_execution_policy for a fresh bundle', () => {
+    it('materializes code_first_optional review_execution_policy for a fresh bundle', () => {
         const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
         try {
             runInit({
@@ -617,7 +622,7 @@ describe('runInit', () => {
                 'utf8'
             ));
             assert.deepEqual(workflowConfig.review_execution_policy, {
-                mode: 'strict_sequential'
+                mode: 'code_first_optional'
             });
         } finally {
             fs.rmSync(projectRoot, { recursive: true, force: true });
@@ -643,12 +648,12 @@ describe('runInit', () => {
                 enabled: true,
                 mode: 'update',
                 run_before_final_closeout: true,
-                require_user_approval_for_writes: true,
+                require_user_approval_for_writes: false,
                 max_compact_summary_chars: 12000,
                 read_strategy: 'index_first',
                 impact_artifact_retention_days: 30
             });
-            assert.equal(result.projectMemoryMaintenanceSummaryLine, 'Project memory maintenance: update read_strategy=index_first max_compact_summary_chars=12000 require_user_approval_for_writes=true');
+            assert.equal(result.projectMemoryMaintenanceSummaryLine, 'Project memory maintenance: update read_strategy=index_first max_compact_summary_chars=12000 require_user_approval_for_writes=false');
 
             const initReport = fs.readFileSync(result.initReportPath, 'utf8');
             assert.ok(initReport.includes(`Project memory init/refresh prompt: ${PROJECT_MEMORY_INIT_REFRESH_PROMPT}`));
@@ -681,11 +686,11 @@ describe('runInit', () => {
                 path.join(bundleRoot, 'live', 'docs', 'agent-rules', '40-commands.md'),
                 'utf8'
             );
-            const fullSuiteSection = extractMarkdownSection(discovery, 'Suggested Full-Suite Validation Commands (Candidates)');
+            const fullSuiteSection = extractMarkdownSection(discovery, 'Suggested Task Test Validation Commands (Candidates)');
             const compileSection = extractMarkdownSection(discovery, 'Suggested Compile Gate Commands (Heuristic)');
 
             assert.equal(workflowConfig.full_suite_validation.command, UNCONFIGURED_FULL_SUITE_VALIDATION_COMMAND);
-            assert.equal(workflowConfig.full_suite_validation.enabled, false);
+            assert.equal(workflowConfig.full_suite_validation.enabled, true);
             assert.equal(
                 workflowConfig.compile_gate.command,
                 process.platform === 'win32' ? '.\\gradlew.bat assemble' : './gradlew assemble'
@@ -776,7 +781,7 @@ describe('runInit', () => {
             const discovery = fs.readFileSync(result.projectDiscoveryPath, 'utf8');
 
             assert.equal(workflowConfig.full_suite_validation.command, UNCONFIGURED_FULL_SUITE_VALIDATION_COMMAND);
-            assert.equal(workflowConfig.full_suite_validation.enabled, false);
+            assert.equal(workflowConfig.full_suite_validation.enabled, true);
             assert.equal(workflowConfig.compile_gate.command, UNCONFIGURED_COMPILE_GATE_COMMAND);
             assert.ok(discovery.includes('No unambiguous single candidate.'));
             assert.ok(discovery.includes('Coverage: unverified.'));
@@ -1158,7 +1163,8 @@ describe('runInit', () => {
             assert.ok(usage.includes('Missing catalogs remain legacy-compatible.'));
             assert.ok(usage.includes('affect future task snapshots only'));
             assert.ok(usage.includes('ordinary_doc_paths'));
-            assert.ok(usage.includes('Full repository test validation after each task is currently disabled.'));
+            assert.ok(usage.includes('workflow show --target-root'));
+            assert.ok(!usage.includes('Task-test validation is currently disabled.'));
             assert.ok(usage.includes('garda-agent-orchestrator/'));
             assert.ok(!usage.includes('Use `depth=<1|2|3>` only when you intentionally want a one-run override'));
         } finally {
@@ -1166,16 +1172,9 @@ describe('runInit', () => {
         }
     });
 
-    it('synchronizes optional review capabilities from live specialist skills', () => {
+    it('installs all built-in review skills without optional packs', () => {
         const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
         try {
-            const apiSkillRoot = path.join(bundleRoot, 'live', 'skills', 'api-contract-review');
-            const testSkillRoot = path.join(bundleRoot, 'live', 'skills', 'testing-strategy');
-            fs.mkdirSync(apiSkillRoot, { recursive: true });
-            fs.mkdirSync(testSkillRoot, { recursive: true });
-            fs.writeFileSync(path.join(apiSkillRoot, 'SKILL.md'), '# api-contract-review\n', 'utf8');
-            fs.writeFileSync(path.join(testSkillRoot, 'SKILL.md'), '# testing-strategy\n', 'utf8');
-
             runInit({
                 targetRoot: projectRoot,
                 bundleRoot,
@@ -1188,9 +1187,15 @@ describe('runInit', () => {
                 path.join(bundleRoot, 'live', 'config', 'review-capabilities.json'),
                 'utf8'
             ));
-            assert.equal(capabilities.api, true);
-            assert.equal(capabilities.test, true);
-            assert.equal(capabilities.dependency, true);
+            assert.deepEqual(capabilities, {
+                code: true, db: true, security: true, refactor: true, api: true,
+                test: true, performance: true, infra: true, dependency: true
+            });
+            for (const lane of buildBuiltInReviewTypeDefinitions()) {
+                const binding = resolveCatalogReviewSkillBinding(lane.skill_ids, projectRoot);
+                assert.ok(binding.skill_entrypoint_exists, lane.id);
+                assert.match(binding.skill_sha256 ?? '', /^[a-f0-9]{64}$/u, lane.id);
+            }
         } finally {
             fs.rmSync(projectRoot, { recursive: true, force: true });
         }
@@ -1251,7 +1256,6 @@ describe('runInit', () => {
     it('preserves existing project-memory on reinit', () => {
         const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
         try {
-            // First init — seeds project-memory
             runInit({
                 targetRoot: projectRoot,
                 bundleRoot,
@@ -1260,7 +1264,6 @@ describe('runInit', () => {
                 sourceOfTruth: 'Claude'
             });
 
-            // Write user content into project-memory
             const pmDir = path.join(bundleRoot, 'live', 'docs', 'project-memory');
             fs.writeFileSync(path.join(pmDir, 'user-notes.md'), '# User Notes\nImportant decision.');
 
@@ -1273,7 +1276,6 @@ describe('runInit', () => {
                 sourceOfTruth: 'Claude'
             });
 
-            // User content must survive
             assert.ok(fs.existsSync(path.join(pmDir, 'user-notes.md')),
                 'user-notes.md must survive reinit');
             assert.equal(
@@ -1290,7 +1292,6 @@ describe('runInit', () => {
     it('does not collaterally affect project-memory via docs support directory sync', () => {
         const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
         try {
-            // First init
             runInit({
                 targetRoot: projectRoot,
                 bundleRoot,
@@ -1299,7 +1300,6 @@ describe('runInit', () => {
                 sourceOfTruth: 'Claude'
             });
 
-            // Add user file in project-memory
             const pmDir = path.join(bundleRoot, 'live', 'docs', 'project-memory');
             fs.writeFileSync(path.join(pmDir, 'custom.md'), 'custom');
 
@@ -1423,7 +1423,6 @@ describe('runInit', () => {
     it('regenerates 15-project-memory.md with user content on reinit', () => {
         const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
         try {
-            // First init — seeds template project-memory
             runInit({
                 targetRoot: projectRoot,
                 bundleRoot,
@@ -1432,7 +1431,6 @@ describe('runInit', () => {
                 sourceOfTruth: 'Claude'
             });
 
-            // Add real content to project-memory
             const pmDir = path.join(bundleRoot, 'live', 'docs', 'project-memory');
             fs.writeFileSync(path.join(pmDir, 'context.md'),
                 '# Context\n\n## Domain\n\nB2B logistics SaaS.\n', 'utf8');

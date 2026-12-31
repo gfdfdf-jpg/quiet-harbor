@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -49,6 +50,7 @@ function setupMaterializedWorkspace(repoRoot: string): MaterializedWorkspace {
     fs.copyFileSync(path.join(repoRoot, 'VERSION'), path.join(bundleRoot, 'VERSION'));
     copyDirRecursive(path.join(repoRoot, 'template'), path.join(bundleRoot, 'template'));
     fs.mkdirSync(path.join(bundleRoot, 'runtime'), { recursive: true });
+    execFileSync('git', ['init', '-q', projectRoot]);
     fs.mkdirSync(path.join(projectRoot, '.git', 'hooks'), { recursive: true });
 
     fs.writeFileSync(initAnswersPath, JSON.stringify({
@@ -184,7 +186,7 @@ describe('command-preference-vs-mandatory-gates rule clarity', () => {
                 '40-commands.md must include PowerShell and POSIX bounded-tail examples'
             );
             assert.ok(
-                content.includes('does not replace `compile-gate`, `full-suite-validation`, or') &&
+                content.includes('does not replace `compile-gate`, `task-test-validation`, or') &&
                 content.includes('preserve the original exit code'),
                 '40-commands.md must keep manual validation separate from gate-owned evidence'
             );
@@ -200,7 +202,7 @@ describe('command-preference-vs-mandatory-gates rule clarity', () => {
             );
             assert.ok(
                 content.includes('do not wrap a redundant full suite') &&
-                content.includes('never replaces `compile-gate`, `full-suite-validation`') &&
+                content.includes('never replaces `compile-gate`, `task-test-validation`') &&
                 content.includes('reviews, or completion evidence'),
                 '40-commands.md must keep intermediate commands scoped and separate from mandatory gates'
             );
@@ -256,7 +258,7 @@ describe('command-preference-vs-mandatory-gates rule clarity', () => {
                 'template 40-commands.md must include PowerShell and POSIX bounded-tail examples'
             );
             assert.ok(
-                content.includes('does not replace `compile-gate`, `full-suite-validation`, or') &&
+                content.includes('does not replace `compile-gate`, `task-test-validation`, or') &&
                 content.includes('preserve the original exit code'),
                 'template 40-commands.md must keep manual validation separate from gate-owned evidence'
             );
@@ -271,7 +273,7 @@ describe('command-preference-vs-mandatory-gates rule clarity', () => {
             );
             assert.ok(
                 content.includes('do not wrap a redundant full suite') &&
-                content.includes('never replaces `compile-gate`, `full-suite-validation`') &&
+                content.includes('never replaces `compile-gate`, `task-test-validation`') &&
                 content.includes('reviews, or completion evidence'),
                 'template 40-commands.md must keep intermediate commands scoped and separate from mandatory gates'
             );
@@ -290,7 +292,7 @@ describe('command-preference-vs-mandatory-gates rule clarity', () => {
         it('explicitly exempts mandatory gates from ad-hoc preference', () => {
             const content = readMaterializedBundleFile('live/docs/agent-rules/00-core.md');
             assert.ok(
-                content.includes('compile-gate') && content.includes('full-suite-validation') && content.includes('required lifecycle gate'),
+                content.includes('compile-gate') && content.includes('task-test-validation') && content.includes('required lifecycle gate'),
                 '00-core.md must state the ad-hoc restraint does not apply to required lifecycle gates'
             );
         });
@@ -318,7 +320,7 @@ describe('command-preference-vs-mandatory-gates rule clarity', () => {
 
         it('explicitly exempts mandatory gates from ad-hoc preference', () => {
             assert.ok(
-                content.includes('compile-gate') && content.includes('full-suite-validation') && content.includes('required lifecycle gate'),
+                content.includes('compile-gate') && content.includes('task-test-validation') && content.includes('required lifecycle gate'),
                 'template 00-core.md must state the ad-hoc restraint does not apply to required lifecycle gates'
             );
         });

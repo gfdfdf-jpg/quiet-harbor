@@ -17,6 +17,7 @@ import {
     buildStrictDecompositionDecisionRequirement
 } from '../../../../src/gates/next-step/next-step-strict-decomposition-routing';
 import type { NextStepProfileSummary } from '../../../../src/gates/next-step/next-step';
+import { selectTaskCompositeAction } from '../../../../src/gates/next-step/next-step-composite-action';
 import { normalizeReviewCatalog } from '../../../../src/core/review-catalog';
 import type { ReviewCapabilitiesConfigMap } from '../../../../src/core/review-capabilities';
 import { buildEffectiveReviewSnapshot, type EffectiveReviewSnapshot } from '../../../../src/policy/effective-review-snapshot';
@@ -36,16 +37,26 @@ import {
 } from '../../../../src/gates/split-required/split-required-wip-operations';
 import { captureAndSuspendSplitRequiredWip } from '../../../../src/gates/split-required/split-required-wip-capture';
 import { suspendStrictDecompositionWipIfRequired } from '../../../../src/gates/next-step/next-step-strict-decomposition-wip';
+import { materializeDecompositionChildren } from '../../../../src/gates/task-mode/decomposition-children-materialization';
+import { fileSha256 } from '../../../../src/gates/shared/helpers';
 import {
     buildQualityChecklistArtifact,
     materializeQualityChecklistAnswersTemplate
 } from '../../../../src/gates/quality-checklist';
 import { runQualityChecklistCommand } from '../../../../src/cli/commands/gate-flows/quality-checklist/quality-checklist-flow';
 import { appendTaskEvent } from '../../../../src/gate-runtime/task-events';
+import { splitCommandLine } from '../../../../src/core/command-line';
+import { handleClassifyChange } from '../../../../src/cli/commands/gate-build-handlers';
+import { handleRecordStrictDecompositionDecision } from '../../../../src/cli/commands/gate-task-handlers';
+import { classifyChange } from '../../../../src/gates/preflight/classify-change';
+import { getClassificationConfig } from '../../../../src/gates/preflight/classify-change-config';
+import { runRecordStrictDecompositionDecisionCommand } from '../../../../src/cli/commands/gates';
+import { getCurrentWorkflowConfigFileHashes } from '../../../../src/gates/workflow-config/workflow-config-work';
 import {
     initGitRepo,
     runGitFixtureCommand
 } from '../git-fixtures';
+import { readRulePackStageSha256 } from '../rule-pack/rule-pack-stage-digest';
 
 const TASK_ID = 'T-NEXT-1';
 
@@ -350,7 +361,8 @@ function seedStartedTaskWithFrozenDecompositionPolicy(
     repoRoot: string,
     taskId: string,
     profile: string,
-    enabled: boolean
+    enabled: boolean,
+    taskSummary = 'Seeded next-step task'
 ): TaskProfilePolicySnapshot {
     const profilesConfigPath = path.join(
         repoRoot,
@@ -401,7 +413,7 @@ function seedStartedTaskWithFrozenDecompositionPolicy(
         entryMode: 'EXPLICIT_TASK_EXECUTION',
         requestedDepth: 2,
         effectiveDepth: 2,
-        taskSummary: 'Seeded next-step task',
+        taskSummary,
         startBanner: 'Garda captures my mind',
         provider: 'Codex',
         canonicalSourceOfTruth: 'Codex',
@@ -413,10 +425,17 @@ function seedStartedTaskWithFrozenDecompositionPolicy(
         profileSource: profile === 'custom-review' ? 'user' : 'built_in',
         runtimeActiveProfile: 'balanced',
         runtimeProfileSource: 'built_in',
+        workflowConfigFileHashes: getCurrentWorkflowConfigFileHashes(repoRoot),
         profilePolicySnapshot
     }));
-    writeJson(path.join(reviewsRoot(repoRoot), `${taskId}-handshake.json`), { task_id: taskId, status: 'PASS' });
-    writeJson(path.join(reviewsRoot(repoRoot), `${taskId}-shell-smoke.json`), { task_id: taskId, status: 'PASS' });
+    const handshakePath = path.join(reviewsRoot(repoRoot), `${taskId}-handshake.json`);
+    const smokePath = path.join(reviewsRoot(repoRoot), `${taskId}-shell-smoke.json`);
+    writeJson(handshakePath, {
+        task_id: taskId, event_source: 'handshake-diagnostics', status: 'PASSED', outcome: 'PASS',
+        execution_provider: 'Codex', execution_provider_source: 'explicit_provider',
+        runtime_identity_status: 'resolved', reviewer_subagent_launch_status: 'launchable'
+    });
+    writeJson(smokePath, { task_id: taskId, event_source: 'shell-smoke-preflight', status: 'PASSED', outcome: 'PASS' });
     appendEvent(
         repoRoot,
         taskId,
@@ -425,8 +444,8 @@ function seedStartedTaskWithFrozenDecompositionPolicy(
         buildTaskModeTimelineDetails(taskModePath, profilePolicySnapshot)
     );
     seedRulePack(repoRoot, taskId, 'TASK_ENTRY', taskModePath);
-    appendEvent(repoRoot, taskId, 'HANDSHAKE_DIAGNOSTICS_RECORDED');
-    appendEvent(repoRoot, taskId, 'SHELL_SMOKE_PREFLIGHT_RECORDED');
+    appendEvent(repoRoot, taskId, 'HANDSHAKE_DIAGNOSTICS_RECORDED', 'PASS', { artifact_hash: fileSha256(handshakePath) });
+    appendEvent(repoRoot, taskId, 'SHELL_SMOKE_PREFLIGHT_RECORDED', 'PASS', { artifact_hash: fileSha256(smokePath) });
     return profilePolicySnapshot;
 }
 
@@ -468,6 +487,7 @@ function seedRulePack(repoRoot: string, taskId: string, stage: 'TASK_ENTRY' | 'P
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage,
+        stage_sha256: readRulePackStageSha256(rulePackPath, stage),
         artifact_path: normalizeForTimeline(rulePackPath),
         ...(preflightPath ? { preflight_path: normalizeForTimeline(preflightPath) } : {})
     });
@@ -540,6 +560,7 @@ describe('gates/next-step strict decomposition', () => {
             notes: 'Crosses profile, UI, routing, and audit boundaries.'
         };
         const balancedEnabled = buildStrictDecompositionDecisionRequirement({
+            repoRoot: path.join(os.tmpdir(), 'garda-decomposition-no-repo'),
             taskId: TASK_ID,
             taskEntry,
             taskMode: { task_summary: 'Seeded next-step task' },
@@ -548,6 +569,7 @@ describe('gates/next-step strict decomposition', () => {
             requiredReviewTypes: ['code', 'security']
         });
         const strictDisabled = buildStrictDecompositionDecisionRequirement({
+            repoRoot: path.join(os.tmpdir(), 'garda-decomposition-no-repo'),
             taskId: TASK_ID,
             taskEntry: { ...taskEntry, profile: 'strict' },
             taskMode: { task_summary: 'Seeded next-step task' },
@@ -588,6 +610,12 @@ describe('gates/next-step strict decomposition', () => {
             const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
             assert.equal(result.next_gate, scenario.expectedGate, scenario.profile);
+            if (scenario.enabled) {
+                assert.equal(result.commands.length, 1);
+                assert.deepEqual(selectTaskCompositeAction(result, 'advance', null), {
+                    kind: 'stop', stop: 'agent', reason: "The 'record-strict-decomposition-decision' step is an agent boundary."
+                });
+            }
             assert.equal(result.profile?.task_decomposition_enabled, scenario.enabled, scenario.profile);
             assert.equal(
                 result.profile?.task_decomposition_provenance,
@@ -631,7 +659,7 @@ describe('gates/next-step strict decomposition', () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
         const text = formatNextStepText(result);
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'record-strict-decomposition-decision');
         assert.ok(result.reason.includes('requires a current decomposition decision'));
         assert.ok(result.reason.includes('EVIDENCE_FILE_MISSING'));
@@ -667,6 +695,99 @@ describe('gates/next-step strict decomposition', () => {
         assert.equal(result.commands[0].command.includes('record-strict-decomposition-decision'), false);
     });
 
+    it('offers an executable atomic decision for one source and its declared regression test', async () => {
+        const repoRoot = makeTempRepo();
+        const summary = 'Adjust "value" display; keep $value & spacing';
+        const queuePath = path.join(repoRoot, 'TASK.md');
+        fs.writeFileSync(queuePath, fs.readFileSync(queuePath, 'utf8')
+            .replace('Make next-step output executable in tests', 'Adjust value display'));
+        const profile = seedStartedTaskWithFrozenDecompositionPolicy(repoRoot, TASK_ID, 'balanced', true, summary);
+        initGitRepo(repoRoot);
+        const testPath = 'tests/app.test.ts';
+        const sourcePath = path.join(repoRoot, 'src/app.ts');
+        const sourceEdit = 'export const value = 2;\n';
+        fs.writeFileSync(sourcePath, sourceEdit);
+        fs.mkdirSync(path.join(repoRoot, 'tests'));
+        fs.writeFileSync(path.join(repoRoot, testPath), 'expect(value).toBe(2);\n');
+        runGitFixtureCommand(repoRoot, ['add', '--', testPath]);
+        const files = ['src/app.ts', testPath];
+        const classificationConfig = getClassificationConfig(repoRoot);
+        const snapshot = buildFrozenSplitReviewSnapshot(files, profile);
+        const taskModePath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-task-mode.json`);
+        const preflightPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-preflight.json`);
+        const buildPreflight = () => {
+            const scope = getWorkspaceSnapshot(repoRoot, 'explicit_changed_files', true, files);
+            const classification = classifyChange({
+                normalizedFiles: scope.changed_files, detectionSource: scope.detection_source,
+                changedLinesTotal: scope.changed_lines_total,
+                taskIntent: summary, declaredTestPaths: [testPath], classificationConfig
+            });
+            return {
+                ...classification,
+                task_id: TASK_ID,
+                authorized_files: scope.authorized_files,
+                git_change_classification: scope.git_change_classification,
+                metrics: {
+                    ...classification.metrics,
+                    changed_files_sha256: scope.changed_files_sha256,
+                    scope_content_sha256: scope.scope_content_sha256,
+                    scope_sha256: scope.scope_sha256
+                },
+                required_reviews: snapshot.required_reviews,
+                profile_policy_snapshot: { snapshot_hash: profile.snapshot_hash },
+                review_execution_policy: { mode: profile.review_execution_policy.mode, dependency_graph: snapshot.review_dependency_graph },
+                effective_review_snapshot: snapshot
+            };
+        };
+        const preflight = buildPreflight();
+        const publishPreflight = (payload: typeof preflight) => {
+            writeJson(preflightPath, payload);
+            appendEvent(repoRoot, TASK_ID, 'PREFLIGHT_CLASSIFIED', 'INFO', {
+                output_path: normalizeForTimeline(preflightPath),
+                output_sha256: fileSha256(preflightPath),
+                effective_review_snapshot: snapshot
+            });
+            seedRulePack(repoRoot, TASK_ID, 'POST_PREFLIGHT', taskModePath, preflightPath);
+        };
+        publishPreflight(preflight);
+        const timelinePath = path.join(eventsRoot(repoRoot), `${TASK_ID}.jsonl`);
+        const timeline = fs.readFileSync(timelinePath, 'utf8');
+        const decisionPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-strict-decomposition-decision.json`);
+
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(result.next_gate, 'record-strict-decomposition-decision', formatNextStepText(result));
+        assert.match(result.reason, /Run the candidate to accept it/);
+        assert.match(result.commands[0].command, /--decision "atomic"/);
+        assert.match(formatNextStepText(result), /--decision "atomic"/);
+        assert.doesNotMatch(result.commands[0].command, /[<>]/);
+        assert.equal(fs.readFileSync(timelinePath, 'utf8'), timeline);
+        assert.equal(fs.existsSync(decisionPath), false);
+
+        const expectManualDecision = (payload: typeof preflight) => {
+            publishPreflight(payload);
+            const manual = resolveNextStep({ taskId: TASK_ID, repoRoot });
+            assert.equal(manual.next_gate, 'record-strict-decomposition-decision', formatNextStepText(manual));
+            assert.doesNotMatch(manual.commands[0].command, /--decision "atomic"/);
+        };
+        fs.writeFileSync(sourcePath, sourceEdit + '// More changed lines.\n'.repeat(20));
+        const stale = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.ok(!stale.commands.some(command => command.command.includes('--decision "atomic"')));
+        expectManualDecision(buildPreflight());
+        fs.writeFileSync(sourcePath, sourceEdit);
+        expectManualDecision({ ...preflight, declared_test_paths: [] });
+        expectManualDecision({ ...preflight, triggers: { ...preflight.triggers, api: true } });
+
+        publishPreflight(preflight);
+        const argv = splitCommandLine(result.commands[0].command);
+        assert.equal(argv[argv.indexOf('--task-summary') + 1], summary);
+        argv[argv.indexOf('--repo-root') + 1] = repoRoot;
+        await handleRecordStrictDecompositionDecision(argv.slice(argv.indexOf('record-strict-decomposition-decision') + 1));
+        const decision = JSON.parse(fs.readFileSync(decisionPath, 'utf8'));
+        assert.equal(decision.decision, 'atomic');
+        assert.deepEqual(decision.expected_review_types.sort(), ['code', 'test']);
+        assert.notEqual(resolveNextStep({ taskId: TASK_ID, repoRoot }).next_gate, 'record-strict-decomposition-decision');
+    });
+
     it('routes broad strict multi-domain tasks with localization wording before classify-change', () => {
         const repoRoot = makeTempRepo();
         fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
@@ -682,7 +803,7 @@ describe('gates/next-step strict decomposition', () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
         const text = formatNextStepText(result);
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'record-strict-decomposition-decision');
         assert.ok(result.reason.includes('task_text:broad-domains='));
         assert.ok(result.reason.includes('task_text:broad-enumerated-scope'));
@@ -726,7 +847,7 @@ describe('gates/next-step strict decomposition', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'record-strict-decomposition-decision');
         assert.ok(result.reason.includes('task_text:broad-domains='));
         assert.ok(result.reason.includes('review'));
@@ -748,7 +869,7 @@ describe('gates/next-step strict decomposition', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'record-strict-decomposition-decision');
         assert.ok(result.reason.includes('task_text:broad-domains='));
         assert.ok(result.commands[0].command.includes('gate record-strict-decomposition-decision'));
@@ -810,6 +931,7 @@ describe('gates/next-step strict decomposition', () => {
             ''
         ].join('\n'), 'utf8');
         seedStartedTask(repoRoot, TASK_ID);
+        initGitRepo(repoRoot);
         writeStrictDecompositionDecision(repoRoot, TASK_ID, {
             decision: 'split-required',
             taskSummary: 'Seeded next-step task',
@@ -819,9 +941,12 @@ describe('gates/next-step strict decomposition', () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
         const text = formatNextStepText(result);
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'strict-decomposition-split-routing');
-        assert.equal(result.commands.length, 0);
+        // No child row exists yet, so Garda offers to create them instead of a hand edit.
+        assert.equal(result.commands.length, 1);
+        const materializeCommandSuffix = ` gate materialize-decomposition-children --task-id "${TASK_ID}" --repo-root "."`;
+        assert.ok(result.commands[0].command.endsWith(materializeCommandSuffix), result.commands[0].command);
         assert.ok(result.reason.includes('split-required'));
         assert.ok(result.reason.includes(`${TASK_ID}-1`));
         assert.ok(result.reason.includes('missing linked proposed child tasks'));
@@ -846,6 +971,53 @@ describe('gates/next-step strict decomposition', () => {
         });
         initGitRepo(repoRoot);
         return profileSnapshot;
+    }
+
+    for (const preflight of ['truncated alternate', 'missing'] as const) {
+        it(`classifies and suspends dirty parent WIP before linking children with a ${preflight} preflight`, async () => {
+            const repoRoot = makeTempRepo();
+            seedStartedTaskWithFrozenDecompositionPolicy(repoRoot, TASK_ID, 'balanced', true);
+            initGitRepo(repoRoot);
+            const editedFile = path.join(repoRoot, 'src/app.ts');
+            fs.writeFileSync(editedFile, 'export const value = 2;\n');
+            writeStrictDecompositionDecision(repoRoot, TASK_ID, {
+                decision: 'split-required', taskProfile: 'balanced', schemaVersion: 2
+            });
+            const contractPath = path.join(reviewsRoot(repoRoot), 'contract.json');
+            const decision = JSON.parse(fs.readFileSync(path.join(reviewsRoot(repoRoot),
+                `${TASK_ID}-strict-decomposition-decision.json`), 'utf8'));
+            writeJson(contractPath, decision.work_package_contract);
+            const preflightPath = path.join(reviewsRoot(repoRoot),
+                preflight === 'missing' ? `${TASK_ID}-preflight.json` : `${TASK_ID}-alternate-preflight.json`);
+            if (preflight === 'truncated alternate') fs.writeFileSync(preflightPath, '{"task_id":');
+            const recorded = runRecordStrictDecompositionDecisionCommand({
+                repoRoot, taskId: TASK_ID, decision: 'split-required', taskProfile: 'balanced',
+                taskSummary: decision.task_summary, reason: decision.reason, scopeRisk: decision.scope_risk,
+                expectedReviewTypes: decision.expected_review_types, atomicityConstraints: decision.atomicity_constraints,
+                workPackageContractPath: contractPath, preflightPath
+            });
+            assert.equal(recorded.exitCode, 0, recorded.outputLines.join('\n'));
+
+            const queuePath = path.join(repoRoot, 'TASK.md');
+            const queue = fs.readFileSync(queuePath, 'utf8');
+            const refused = materializeDecompositionChildren({ repoRoot, taskId: TASK_ID, cliPrefix: 'node bin/garda.js' });
+            assert.equal(refused.status, 'BLOCKED', refused.outputLines.join('\n'));
+            assert.equal(fs.readFileSync(queuePath, 'utf8'), queue);
+            const refresh = resolveNextStep({ taskId: TASK_ID, repoRoot });
+            assert.equal(refresh.next_gate, 'classify-change', formatNextStepText(refresh));
+            assert.equal(refresh.title, 'Refresh the parent preflight before strict WIP suspension.');
+            const argv = splitCommandLine(refresh.commands[0].command);
+            const gateArgs = argv.slice(argv.indexOf('classify-change') + 1);
+            gateArgs[gateArgs.indexOf('--repo-root') + 1] = repoRoot;
+            await handleClassifyChange(gateArgs);
+            assert.deepEqual(JSON.parse(fs.readFileSync(preflightPath, 'utf8')).changed_files, ['src/app.ts']);
+
+            const next = resolveNextStep({ taskId: TASK_ID, repoRoot });
+            assert.equal(next.next_gate, 'strict-decomposition-split-routing', formatNextStepText(next));
+            assert.deepEqual(listSplitRequiredWip({ repoRoot, taskId: TASK_ID }).manifests[0]?.tracked_files, ['src/app.ts']);
+            assert.equal(runGitFixtureCommand(repoRoot, ['status', '--short', '--', 'src/app.ts']).stdout.trim(), '');
+            assert.equal(materializeDecompositionChildren({ repoRoot, taskId: TASK_ID, cliPrefix: 'node bin/garda.js' }).status, 'MATERIALIZED');
+        });
     }
 
     it('routes suspended parent with newly linked children before stale preflight refresh', () => {
@@ -887,7 +1059,7 @@ describe('gates/next-step strict decomposition', () => {
         fs.writeFileSync(queuePath, childlessQueue);
         try {
             const captureRoute = resolveNextStep({ taskId: TASK_ID, repoRoot });
-            assert.equal(captureRoute.status, 'BLOCKED', captureRoute.reason);
+            assert.equal(captureRoute.status, 'READY', captureRoute.reason);
             assert.equal(captureRoute.next_gate, 'strict-decomposition-split-routing');
             assert.equal(listSplitRequiredWip({ repoRoot, taskId: TASK_ID }).status, 'FOUND');
         } finally {
@@ -1033,7 +1205,7 @@ describe('gates/next-step strict decomposition', () => {
         return { ...fixture, acceptedHead, scaffolds };
     }
 
-    it('retains two completed native quality triplets after real child/import commits without original-HEAD recapture', () => {
+    it('keeps completed child checklists when later commits moved HEAD past the suspended parent work', () => {
         const fixture = seedCompletedQualityScaffolds();
         const { repoRoot, preflightPath, acceptedHead, packageBytes, scaffolds } = fixture;
         const directCapture = captureAndSuspendSplitRequiredWip({
@@ -1055,7 +1227,7 @@ describe('gates/next-step strict decomposition', () => {
         assert.equal(runGitFixtureCommand(repoRoot, ['status', '--porcelain=v1', '--', 'src']).stdout.trim(), '');
     });
 
-    it('retains consumed native warning inputs without creating a new gate PASS or changing saved WIP', () => {
+    it('keeps completed child checklists with warnings without changing the suspended parent work', () => {
         const fixture = seedCompletedQualityScaffolds(false, true, true);
         const result = suspendStrictDecompositionWipIfRequired({ repoRoot: fixture.repoRoot, taskId: TASK_ID });
         assert.equal(result.status, 'NOT_REQUIRED', result.violations.join('\n'));
@@ -1068,7 +1240,7 @@ describe('gates/next-step strict decomposition', () => {
         for (const saved of fixture.packageBytes) assert.deepEqual(fs.readFileSync(saved.filePath), saved.bytes);
     });
 
-    it('retains native-normalized raw PASS and WARN inputs after real HEAD advances but guards meaningful edits', () => {
+    it('keeps completed child checklists whose answers were normalized, but blocks a later edit of them', () => {
         for (const warning of [false, true]) {
             const fixture = seedCompletedQualityScaffolds(false, true, warning, true);
             const { repoRoot, packageBytes, scaffolds, preflightPath, childPath } = fixture;
@@ -1123,7 +1295,7 @@ describe('gates/next-step strict decomposition', () => {
         }
     });
 
-    it('rejects changed, unknown, active and unauthenticated quality inputs under the original-HEAD WIP guard', () => {
+    it('blocks child checklists that are changed, unknown, active or unauthenticated after HEAD moved', () => {
         const kinds = ['answer-edit', 'question-edit', 'binding-edit', 'missing-timeline', 'reopened-task',
             'duplicate-task', 'unknown-tmp', 'visible-source', 'declared-input', 'unknown-answer-field',
             'forged-artifact', 'corrupt-timeline', 'reentry-after-done', 'missing-questions',
@@ -1282,7 +1454,7 @@ describe('gates/next-step strict decomposition', () => {
         for (const saved of fixture.packageBytes) assert.deepEqual(fs.readFileSync(saved.filePath), saved.bytes);
     });
 
-    it('rejects original-HEAD recapture and routes a suspended balanced parent after a real child commit without changing saved WIP', () => {
+    it('does not capture the parent work again after a child commit and routes to the next child', () => {
         const fixture = seedSuspendedParentAfterChildCommit();
         const { repoRoot, preflightPath, manifestPath, packageBytes, base, childCommit } = fixture;
         const preflightBytes = fs.readFileSync(preflightPath);
@@ -1310,7 +1482,7 @@ describe('gates/next-step strict decomposition', () => {
         assert.equal(runGitFixtureCommand(repoRoot, ['rev-parse', 'HEAD']).stdout.trim(), childCommit);
     });
 
-    it('rejects original-HEAD recapture for present staged, unstaged, visible or ignored implementation WIP', () => {
+    it('blocks a second capture after a child commit while implementation changes are present', () => {
         const kinds = ['staged', 'unstaged', 'visible-untracked', 'ignored-task-tmp', 'ignored-allowed-input'];
         const actualStates: Array<{ kind: string; status: string }> = [];
         for (const kind of kinds) {
@@ -1335,7 +1507,7 @@ describe('gates/next-step strict decomposition', () => {
         assert.deepEqual(actualStates, kinds.map(kind => ({ kind, status: 'BLOCKED' })));
     });
 
-    it('rejects false recapture of native-retained ignored evidence after a real child commit', () => {
+    it('does not capture retained Garda evidence as parent work after a child commit', () => {
         const evidencePaths = [
             `garda-agent-orchestrator/runtime/reviews/${TASK_ID}-legacy-evidence.json`,
             `garda-agent-orchestrator/runtime/task-events/${TASK_ID}-legacy-evidence.json`,
@@ -1359,7 +1531,7 @@ describe('gates/next-step strict decomposition', () => {
         assert.deepEqual(actualStates, evidencePaths.map(filePath => ({ path: filePath, status: 'DECOMPOSED', nextGate: 'child-task' })));
     });
 
-    it('rejects missing or foreign preflight identity and unavailable Git inventory instead of claiming no capture is required', () => {
+    it('blocks when the preflight names no or another task or Git is unavailable', () => {
         const kinds = ['missing-task-id', 'foreign-task-id', 'invalid-preflight', 'unavailable-git'];
         const actualStates: Array<{ kind: string; status: string }> = [];
         for (const kind of kinds) {
@@ -1409,17 +1581,105 @@ describe('gates/next-step strict decomposition', () => {
         assert.equal(runGitFixtureCommand(repoRoot, ['status', '--short', '--', 'src/app.ts']).stdout.trim(), '');
     });
 
+    it('recaptures parent edits made after the suspended capture before any child row is linked', () => {
+        const repoRoot = makeTempRepo();
+        const profileSnapshot = seedVersion2BalancedSplit(repoRoot);
+        const queuePath = path.join(repoRoot, 'TASK.md');
+        fs.writeFileSync(queuePath, fs.readFileSync(queuePath, 'utf8').split('\n')
+            .filter(line => !line.startsWith(`| ${TASK_ID}-1 |`) && !line.startsWith(`| ${TASK_ID}-2 |`))
+            .map(line => line.startsWith(`| ${TASK_ID} |`) ? line.replace(/Child tasks:[^|]*/u, 'Awaiting child work packages. ') : line)
+            .join('\n'));
+        appendTaskEvent(path.join(repoRoot, 'garda-agent-orchestrator'), TASK_ID, 'STRICT_DECOMPOSITION_DECISION_RECORDED', 'INFO',
+            'Strict decomposition decision recorded.', { decision: 'split-required',
+                artifact_sha256: fileSha256(path.join(reviewsRoot(repoRoot), `${TASK_ID}-strict-decomposition-decision.json`)) });
+        fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const value = 2;\n', 'utf8');
+        const preflightPath = writeFrozenPreflightScope(repoRoot, TASK_ID, ['src/app.ts'], profileSnapshot);
+        seedRulePack(repoRoot, TASK_ID, 'POST_PREFLIGHT', path.join(reviewsRoot(repoRoot), `${TASK_ID}-task-mode.json`), preflightPath);
+        assert.equal(resolveNextStep({ taskId: TASK_ID, repoRoot }).next_gate, 'strict-decomposition-split-routing');
+        assert.equal(listSplitRequiredWip({ repoRoot, taskId: TASK_ID }).manifests.length, 1);
+        // The parent is edited again after its suspension; the matching manifest must not hide it.
+        fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const value = 3;\n', 'utf8');
+        const queue = fs.readFileSync(queuePath, 'utf8');
+        const refused = materializeDecompositionChildren({ repoRoot, taskId: TASK_ID, cliPrefix: 'node bin/garda.js' });
+        assert.equal(refused.status, 'BLOCKED');
+        assert.match(refused.outputLines.join('\n'), /implementation WIP is not suspended yet.*Run next-step/u);
+        assert.equal(fs.readFileSync(queuePath, 'utf8'), queue);
+        const recaptured = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(recaptured.next_gate, 'strict-decomposition-split-routing', formatNextStepText(recaptured));
+        assert.ok(recaptured.commands.some(entry => entry.command.includes('materialize-decomposition-children')));
+        // The guarded recapture keeps the first capture and suspends the new edit as a second one.
+        assert.equal(listSplitRequiredWip({ repoRoot, taskId: TASK_ID }).manifests.length, 2);
+        assert.equal(runGitFixtureCommand(repoRoot, ['status', '--porcelain=v1', '--', 'src']).stdout.trim(), '');
+        assert.equal(materializeDecompositionChildren({ repoRoot, taskId: TASK_ID, cliPrefix: 'node bin/garda.js' }).status, 'MATERIALIZED');
+    });
+
+    it('does not generate quality-checklist inputs for a split parent before its late WIP capture', () => {
+        const repoRoot = makeTempRepo();
+        const configPath = path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'config', 'workflow-config.json');
+        const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+        config.optional_quality_checks.enabled = true;
+        writeJson(configPath, config);
+        const profileSnapshot = seedVersion2BalancedSplit(repoRoot);
+        const queuePath = path.join(repoRoot, 'TASK.md');
+        fs.writeFileSync(queuePath, fs.readFileSync(queuePath, 'utf8').split('\n')
+            .filter(line => !line.startsWith(`| ${TASK_ID}-1 |`) && !line.startsWith(`| ${TASK_ID}-2 |`))
+            .map(line => line.startsWith(`| ${TASK_ID} |`) ? line.replace(/Child tasks:[^|]*/u, 'Awaiting child work packages. ') : line)
+            .join('\n'));
+        fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const value = 2;\n', 'utf8');
+        const preflightPath = writeFrozenPreflightScope(repoRoot, TASK_ID, ['src/app.ts'], profileSnapshot);
+        seedRulePack(repoRoot, TASK_ID, 'POST_PREFLIGHT',
+            path.join(reviewsRoot(repoRoot), `${TASK_ID}-task-mode.json`), preflightPath);
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(result.next_gate, 'strict-decomposition-split-routing', formatNextStepText(result));
+        assert.ok(result.commands.some(entry => entry.command.includes('materialize-decomposition-children')), formatNextStepText(result));
+        const wip = listSplitRequiredWip({ repoRoot, taskId: TASK_ID });
+        assert.equal(wip.status, 'FOUND');
+        // Checklist inputs generated for the split parent would be captured with its WIP and later rejected as changed.
+        const captured = [...wip.manifests[0].tracked_files, ...wip.manifests[0].untracked_files];
+        assert.ok(!captured.some(filePath => filePath.includes('quality-checklist')), JSON.stringify(captured));
+        const tmpRoot = path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'tmp');
+        assert.ok(!fs.existsSync(tmpRoot) || !fs.readdirSync(tmpRoot).some(name => name.includes('quality-checklist')));
+    });
+
     it('blocks version-2 child profile drift without transitioning the balanced parent', () => {
         const repoRoot = makeTempRepo();
         seedVersion2BalancedSplit(repoRoot, 'fast');
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'strict-decomposition-split-routing');
         assert.ok(result.reason.includes('child tasks without balanced profile'));
         assert.equal(result.commands.length, 0);
         assert.equal(fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8').includes('DECOMPOSED'), false);
         assert.equal(fs.readFileSync(path.join(eventsRoot(repoRoot), `${TASK_ID}.jsonl`), 'utf8').includes('STRICT_DECOMPOSITION_SPLIT_ROUTED'), false);
+    });
+
+    it('discards parent review caches only after decomposition and keeps child copies', () => {
+        const repoRoot = makeTempRepo();
+        seedVersion2BalancedSplit(repoRoot);
+        const children = [TASK_ID + '-1', TASK_ID + '-2'];
+        const caches = ['.review-context-cache', '.reviewer-input-cache', '.reviewer-output-cache']
+            .map(name => path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'tmp', name));
+        for (const cache of caches) for (const id of [TASK_ID, ...children]) {
+            fs.mkdirSync(path.join(cache, id), { recursive: true });
+            fs.writeFileSync(path.join(cache, id, 'a'.repeat(64)), 'input');
+        }
+        const result = syncTaskQueueStatusFromStrictDecompositionToDecomposed(repoRoot, TASK_ID, children, 'balanced');
+        assert.equal(result.outcome, 'updated');
+        for (const cache of caches) {
+            assert.equal(fs.existsSync(path.join(cache, TASK_ID)), false);
+            fs.mkdirSync(path.join(cache, TASK_ID));
+            fs.writeFileSync(path.join(cache, TASK_ID, 'a'.repeat(64)), 'pending');
+        }
+        const mismatch = syncTaskQueueStatusFromStrictDecompositionToDecomposed(repoRoot, TASK_ID, children.slice(1), 'balanced');
+        assert.equal(mismatch.outcome, 'write_failed');
+        for (const cache of caches) assert.equal(fs.existsSync(path.join(cache, TASK_ID)), true);
+        const retry = syncTaskQueueStatusFromStrictDecompositionToDecomposed(repoRoot, TASK_ID, children, 'balanced');
+        assert.equal(retry.outcome, 'already_synced');
+        for (const cache of caches) {
+            assert.equal(fs.existsSync(path.join(cache, TASK_ID)), false);
+            for (const child of children) assert.equal(fs.existsSync(path.join(cache, child)), true);
+        }
     });
 
     it('rejects balanced child profile drift under the native queue transition lock', () => {
@@ -1510,7 +1770,7 @@ describe('gates/next-step strict decomposition', () => {
         writePreflightScope(repoRoot, TASK_ID, ['src/app.ts', 'src/adapter.ts', 'src/contract.ts']);
 
         const suspended = resolveNextStep({ taskId: TASK_ID, repoRoot });
-        assert.equal(suspended.status, 'BLOCKED');
+        assert.equal(suspended.status, 'READY');
         assert.equal(suspended.next_gate, 'strict-decomposition-split-routing');
         assert.equal(runGitFixtureCommand(repoRoot, ['status', '--short', '--', 'src/app.ts']).stdout.trim(), '');
 
@@ -1668,7 +1928,7 @@ describe('gates/next-step strict decomposition', () => {
                 assert.deepEqual(wip.manifests, []);
                 if (parentStatus === 'BLOCKED') {
                     // Preserving child bytes must not relax the independent parent status-transition guard.
-                    assert.equal(result.status, 'BLOCKED');
+                    assert.equal(result.status, 'READY');
                     assert.equal(result.next_gate, 'strict-decomposition-split-routing');
                     assert.match(result.reason, /Expected previous status TODO or IN_PROGRESS or IN_REVIEW; found BLOCKED/u);
                     assert.deepEqual(result.commands, []);
@@ -1736,7 +1996,7 @@ describe('gates/next-step strict decomposition', () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
         const taskMd = fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8');
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'strict-decomposition-split-routing');
         assert.ok(result.reason.includes('child tasks without strict profile'));
         assert.ok(taskMd.includes(`| ${TASK_ID} | TODO |`));
@@ -1767,7 +2027,7 @@ describe('gates/next-step strict decomposition', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'strict-decomposition-split-routing');
         assert.ok(result.reason.includes('terminal child tasks cannot establish a new split'));
         assert.ok(result.reason.includes('placeholder child tasks are not meaningful work packages'));
@@ -1798,7 +2058,7 @@ describe('gates/next-step strict decomposition', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'strict-decomposition-split-routing');
         assert.ok(result.reason.includes('linked child tasks not declared in the decision artifact'));
         assert.ok(result.reason.includes(`${TASK_ID}-extra`));

@@ -78,6 +78,15 @@ function classifyDomainFile(
     return 'implementation';
 }
 
+/** A document that is itself the subject of review must keep its live binding. */
+export function supportingDocuments(repoRoot: string, snapshot: DomainScopeFingerprints | null): string[] {
+    const domains = snapshot?.domains;
+    if (!domains?.docs.changed_files.length || !domains.docs.scope_sha256
+        || ![domains.implementation, domains.config, domains.test].some(d => d.changed_files.length && d.scope_sha256)) return [];
+    const config = getClassificationConfig(repoRoot);
+    return domains.docs.changed_files.filter(file => classifyDomainFile(file, config) === 'docs');
+}
+
 function buildScopeFingerprintEntry(
     repoRoot: string,
     detectionSource: string,
@@ -298,6 +307,27 @@ export function reviewContextLaneScopeMatchesCurrentPreflight(
         contextDomainScopeFingerprints,
         currentDomainScopeFingerprints
     ]);
+}
+
+/** The content of every changed file that is not a test, documents and settings included; null when none was recorded. */
+export function getNonTestScopeContentSha256(fingerprints: unknown): string | null {
+    const nonTestDomains = DOMAIN_SCOPE_NAMES.filter((domain) => domain !== 'test');
+    const normalized = normalizeDomainScopeFingerprints(fingerprints);
+    if (!normalized || nonTestDomains.some((domain) => !normalized.domains[domain].scope_content_sha256)) {
+        return null;
+    }
+    return getCombinedDomainScopeFingerprint(normalized, nonTestDomains)?.scope_content_sha256 ?? null;
+}
+
+/** Whether a reused review receipt shows that task files changed after the review it reuses. Closeout files do not count. */
+export function taskFilesChangedSinceReusedReview(receipt: Record<string, unknown>): boolean {
+    const reviewed = normalizeDomainScopeFingerprints(receipt.reused_from_domain_scope_fingerprints);
+    const current = normalizeDomainScopeFingerprints(receipt.domain_scope_fingerprints);
+    if (receipt.reused_existing_review !== true || !reviewed || !current) return false;
+    return DOMAIN_SCOPE_NAMES.some((domain) => {
+        const [before, after] = [reviewed.domains[domain].scope_content_sha256, current.domains[domain].scope_content_sha256];
+        return domain !== 'closeout' && !!before && !!after && before !== after;
+    });
 }
 
 export function getCombinedDomainScopeFingerprint(

@@ -16,7 +16,7 @@ import {
 
 type Example = Record<string, unknown>;
 
-const SKILL_ROOT = path.join(getRepoRoot(), 'template', 'skill-packs', 'quality-architecture', 'skills', 'api-contract-review');
+const SKILL_ROOT = path.join(getRepoRoot(), 'template', 'skills', 'api-contract-review');
 const instructions = fs.readFileSync(path.join(SKILL_ROOT, 'SKILL.md'), 'utf8');
 
 function readExamples(heading: string): Example[] {
@@ -127,7 +127,7 @@ test('API reviewer materializes directional guidance compatible with its generat
     const materializedInstructions = fs.readFileSync(path.join(skillRoot, 'SKILL.md'), 'utf8');
     const checklist = fs.readFileSync(path.join(skillRoot, 'references', 'checklist.md'), 'utf8');
     assert.match(materializedInstructions, /sole instruction and output-format authority/u);
-    assert.match(materializedInstructions, /only permitted write is the exact `ReviewOutputPath`/u);
+    assert.match(materializedInstructions, /Garda alone writes the report to `ReviewOutputPath`/u);
     assert.match(materializedInstructions, /every coverage-ledger obligation/u);
     assert.match(materializedInstructions, /reserved F-000/u);
     assert.match(materializedInstructions, /advisory/u);

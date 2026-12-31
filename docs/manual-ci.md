@@ -15,7 +15,7 @@ The dispatch contract uses these inputs as data through step environment variabl
 | `MANUAL_AUTHORIZATION` | `I authorize this selected run` |
 | `MANUAL_JOB` | One supported job, or explicit `all` for validation workflows |
 | `MANUAL_OS` | `ubuntu-latest`, `windows-latest`, `macos-latest`, or explicit `all` |
-| `MANUAL_RUNTIME` | Supported Node version (`22.13.0` or `24`), or explicit `all` |
+| `MANUAL_RUNTIME` | Supported Node version (`24` or `26`), or explicit `all` |
 
 Only `workflow_dispatch` is accepted. Missing authorization, foreign repository or
 SHA, shell-like values, unsupported choices and prototype property names fail closed.
@@ -23,12 +23,13 @@ The SHA binds selection to the workflow run commit; it cannot redirect checkout 
 another commit. Callers must use this SHA for checkout and retain independent evidence
 of the jobs and steps that actually ran.
 
-The CI profile retains Linux static/test jobs, Linux/Windows release validation and
-Linux/Windows/macOS smoke. Selecting one job and unsupported OS fails. Selecting
-`all` jobs with one OS includes only compatible jobs on that OS. Security, secret,
-SBOM and publication profiles use Linux and Node 24; standalone smoke supports both
-Node versions and all three operating systems. `all` always means the profile's
-bounded supported set, never self-hosted or larger billed runners.
+The CI profile retains Linux static/test jobs, Linux/Windows release validation,
+Linux/Windows/macOS smoke and Linux/Windows real-toolchain walks (`real-toolchains`).
+Selecting one job and unsupported OS fails. Selecting `all` jobs with one OS
+includes only compatible jobs on that OS. Security, secret, SBOM and publication
+profiles use Linux and Node 24; standalone smoke supports both Node versions and
+all three operating systems. `all` always means the profile's bounded supported
+set, never self-hosted or larger billed runners.
 
 Publication has explicit `validate` and `stage-publish` operations. Validation does
 not select publication; staging also selects its validation prerequisite. Selection
@@ -47,10 +48,10 @@ jobs require its success and their explicit selection.
 `security_run_id` must identify a completed manual Security run for this exact
 commit that executed both required scans. Validation packs and smokes one candidate,
 then verifies its bytes and records candidate-bound Security evidence before upload.
-Staging downloads only that run's artifact, verifies the expected name/digest and
-live Security proof again, and checks publication history immediately before npm
-staging. A later staging dispatch validates its own candidate; it cannot consume
-an earlier validate-only artifact as authorization. Both operations share a
+Staging downloads only that run's artifact and verifies the expected name,
+digest and live Security proof again before npm staging. A later staging dispatch
+validates its own candidate. An earlier validate-only artifact cannot authorize
+staging. Both operations share a
 same-tag concurrency group with cancellation disabled.
 
 The CLI appends one `selection=<JSON>` record to the runner-provided `GITHUB_OUTPUT`.
@@ -64,7 +65,11 @@ validated by the workflow/evidence children. This document grants no CI executio
 For CI, supply `repository`, `commit`, `authorization`, `job`, `os` and `runtime`.
 The first three have no defaults. The choice defaults select only Linux static checks
 on Node 24. Choose `all` for each of the last three inputs to request the complete
-22-job suite. `release` names the existing `validate-release` job. Every job checks out
+26-job suite (27 job identities with authorization). `release` names the existing
+`validate-release` job. `job=real-toolchains` selects the Real Toolchains job: eleven
+minimal real projects (.NET, Go, Gradle, Maven, Maven reactor, Gradle multi-project, Vitest, PHPUnit, pytest,
+RSpec, Rust) are walked through the navigator on Ubuntu and Windows with real compilers and test
+runners. It is part of the complete suite. Every job checks out
 the run's exact `github.sha`; the supplied commit cannot choose a different checkout.
 Authorization runs on a fixed hosted Linux runner with pinned Node setup and read-only
 repository permission. Each dispatch keeps its own concurrency group.
@@ -85,48 +90,29 @@ for earlier attempts whose successful jobs or unexpanded skipped records are ret
 Known literal matrix-name records with no executed steps may be retained only from an
 earlier attempt, with authenticated identity and timestamps, after every row of that
 family executes successfully in a later attempt. These records add no coverage. It requires the latest result
-for all 23 job identities, including authorization, and actual execution in the current
+for all 27 job identities, including authorization, and actual execution in the current
 attempt. Duplicate, foreign, stale, failed or replayed evidence is rejected; a skipped
 latest row or a matrix family without later complete execution is also rejected.
 A rerun cannot expand a partial selection into release coverage; a different selection
 requires a separately authorized dispatch. This validation does not launch a rerun.
 
-Publish candidate validation uses this same authenticated complete-suite adapter.
-Its read-only discovery selects the latest manual CI run ID for the exact SHA without
-filtering for success. `node scripts/release-candidate.cjs verify-ci <ci-run-id>
-<commit-sha> <owner/repo>` then fetches the current run, paginated full job history
-and retained attempts itself. A saved run summary, older green fallback or local
-fixture cannot authorize publication. Discovery and verification share step-level
+Publish candidate validation is commit-scoped instead. Its read-only discovery selects
+the latest manual CI run ID for the exact SHA as an anchor. `node scripts/release-candidate.cjs
+verify-ci <ci-run-id> <commit-sha> <owner/repo>` then lists every manual CI run on that
+commit and reads the full job history of each run in small pages, retrying transient
+GitHub errors. Every required job counts once it has one fresh successful execution with
+all required steps, in any run and any attempt. Rerun only what failed, or dispatch a
+narrow selection such as `job=smoke`, `os=macos-latest`, `runtime=24`; earlier
+successes on the same commit still count. The macOS smoke rows run but do not gate
+publication, because hosted macOS arm64 capacity can leave them unstarted. A saved run summary or local fixture cannot
+authorize publication. Discovery and verification share step-level
 `GH_TOKEN`; token bytes are never written into candidate evidence. Complete CI
 proof is required for either Publish operation; validate-only is not a cheaper
 substitute for candidate release validation.
 
-The Publish workflow invokes `node scripts/release-publish-history-evidence.cjs
-validate` at `Check publication history before validation` and `stage-publish`
-at `Check publication history before staging`. The read-only guard uses the current
-manual tag runner's repository, full SHA, tag, run ID and attempt from GitHub
-environment data. It obtains authenticated GET evidence itself rather than
-accepting a saved summary, verifies the reviewed complete workflow/selector source
-and live tag target, and rechecks current identity before returning.
-
-Retries are limited to three total attempts across every same-tag run ID; a new
-dispatch cannot reset that budget. Evidence must remain within 24-hour freshness.
-Successful
-authorization may be retained within a run, but every contributing attempt and its
-complete job history must be authenticated. Known validation-only failure with
-unexecuted, skipped staging may retry; any earlier executed/failed/cancelled or
-uncertain stage history refuses restaging. The current staging check additionally
-requires successful validation and a queued npm step that has never started.
-Current validation also permits its own strictly unstarted queued stage job;
-queued stage history from an earlier run or attempt is rejected.
-See [publication history guard](release-readiness.md#publication-history-guard)
-for checkpoint names, freshness, source binding and serialization constraints.
-This read-only guard executes no workflow, rerun, artifact upload or publication.
-
 Current source-contract and synthetic-provider tests do not establish hosted
-Actions execution, pending/skipped dependent-job metadata, Environment/OIDC grants,
-npm staging or registry outcomes. Missing stage records and uncertain timestamps
-fail closed; obtain separately authorized hosted evidence before operational use.
+Actions execution, Environment/OIDC grants, npm staging or registry outcomes.
+Obtain separately authorized hosted evidence before operational use.
 Historical automatic-run proof is source-qualified history, not current acceptance.
 
 Security accepts the same six dispatch inputs. Its default selects only `npm-audit`
@@ -185,7 +171,7 @@ Manual Smoke remains at `.github/workflows/smoke-schedule.yml` with selector pro
 inputs with defaults `smoke`, `ubuntu-latest` and `24`. Authorization uses a fixed
 Linux/Node 24 job; only the selected OS/runtime runs pack and lifecycle validation.
 Explicit `all` OS and runtime choices request the six Linux/Windows/macOS and
-Node 22.13.0/24 combinations. Choosing `all` for job, OS and runtime also records
+Node 24/26 combinations. Choosing `all` for job, OS and runtime also records
 complete-matrix intent; that intent is never successful platform or release proof.
 
 Both authorization and smoke check out the run's exact SHA without persisted Git

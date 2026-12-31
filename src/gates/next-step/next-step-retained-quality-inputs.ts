@@ -31,7 +31,7 @@ const TEMPLATE_FIELDS = new Set<string>([
     ...TEMPLATE_METADATA_FIELDS
 ]);
 const ANSWER_FIELDS = new Set(['rule_id', 'status', 'answer', 'evidence_files', 'actions_taken',
-    'actions_required', 'trust_boundary_matrix']);
+    'actions_required', 'trust_boundary_matrix', 'taken_over_from']);
 
 function inputVersion(stat: fs.BigIntStats): string {
     return [stat.dev, stat.ino, stat.mode, stat.nlink, stat.size, stat.mtimeNs, stat.ctimeNs,
@@ -179,9 +179,12 @@ function verifyCompletedTriplet(repoRoot: string, taskId: string, relativePaths:
         || events.quality.status !== artifact.status || events.quality.outcome !== artifact.outcome
         || events.quality.preflight_sha256 !== artifact.preflight_sha256
         || events.quality.checklist_id !== artifact.checklist_id) return null;
+    // Answers carried over a refresh of file roles were given for the preflight and policy the record names.
+    const answeredFor = isPlainRecord(artifact.carried_from) ? { ...artifact, preflight_sha256: artifact.carried_from.preflight_sha256,
+        effective_policy_sha256: artifact.carried_from.effective_policy_sha256 } as Record<string, unknown> : artifact;
     if (TEMPLATE_METADATA_FIELDS.some(key => !isDeepStrictEqual(template[key], binding[key]))
         || ['preflight_path', 'preflight_sha256', 'workflow_config_path', 'workflow_config_sha256',
-            'effective_policy_sha256'].some(key => !isDeepStrictEqual(binding[key], artifact[key]))
+            'effective_policy_sha256'].some(key => !isDeepStrictEqual(binding[key], answeredFor[key]))
         || !isDeepStrictEqual(events.binding.active_rule_ids, binding.active_rule_ids)
         || !Array.isArray(artifact.rules) || !Array.isArray(artifact.answers)) return null;
     const rules = artifact.rules;

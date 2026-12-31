@@ -4,6 +4,9 @@ import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
+import { appendTaskEvent } from '../../../../../../src/gate-runtime/task-events';
+import { runCompletionGate } from '../../../../../../src/gates/completion';
+import { writeProtectedControlPlaneManifest } from '../../../../../../src/gates/shared/helpers';
 import { EXIT_GATE_FAILURE } from '../../../../../../src/cli/exit-codes';
 import { runClassifyChangeCommand } from '../../../../../../src/cli/commands/gates';
 import {
@@ -102,6 +105,52 @@ function nextStep(repoRoot: string): Decision {
     return JSON.parse(next.output) as Decision;
 }
 
+test('a stale protected snapshot after review routes coherent restart before and after a refused handshake', () => {
+    const repoRoot = fixture();
+    try {
+        runShellSmokeForTask(repoRoot, TASK_ID);
+        fs.appendFileSync(path.join(repoRoot, 'src/app.ts'), '\nexport const changed = true;\n');
+        const preflight = path.join(getReviewsRoot(repoRoot), `${TASK_ID}-preflight.json`);
+        const taskIntent = 'Keep the classified application scope';
+        runClassifyChangeCommand({ repoRoot, taskId: TASK_ID, taskIntent,
+            changedFiles: ['src/app.ts'], outputPath: preflight, emitMetrics: false });
+        const originalPreflight = fs.readFileSync(preflight);
+        const bundle = path.join(repoRoot, 'garda-agent-orchestrator');
+        appendTaskEvent(bundle, TASK_ID, 'REVIEW_PHASE_STARTED', 'INFO', 'Review started.', { review_type: 'code' });
+        fs.appendFileSync(path.join(repoRoot, '.git/info/exclude'), '/garda-agent-orchestrator/dist/\n');
+        fs.mkdirSync(path.join(bundle, 'dist'), { recursive: true });
+        fs.writeFileSync(path.join(bundle, 'dist/updated.js'), 'module.exports = 2;\n');
+        writeProtectedControlPlaneManifest(repoRoot);
+        assert.equal(loadTaskEntryRulePack(repoRoot, TASK_ID).exitCode, 0);
+        appendTaskEvent(bundle, TASK_ID, 'REVIEW_GATE_PASSED', 'PASS', 'Required reviews passed.', {});
+        const completion = runCompletionGate({ repoRoot, taskId: TASK_ID, preflightPath: preflight });
+        assert.match(completion.violations.join('\n'), /preflight protected snapshot digest changed/u);
+        appendTaskEvent(bundle, TASK_ID, 'COMPLETION_GATE_FAILED', 'FAIL', 'Completion failed.', {
+            preflight_path: preflight, violations: completion.violations
+        });
+
+        const before = nextStep(repoRoot);
+        const refused = runCli(repoRoot, ['handshake-diagnostics', '--can-launch-subagents', 'yes', '--task-id', TASK_ID]);
+        assert.equal(refused.code, EXIT_GATE_FAILURE, refused.output);
+        assert.match(refused.output, /already has valid SHELL_SMOKE_PREFLIGHT_RECORDED evidence/u);
+        const after = nextStep(repoRoot);
+        for (const route of [before, after]) {
+            assert.equal(route.next_gate, 'restart-coherent-cycle', route.reason);
+            assert.equal(route.commands.length, 1);
+            const command = route.commands[0].command;
+            assert.match(command, /gate restart-coherent-cycle/u);
+            assert.ok(command.includes(`--task-intent '${taskIntent}'`), command);
+            assert.deepEqual([...command.matchAll(/--changed-file '([^']+)'/gu)].map(match => match[1]), ['src/app.ts']);
+            assert.doesNotMatch(command, /--operator-confirmed|--orchestrator-work/u);
+        }
+        assert.deepEqual(fs.readFileSync(preflight), originalPreflight);
+
+        // TASK_ENTRY after the review gate really does supersede the earlier diagnostics.
+        assert.equal(loadTaskEntryRulePack(repoRoot, TASK_ID).exitCode, 0);
+        assert.equal(nextStep(repoRoot).next_gate, 'handshake-diagnostics');
+    } finally { fs.rmSync(repoRoot, { recursive: true, force: true }); }
+});
+
 function damageHandshake(handshake: string, content: string | null): void {
     if (content === null) fs.rmSync(handshake);
     else fs.writeFileSync(handshake, content);
@@ -134,7 +183,7 @@ test('lost startup and corrupt preflight rebuild startup evidence before classif
         // Nothing is repaired silently: the corrupt preflight stays until classify-change replaces it.
         assert.equal(fs.readFileSync(preflight, 'utf8'), '{broken');
         assert.ok(fs.existsSync(snapshot));
-        const rerun = runCli(repoRoot, ['handshake-diagnostics', '--task-id', TASK_ID]);
+        const rerun = runCli(repoRoot, ['handshake-diagnostics', '--can-launch-subagents', 'yes', '--task-id', TASK_ID]);
         assert.equal(rerun.code, 0, rerun.output);
         assert.equal(nextStep(repoRoot).next_gate, 'shell-smoke-preflight');
         runShellSmokeForTask(repoRoot, TASK_ID);
@@ -142,7 +191,7 @@ test('lost startup and corrupt preflight rebuild startup evidence before classif
     } finally { fs.rmSync(repoRoot, { recursive: true, force: true }); }
 });
 
-// Operator decision 2026-11-04: lost or corrupt startup evidence binds no review. Before preflight Garda repeats the
+// Lost or corrupt startup evidence binds no review. Before preflight Garda repeats the
 // startup checks through the real gates (new evidence, new authenticated events) instead of asking for task-reset.
 test('real CLI rebuilds lost or corrupt handshake evidence before preflight through the startup gates', { timeout: 300_000 }, () => {
     for (const smokeFirst of [false, true]) {
@@ -164,7 +213,7 @@ test('real CLI rebuilds lost or corrupt handshake evidence before preflight thro
                         /Handshake diagnostics evidence (?:is invalid JSON|is not a JSON object|missing)/u, label);
                 }
                 const recovery = nextStep(repoRoot);
-                assert.equal(recovery.status, 'BLOCKED', label);
+                assert.equal(recovery.status, 'READY', label);
                 assert.equal(recovery.next_gate, 'handshake-diagnostics', `${label}: ${recovery.reason}`);
                 assert.doesNotMatch(recovery.reason, /task-reset/u, label);
                 assert.equal(recovery.commands.length, 1, label);
@@ -179,7 +228,7 @@ test('real CLI rebuilds lost or corrupt handshake evidence before preflight thro
                     assert.doesNotMatch(classify.output, /task-reset/u, label);
                 }
 
-                const rerun = runCli(repoRoot, ['handshake-diagnostics', '--task-id', TASK_ID]);
+                const rerun = runCli(repoRoot, ['handshake-diagnostics', '--can-launch-subagents', 'yes', '--task-id', TASK_ID]);
                 assert.equal(rerun.code, 0, `${label}: ${rerun.output}`);
                 assert.notEqual(fs.readFileSync(handshake, 'utf8'), content, label);
                 assert.equal(nextStep(repoRoot).next_gate, 'shell-smoke-preflight', label);
@@ -206,7 +255,7 @@ test('real CLI keeps the operator handoff when the task timeline cannot prove th
         lines[index] = lines[index].replace('Handshake diagnostics passed', 'Handshake diagnostics passed (edited)');
         fs.writeFileSync(timeline, lines.join('\n'));
         const decision = nextStep(repoRoot);
-        assert.equal(decision.status, 'BLOCKED');
+        assert.equal(decision.status, 'WAITING_FOR_OPERATOR');
         // Edited authenticated history stops every append, so the integrity handoff comes before the startup route.
         assert.equal(decision.next_gate, 'task-reset', decision.reason);
         assert.match(decision.reason, /Authenticated task history changed[\s\S]*restore the authentic timeline[\s\S]*reset the task/iu);
@@ -262,7 +311,7 @@ test('real CLI hands an unparseable task timeline line to the operator with an e
         fs.appendFileSync(timeline, '{torn\n');
         const line = intact.split('\n').filter(Boolean).length + 1;
         const decision = nextStep(repoRoot);
-        assert.equal(decision.status, 'BLOCKED');
+        assert.equal(decision.status, 'WAITING_FOR_OPERATOR');
         assert.equal(decision.next_gate, 'task-reset', decision.reason);
         assert.ok(decision.reason.includes(`has 1 unparseable line(s): ${line}.`), decision.reason);
         assert.match(decision.reason, /remove exactly these lines[\s\S]*every passed review is kept/u);

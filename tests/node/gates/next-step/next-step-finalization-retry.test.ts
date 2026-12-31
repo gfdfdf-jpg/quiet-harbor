@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as path from 'node:path';
+import { ConcurrentReviewPublicationError } from '../../../../src/gate-runtime/review/concurrent-review-publication-error';
 import { resolveNextStep } from './next-step-test-support';
 import { isValidatedCompletionFinalizationFailure, isRetryableCompletionFinalizationError } from '../../../../src/gates/completion/completion-finalization-retry';
 import {
@@ -55,6 +56,13 @@ describe('gates/next-step finalization retry', () => {
         }), false);
         assert.equal(isValidatedCompletionFinalizationFailure({ ...base, event_type: 'COMPLETION_GATE_PASSED' }), false);
         assert.equal(isValidatedCompletionFinalizationFailure(null), false);
+    });
+
+    it('revalidates completion after concurrent publication, never on a matching message alone', () => {
+        const invalidated = new ConcurrentReviewPublicationError();
+        assert.equal(isRetryableCompletionFinalizationError(invalidated), true);
+        assert.equal(isRetryableCompletionFinalizationError(new Error('append', { cause: invalidated })), true);
+        assert.equal(isRetryableCompletionFinalizationError(new Error(invalidated.message)), false);
     });
 
     it('marks only native environment failures retryable, including wrapped append errors', () => {

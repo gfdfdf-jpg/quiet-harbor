@@ -10,6 +10,9 @@ import {
     EXIT_GATE_FAILURE} from '../../../../../../src/cli/exit-codes';
 import {
     runRequiredReviewsCheckCommand} from '../../../../../../src/cli/commands/gates';
+import {
+    handleRequiredReviewsCheck
+} from '../../../../../../src/cli/commands/gate-review-handlers/support/simple-handlers';
 import { runBuildReviewContextCommand } from '../../../../../../src/cli/commands/gate-build-handlers';
 import { buildReviewContext } from '../../../../../../src/gates/review-context/build-review-context';
 import { getWorkspaceSnapshot } from '../../../../../../src/gates/compile/compile-gate';
@@ -913,39 +916,8 @@ describeRequiredReviewsSafetyPart('artifact-policy', 'gates command required rev
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
 
-    it('fails required reviews gate when skip-review tries to bypass mandatory authorship attestation', async () => {
-        const repoRoot = createTempRepo();
-        const taskId = 'T-903-skip-authorship-attestation';
-        seedTaskQueue(repoRoot, taskId);
-        seedInitAnswers(repoRoot);
-        const preflightPath = writePreflight(repoRoot, taskId);
-        const outputFiltersPath = writeBudgetOutputFilters(repoRoot);
-        prepareCurrentReviewPhase(repoRoot, taskId, preflightPath);
-
-        writeCleanReviewArtifact(repoRoot, taskId, 'code', 'REVIEW PASSED');
-
-        const result = runRequiredReviewsCheckCommand({
-            repoRoot,
-            taskId,
-            preflightPath,
-            codeReviewVerdict: 'REVIEW PASSED',
-            skipReviews: 'code',
-            skipReason: 'Tiny code change override requested by regression test.',
-            reviewAuthorshipAttestationJson: '{"code":true}',
-            outputFiltersPath,
-            emitMetrics: false
-        });
-
-        const evidencePath = path.join(getReviewsRoot(repoRoot), `${taskId}-review-gate.json`);
-        const evidence = JSON.parse(fs.readFileSync(evidencePath, 'utf8'));
-        assert.equal(result.exitCode, EXIT_GATE_FAILURE);
-        assert.equal(result.outputLines[0], 'REVIEW_GATE_FAILED');
-        assert.equal(evidence.review_authorship_attestation.status, 'FAILED');
-        assert.deepEqual(evidence.review_authorship_attestation.required_review_types, ['code']);
-        assert.deepEqual(evidence.review_authorship_attestation.skipped_review_types, ['code']);
-        assert.ok(result.outputLines.some((line) => line.includes('Review authorship attestation cannot be skipped for required review types: code')));
-
-        fs.rmSync(repoRoot, { recursive: true, force: true });
+    it('refuses the unknown option --skip-reviews on required-reviews-check', async () => {
+        await assert.rejects(handleRequiredReviewsCheck(['--skip-reviews', 'code']), /Unknown option[^\n]*--skip-reviews/u);
     });
 
     it('fails required reviews gate when a preflight-defaulted required review artifact is missing', async () => {

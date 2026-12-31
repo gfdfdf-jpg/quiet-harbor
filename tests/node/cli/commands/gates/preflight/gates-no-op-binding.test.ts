@@ -1,3 +1,5 @@
+import { seedInitAnswers } from '../../gate-test-seed-helpers';
+import { seedCompletedAgentInitialization } from '../../gate-test-repo-bootstrap';
 import { selectConfiguredTaskTests, runFullSuiteValidationWithSelection as runFullSuiteValidationCommand } from '../../../../task-test-selection-fixtures';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -47,21 +49,22 @@ function resolveSourceCliPath(): string {
 
 function createFixture(requiredValidation = false, expectedRed = false) {
     const repoRoot = makeTempRepo();
+    seedInitAnswers(repoRoot);
+    seedCompletedAgentInitialization(repoRoot);
     if (expectedRed) {
         const taskPath = path.join(repoRoot, 'TASK.md');
         fs.writeFileSync(taskPath, fs.readFileSync(taskPath, 'utf8').replace('Test queue entry.',
             `Test-first: expected-red.${requiredValidation ? ' Required reviews: code.' : ''}`));
     }
+    const workflowPath = path.join(repoRoot, 'garda-agent-orchestrator/live/config/workflow-config.json');
+    const workflow = JSON.parse(fs.readFileSync(workflowPath, 'utf8'));
+    workflow.compile_gate.command = 'node --check bin/garda.js';
     if (requiredValidation) {
         const taskPath = path.join(repoRoot, 'TASK.md');
         fs.writeFileSync(taskPath, fs.readFileSync(taskPath, 'utf8').replace('Test queue entry.', 'Required reviews: code.'));
-        const workflowPath = path.join(repoRoot, 'garda-agent-orchestrator/live/config/workflow-config.json');
-        const workflow = JSON.parse(fs.readFileSync(workflowPath, 'utf8'));
-        workflow.compile_gate.command = 'node --check bin/garda.js';
         workflow.full_suite_validation.enabled = true;
         workflow.full_suite_validation.placement = 'after_compile_before_reviews';
         workflow.full_suite_validation.command = 'node --test validation.test.cjs';
-        fs.writeFileSync(workflowPath, `${JSON.stringify(workflow, null, 2)}\n`);
         fs.writeFileSync(path.join(repoRoot, 'validation.test.cjs'), [
             "const { test } = require('node:test');",
             "const assert = require('node:assert/strict');",
@@ -70,6 +73,7 @@ function createFixture(requiredValidation = false, expectedRed = false) {
             ''
         ].join('\n'));
     }
+    fs.writeFileSync(workflowPath, `${JSON.stringify(workflow, null, 2)}\n`);
     fs.writeFileSync(path.join(repoRoot, 'AGENTS.md'), '# Codex fixture\n');
     fs.mkdirSync(path.join(repoRoot, '.agents/workflows'), { recursive: true });
     fs.writeFileSync(path.join(repoRoot, '.agents/workflows/start-task.md'), '# Start task fixture\n');
@@ -90,7 +94,7 @@ function createFixture(requiredValidation = false, expectedRed = false) {
             repoRoot, taskId: TASK_ID, stage: 'TASK_ENTRY', loadedRuleFiles: RULE_FILES, emitMetrics: false
         });
         assert.equal(rules.exitCode, 0, rules.outputLines.join('\n'));
-        const handshake = runHandshakeDiagnosticsCommand({ repoRoot, taskId: TASK_ID, emitMetrics: false });
+        const handshake = runHandshakeDiagnosticsCommand({ canLaunchSubagents: 'yes', repoRoot, taskId: TASK_ID, emitMetrics: false });
         assert.equal(handshake.exitCode, 0, handshake.outputLines.join('\n'));
         const smoke = runShellSmokePreflightCommand({ repoRoot, taskId: TASK_ID, emitMetrics: false });
         assert.equal(smoke.exitCode, 0, smoke.outputLines.join('\n'));
@@ -329,6 +333,23 @@ describe('record-no-op current preflight admission', () => {
         fixture.editPreflight((value) => { delete value.task_id; });
         const before = fixture.publicationState();
         assert.throws(() => fixture.record(fixture.preflightPath), /task|preflight/iu);
+        assert.deepEqual(fixture.publicationState(), before);
+    });
+
+    it('points to the navigator once when the POST_PREFLIGHT load is missing', () => {
+        const fixture = createFixture();
+        const lines = fs.readFileSync(fixture.timelinePath, 'utf8').trimEnd().split('\n');
+        const classified = lines.map(line => JSON.parse(line).event_type).lastIndexOf('PREFLIGHT_CLASSIFIED');
+        assert.ok(classified >= 0);
+        fs.writeFileSync(fixture.timelinePath, lines.slice(0, classified + 1).join('\n') + '\n');
+        const before = fixture.publicationState();
+        assert.throws(() => fixture.record(), (error: Error) => {
+            assert.match(error.message, /Cannot record no-op: .*missing POST_PREFLIGHT RULE_PACK_LOADED evidence/u);
+            assert.ok(error.message.endsWith(`Run node bin/garda.js next-step "${TASK_ID}" --repo-root ".".`));
+            assert.equal(error.message.match(/\snext-step\s/gu)?.length, 1);
+            assert.doesNotMatch(error.message, /\sgate\s+[\w-]+/u);
+            return true;
+        });
         assert.deepEqual(fixture.publicationState(), before);
     });
 

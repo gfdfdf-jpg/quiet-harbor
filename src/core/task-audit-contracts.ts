@@ -4,6 +4,8 @@
  * Gate-owned audit result types are intentionally richer and remain assignable to
  * these contracts without making gate-runtime depend on the gates layer.
  */
+import type { TaskTestEvidenceFormatSummary } from './task-test-evidence-format';
+
 export interface EvidenceArtifactContract {
     kind: string;
     path: string;
@@ -68,6 +70,7 @@ export interface TaskAuditSummaryContract {
         workflow?: {
             mandatory_full_suite_enabled: boolean;
             visible_summary_line: string;
+            task_test_evidence?: TaskTestEvidenceFormatSummary | null;
         } | null;
     };
 }

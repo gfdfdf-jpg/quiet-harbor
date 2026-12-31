@@ -87,10 +87,14 @@ function authenticated(record: ProtectedTaskContinuation, ctx: ContinuationConte
         && timingSafeEqual(signature(unsigned, secret), Buffer.from(hmac_sha256, 'hex'));
 }
 
+export const PROTECTED_TASK_CONTINUATION_END_TYPES: readonly string[] = Object.freeze([
+    'TASK_DONE', 'TASK_RESET', 'TASK_DISCARDED', 'STATUS_CHANGED'
+]);
+
 export function endsProtectedTaskContinuation(eventType: string, details: unknown): boolean {
-    return ['TASK_DONE', 'TASK_RESET', 'TASK_DISCARDED'].includes(eventType)
-        || (eventType === 'STATUS_CHANGED' && isPlainRecord(details)
-            && !['IN_PROGRESS', 'IN_REVIEW'].includes(String(details.new_status)));
+    return PROTECTED_TASK_CONTINUATION_END_TYPES.includes(eventType)
+        && (eventType !== 'STATUS_CHANGED' || (isPlainRecord(details)
+            && !['IN_PROGRESS', 'IN_REVIEW'].includes(String(details.new_status))));
 }
 
 export function revokeProtectedTaskContinuationForEvent(
@@ -137,17 +141,29 @@ function configHash(hashes: Record<string, string | null>): string {
     return digest(JSON.stringify(Object.entries(hashes).sort(([a], [b]) => a.localeCompare(b))));
 }
 
+function readSignedContinuation(ctx: ContinuationContext, taskId: string): ProtectedTaskContinuation | null {
+    const bytes = readTransactionBytes(ctx.gitRoot, path.join(ctx.storage, `${taskId}.json`), 32768);
+    const secret = key(ctx, taskId);
+    if (!bytes || !secret) return null;
+    let record: ProtectedTaskContinuation;
+    try { record = JSON.parse(bytes.toString()); } catch { return null; }
+    if (!record || typeof record !== 'object' || !authenticated(record, ctx, secret) || record.task_id !== taskId) return null;
+    return record;
+}
+
+export function hasUnrevokedTaskContinuation(repoRoot: string, taskId: string): boolean {
+    assertValidTaskId(taskId);
+    if (!fs.lstatSync(path.join(repoRoot, '.git'), { throwIfNoEntry: false })) return false;
+    return readSignedContinuation(context(repoRoot), taskId) !== null;
+}
+
 export function resolveProtectedTaskContinuation(input: {
     repoRoot: string; taskId: string; artifactPath: string; currentConfigHashes: Record<string, string | null>;
 }): ProtectedTaskContinuation | null {
     assertValidTaskId(input.taskId);
     const ctx = context(input.repoRoot);
-    const bytes = readTransactionBytes(ctx.gitRoot, path.join(ctx.storage, `${input.taskId}.json`), 32768);
-    const secret = key(ctx, input.taskId);
-    if (!bytes || !secret) return null;
-    let record: ProtectedTaskContinuation;
-    try { record = JSON.parse(bytes.toString()); } catch { return null; }
-    if (!record || typeof record !== 'object' || !authenticated(record, ctx, secret) || record.task_id !== input.taskId) return null;
+    const record = readSignedContinuation(ctx, input.taskId);
+    if (!record) return null;
     const artifact = readTransactionBytes(ctx.root, path.resolve(input.artifactPath), 1024 * 1024);
     if (!artifact || record.artifact_sha256 !== digest(artifact)
         || record.entry_sha256 !== currentEntryHash(ctx.root, input.taskId)

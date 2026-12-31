@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -44,21 +45,16 @@ function setupDeployedWorkspace(repoRoot: string) {
     const bundle = path.join(tmpDir, 'garda-agent-orchestrator');
     fs.mkdirSync(bundle, { recursive: true });
 
-    // Copy VERSION
     fs.copyFileSync(path.join(repoRoot, 'VERSION'), path.join(bundle, 'VERSION'));
 
-    // Copy template
     const templateSrc = path.join(repoRoot, 'template');
     copyDirRecursive(templateSrc, path.join(bundle, 'template'));
 
-    // Create live dir
     fs.mkdirSync(path.join(bundle, 'live', 'config'), { recursive: true });
     fs.mkdirSync(path.join(bundle, 'live', 'docs', 'agent-rules'), { recursive: true });
 
-    // Create runtime dir
     fs.mkdirSync(path.join(bundle, 'runtime'), { recursive: true });
 
-    // Write init-answers.json
     const answers = {
         AssistantLanguage: 'English',
         AssistantBrevity: 'concise',
@@ -70,15 +66,13 @@ function setupDeployedWorkspace(repoRoot: string) {
     };
     fs.writeFileSync(path.join(bundle, 'runtime', 'init-answers.json'), JSON.stringify(answers, null, 2));
 
-    // Create managed entrypoint files
     const managedContent = `${MANAGED_START}\n# Garda Agent Orchestrator Rule Index\n## Rule Routing\nSome content\n${MANAGED_END}\n`;
     fs.writeFileSync(path.join(tmpDir, 'CLAUDE.md'), managedContent);
     fs.writeFileSync(path.join(tmpDir, 'TASK.md'), managedContent);
 
-    // Create .git dir
+    execFileSync('git', ['init', '-q', tmpDir]);
     fs.mkdirSync(path.join(tmpDir, '.git', 'hooks'), { recursive: true });
 
-    // Create .gitignore with managed block
     const gitignoreContent = 'node_modules/\n# garda-agent-orchestrator managed ignores\ngarda-agent-orchestrator/\nAGENTS.md\n';
     fs.writeFileSync(path.join(tmpDir, '.gitignore'), gitignoreContent);
 
@@ -109,6 +103,30 @@ describe('parseBooleanAnswer', () => {
 
 describe('runUninstall', () => {
     const repoRoot = findRepoRoot();
+
+    it('removes only Garda text from user-owned AGENTS.md and CLAUDE.md', () => {
+        const { projectRoot, bundleRoot } = setupDeployedWorkspace(repoRoot);
+        try {
+            const agentsText = '# Team instructions for Codex\n\nKeep this file.\n';
+            const claudeText = '# My Claude notes\n\nKeep this note.\n';
+            fs.writeFileSync(path.join(projectRoot, 'AGENTS.md'),
+                `${MANAGED_START}\n# Garda Agent Orchestrator Rule Index\n## Rule Routing\n${MANAGED_END}\n\n${agentsText}`);
+            fs.writeFileSync(path.join(projectRoot, 'CLAUDE.md'), `@AGENTS.md\n${claudeText}`);
+            const result = runUninstall({
+                targetRoot: projectRoot,
+                bundleRoot,
+                noPrompt: true,
+                keepPrimaryEntrypoint: 'no',
+                keepTaskFile: 'no',
+                keepRuntimeArtifacts: 'no'
+            });
+            assert.equal(result.result, 'SUCCESS');
+            assert.equal(fs.readFileSync(path.join(projectRoot, 'AGENTS.md'), 'utf8'), agentsText);
+            assert.equal(fs.readFileSync(path.join(projectRoot, 'CLAUDE.md'), 'utf8'), claudeText);
+        } finally {
+            removePathRecursive(projectRoot);
+        }
+    });
 
     it('backs up TASK.md before explicit removal to prevent missing recovery evidence', () => {
         const { projectRoot, bundleRoot } = setupDeployedWorkspace(repoRoot);
@@ -324,6 +342,28 @@ describe('runUninstall', () => {
         }
     });
 
+    it('keeps both the canonical AGENTS.md and the CLAUDE.md import when the primary entrypoint is kept', () => {
+        const { projectRoot, bundleRoot } = setupDeployedWorkspace(repoRoot);
+        try {
+            fs.writeFileSync(path.join(projectRoot, 'AGENTS.md'),
+                `${MANAGED_START}\n# Garda Agent Orchestrator Rule Index\n## Rule Routing\n${MANAGED_END}\n`);
+            fs.writeFileSync(path.join(projectRoot, 'CLAUDE.md'), '@AGENTS.md\n');
+            const result = runUninstall({
+                targetRoot: projectRoot,
+                bundleRoot,
+                noPrompt: true,
+                keepPrimaryEntrypoint: 'yes',
+                keepTaskFile: 'no',
+                keepRuntimeArtifacts: 'no'
+            });
+            assert.equal(result.keepPrimaryEntrypoint, true);
+            assert.match(fs.readFileSync(path.join(projectRoot, 'AGENTS.md'), 'utf8'), /## Rule Routing/u);
+            assert.equal(fs.readFileSync(path.join(projectRoot, 'CLAUDE.md'), 'utf8'), '@AGENTS.md\n');
+        } finally {
+            removePathRecursive(projectRoot);
+        }
+    });
+
     it('preserves TASK.md when requested', () => {
         const { projectRoot, bundleRoot } = setupDeployedWorkspace(repoRoot);
         try {
@@ -411,7 +451,6 @@ describe('runUninstall', () => {
             });
 
             assert.equal(result.result, 'DRY_RUN');
-            // Files should still exist after dry run
             assert.ok(fs.existsSync(path.join(projectRoot, 'garda-agent-orchestrator')));
             assert.ok(fs.existsSync(path.join(projectRoot, 'CLAUDE.md')));
         } finally {
@@ -675,7 +714,6 @@ describe('runUninstall', () => {
     it('strips managed blocks from qwen settings', () => {
         const { projectRoot, bundleRoot } = setupDeployedWorkspace(repoRoot);
         try {
-            // Create qwen settings with managed entries
             fs.mkdirSync(path.join(projectRoot, '.qwen'), { recursive: true });
             fs.writeFileSync(
                 path.join(projectRoot, '.qwen', 'settings.json'),
@@ -707,7 +745,7 @@ describe('runUninstall', () => {
         }
     });
 
-    it('strips managed entries from claude local settings', () => {
+    it('strips current and legacy managed entries from Claude local settings', () => {
         const { projectRoot, bundleRoot } = setupDeployedWorkspace(repoRoot);
         try {
             fs.mkdirSync(path.join(projectRoot, '.claude'), { recursive: true });
@@ -717,6 +755,7 @@ describe('runUninstall', () => {
                     permissions: {
                         allow: [
                             'Bash(node garda-agent-orchestrator/bin/garda.js *:*)',
+                            'Bash(git diff *)',
                             'user-custom-permission'
                         ]
                     }
@@ -736,8 +775,7 @@ describe('runUninstall', () => {
             if (fs.existsSync(path.join(projectRoot, '.claude', 'settings.local.json'))) {
                 const settings = JSON.parse(fs.readFileSync(path.join(projectRoot, '.claude', 'settings.local.json'), 'utf8'));
                 const allowEntries = settings.permissions && settings.permissions.allow ? settings.permissions.allow : [];
-                assert.ok(allowEntries.includes('user-custom-permission'));
-                assert.ok(!allowEntries.some((e: string) => e.includes('garda-agent-orchestrator')));
+                assert.deepEqual(allowEntries, ['user-custom-permission']);
             }
         } finally {
             removePathRecursive(projectRoot);
@@ -747,7 +785,6 @@ describe('runUninstall', () => {
     it('preserves runtime artifacts when requested', () => {
         const { projectRoot, bundleRoot } = setupDeployedWorkspace(repoRoot);
         try {
-            // Ensure runtime has content
             fs.writeFileSync(path.join(bundleRoot, 'runtime', 'test-artifact.txt'), 'data');
 
             const result = runUninstall({
@@ -772,7 +809,6 @@ describe('runUninstall', () => {
     it('preserves project-memory alongside runtime artifacts when keepRuntimeArtifacts is yes', () => {
         const { projectRoot, bundleRoot } = setupDeployedWorkspace(repoRoot);
         try {
-            // Ensure project-memory has user content
             const pmDir = path.join(bundleRoot, 'live', 'docs', 'project-memory');
             fs.mkdirSync(pmDir, { recursive: true });
             fs.writeFileSync(path.join(pmDir, 'decisions.md'), '# Decision Log\nKeep this.');
@@ -1056,9 +1092,7 @@ describe('runUninstall', () => {
                 fs.readFileSync(path.join(projectRoot, '.gitignore'), 'utf8'),
                 gitignoreContentBefore
             );
-            // Sentinel should be cleaned up after successful rollback
             assert.ok(!fs.existsSync(path.join(projectRoot, '.uninstall-in-progress')));
-            // Journal directory should be cleaned up
             assert.ok(!fs.existsSync(path.join(projectRoot, 'garda-agent-orchestrator-uninstall-journal')));
             // Bundle should still exist (failure happened before bundle removal)
             assert.ok(fs.existsSync(bundleRoot));
@@ -1237,7 +1271,7 @@ describe('runUninstall', () => {
         // Should include entrypoint files
         assert.ok(items.some((i) => i === 'CLAUDE.md' || i === 'AGENTS.md'));
         // Should include provider agent files
-        assert.ok(items.some((i) => i.includes('.github/agents/orchestrator.md')));
+        assert.ok(items.includes('.windsurf/agents/orchestrator.md'));
         // Should include skill bridge files
         assert.ok(items.some((i) => i.includes('.github/agents/reviewer.md')));
         // Should include shared start-task router

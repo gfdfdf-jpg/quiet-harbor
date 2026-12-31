@@ -55,13 +55,90 @@ describe('gates/task-audit-summary', () => {
             assert.equal(result.final_closeout.commit_question, '');
             assert.ok(!result.final_report_contract.required_order.some(item => /question|confirm/i.test(item)));
             assert.deepEqual(buildFinalReportOrder(result), [
-                'short agent-authored summary of what changed',
                 'verbatim Garda final user report',
+                'short agent-authored summary of what changed',
+                'git add -- "src/feature.ts"',
                 result.final_report_contract.commit_command_suggestion
             ]);
         });
 
-        it('infers a conventional-style commit suggestion from task metadata and changed scope', () => {
+        it('names the exact task-file staging step and the checkout CLI before the local commit command', () => {
+            const source = path.join(tmpDir, 'src', 'feature.ts');
+            fs.mkdirSync(path.dirname(source), { recursive: true });
+            fs.writeFileSync(source, 'export const feature = 1;\n');
+            fs.writeFileSync(path.join(tmpDir, 'README.md'), 'readme\n');
+            fs.mkdirSync(path.join(tmpDir, 'bin'), { recursive: true });
+            fs.writeFileSync(path.join(tmpDir, 'bin', 'garda.js'), '#!/usr/bin/env node\n');
+            initGitRepo(tmpDir);
+            fs.writeFileSync(source, 'export const feature = 2;\n');
+            // An unrelated user edit and runtime output are never part of the task's staging step.
+            fs.writeFileSync(path.join(tmpDir, 'README.md'), 'readme edited by the operator\n');
+            fs.writeFileSync(path.join(reviewsDir, `${TASK_ID}-note.json`), '{}\n');
+            handleSet({ targetRoot: tmpDir, localCommitEnabled: 'true', json: true,
+                operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString() });
+            writePreflight(reviewsDir, TASK_ID, { changed_files: ['src/feature.ts'],
+                metrics: { changed_lines_total: 2 }, required_reviews: {} });
+            const result = buildTaskAuditSummary({ taskId: TASK_ID, repoRoot: tmpDir, eventsRoot: eventsDir, reviewsRoot: reviewsDir });
+
+            assert.match(result.final_report_contract.commit_command_suggestion,
+                /^node bin\/garda\.js gate human-commit --task-id "T-AUDIT-1"/u);
+            assert.deepEqual(buildFinalReportOrder(result), [
+                'verbatim Garda final user report',
+                'short agent-authored summary of what changed',
+                'git add -- "src/feature.ts"',
+                result.final_report_contract.commit_command_suggestion
+            ]);
+        });
+
+        it('stages the exact audited scope including documents accepted after preflight', () => {
+            const tracked = ['CHANGELOG.md', 'README.md', 'src/feature.ts', 'storefront/README.md'];
+            for (const file of tracked) {
+                fs.mkdirSync(path.dirname(path.join(tmpDir, file)), { recursive: true });
+                fs.writeFileSync(path.join(tmpDir, file), 'before\n');
+            }
+            initGitRepo(tmpDir);
+            // README.md was already edited before the task and no gate accepted it.
+            for (const file of tracked) fs.writeFileSync(path.join(tmpDir, file), 'after\n');
+            writePreflight(reviewsDir, TASK_ID, { changed_files: ['src/feature.ts'],
+                metrics: { changed_lines_total: 2 }, required_reviews: {},
+                triggers: { dirty_workspace_task_owned_files: ['src/feature.ts'],
+                    dirty_workspace_untouched_baseline_files: ['README.md'] } });
+            fs.writeFileSync(path.join(reviewsDir, `${TASK_ID}-doc-impact.json`), JSON.stringify({
+                task_id: TASK_ID, status: 'PASSED', outcome: 'PASS', decision: 'DOCS_UPDATED', behavior_changed: true,
+                changelog_updated: true, docs_updated: ['CHANGELOG.md', 'storefront/README.md'] }));
+            const result = buildTaskAuditSummary({ taskId: TASK_ID, repoRoot: tmpDir, eventsRoot: eventsDir, reviewsRoot: reviewsDir });
+            const accepted = [...result.changed_files].sort((left, right) => left.localeCompare(right));
+            assert.deepEqual(accepted, ['CHANGELOG.md', 'src/feature.ts', 'storefront/README.md']);
+            for (const order of [result.final_report_contract.required_order, buildFinalReportOrder(result)]) {
+                assert.equal(order.find(item => item.startsWith('git add ')),
+                    `git add -- ${accepted.map(file => `"${file}"`).join(' ')}`);
+            }
+        });
+
+        it('names ignored explicit task files instead of suggesting a partial commit', () => {
+            initGitRepo(tmpDir);
+            fs.appendFileSync(path.join(tmpDir, '.gitignore'), 'bin/\n');
+            fs.mkdirSync(path.join(tmpDir, 'src/bin'), { recursive: true });
+            const source = 'src/bin/main.txt';
+            fs.writeFileSync(path.join(tmpDir, source), 'entry\n');
+            fs.writeFileSync(path.join(tmpDir, 'src/bin/unrelated.txt'), 'local\n');
+            fs.writeFileSync(path.join(tmpDir, 'src/lib.txt'), 'lib\n');
+            for (const files of [[source], [source, 'src/lib.txt']]) {
+                writePreflight(reviewsDir, TASK_ID, { detection_source: 'explicit_changed_files',
+                    changed_files: files, metrics: { changed_lines_total: 2 }, required_reviews: {} });
+                const result = buildTaskAuditSummary({ taskId: TASK_ID, repoRoot: tmpDir, eventsRoot: eventsDir, reviewsRoot: reviewsDir });
+                const order = buildFinalReportOrder(result).join('\n');
+                assert.match(order, /Git ignores audited task files: .*src\/bin\/main.txt/u);
+                assert.doesNotMatch(order, /git add|human-commit|unrelated\.txt/u);
+            }
+            execFileSync('git', ['add', '-f', '--', source], { cwd: tmpDir });
+            const refreshed = buildTaskAuditSummary({ taskId: TASK_ID, repoRoot: tmpDir, eventsRoot: eventsDir, reviewsRoot: reviewsDir });
+            const order = buildFinalReportOrder(refreshed).join('\n');
+            assert.match(order, /git add -- "src\/bin\/main.txt" "src\/lib.txt"/u);
+            assert.doesNotMatch(order, /Git ignores|unrelated\.txt/u);
+        });
+
+        it('suggests the scope of the changed files and asks for the actual change instead of using the task title', () => {
             const now = new Date().toISOString();
             fs.writeFileSync(path.join(tmpDir, 'TASK.md'), [
                 '# TASK.md',
@@ -95,122 +172,13 @@ describe('gates/task-audit-summary', () => {
             });
 
             assert.equal(result.final_report_contract.commit_command_template, 'node garda-agent-orchestrator/bin/garda.js gate human-commit --task-id "T-AUDIT-1" --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp of the answer>" --message "<type>(<scope>): <summary>"');
-            assert.equal(result.final_report_contract.commit_command_suggestion, 'node garda-agent-orchestrator/bin/garda.js gate human-commit --task-id "T-AUDIT-1" --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp of the answer>" --message "fix(orchestration): conventional commit suggestion"');
+            assert.equal(result.final_report_contract.commit_command_suggestion, 'node garda-agent-orchestrator/bin/garda.js gate human-commit --task-id "T-AUDIT-1" --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp of the answer>" --message "<type>(orchestration): <describe the actual change in plain words, without task numbers>"');
             assert.deepEqual(result.final_report_contract.required_order, [
-                'short agent-authored summary of what changed',
                 'verbatim Garda final user report',
+                'short agent-authored summary of what changed',
+                'git add -- "src/gates/task-audit-summary.ts" "template/docs/agent-rules/80-task-workflow.md"',
                 'Do you want me to commit now? (yes/no)'
             ]);
-        });
-
-        it('uses a materialized grouped review follow-up title instead of repeating the parent area subject', () => {
-            const now = new Date().toISOString();
-            const fingerprint = 'a'.repeat(64);
-            fs.writeFileSync(path.join(tmpDir, 'TASK.md'), [
-                '# TASK.md',
-                '',
-                '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |',
-                '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
-                `| T-AUDIT-1 | 🟩 DONE | P2 | architecture/next-step-transition-table | Address grouped deferred review findings and residual risks | codex | 2026-09-20 | balanced | Child of \`T-028\`. review_follow_up_group_fingerprint=${fingerprint}. |`
-            ].join('\n'), 'utf8');
-            writeEvent(eventsDir, TASK_ID, {
-                timestamp_utc: now,
-                task_id: TASK_ID,
-                event_type: 'COMPLETION_GATE_PASSED',
-                outcome: 'PASS',
-                actor: 'gate',
-                message: 'Completion gate passed.'
-            });
-            writePreflight(reviewsDir, TASK_ID, {
-                changed_files: ['src/gates/next-step/next-step.ts'],
-                metrics: { changed_lines_total: 12 },
-                required_reviews: {}
-            });
-
-            const result = buildTaskAuditSummary({
-                taskId: TASK_ID,
-                repoRoot: tmpDir,
-                eventsRoot: eventsDir,
-                reviewsRoot: reviewsDir
-            });
-
-            assert.equal(
-                result.final_report_contract.commit_command_suggestion,
-                'node garda-agent-orchestrator/bin/garda.js gate human-commit --task-id "T-AUDIT-1" --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp of the answer>" --message "fix(orchestration): address grouped deferred review findings and residual risks"'
-            );
-        });
-
-        it('uses a materialized per-finding review follow-up title instead of repeating the parent area subject', () => {
-            const now = new Date().toISOString();
-            const fingerprint = 'b'.repeat(64);
-            fs.writeFileSync(path.join(tmpDir, 'TASK.md'), [
-                '# TASK.md',
-                '',
-                '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |',
-                '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
-                `| T-AUDIT-1 | 🟩 DONE | P2 | architecture/next-step-transition-table | Address deferred review finding F-001 | codex | 2026-09-20 | balanced | Child of \`T-028\`. review_follow_up_fingerprint=${fingerprint}. |`
-            ].join('\n'), 'utf8');
-            writeEvent(eventsDir, TASK_ID, {
-                timestamp_utc: now,
-                task_id: TASK_ID,
-                event_type: 'COMPLETION_GATE_PASSED',
-                outcome: 'PASS',
-                actor: 'gate',
-                message: 'Completion gate passed.'
-            });
-            writePreflight(reviewsDir, TASK_ID, {
-                changed_files: ['src/gates/next-step/next-step.ts'],
-                metrics: { changed_lines_total: 12 },
-                required_reviews: {}
-            });
-
-            const result = buildTaskAuditSummary({
-                taskId: TASK_ID,
-                repoRoot: tmpDir,
-                eventsRoot: eventsDir,
-                reviewsRoot: reviewsDir
-            });
-
-            assert.equal(
-                result.final_report_contract.commit_command_suggestion,
-                'node garda-agent-orchestrator/bin/garda.js gate human-commit --task-id "T-AUDIT-1" --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp of the answer>" --message "fix(orchestration): address deferred review finding F 001"'
-            );
-        });
-
-        it('preserves area-first commit guidance for a malformed review follow-up marker', () => {
-            const now = new Date().toISOString();
-            fs.writeFileSync(path.join(tmpDir, 'TASK.md'), [
-                '# TASK.md',
-                '',
-                '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |',
-                '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
-                '| T-AUDIT-1 | 🟩 DONE | P2 | architecture/next-step-transition-table | Ordinary task title | codex | 2026-09-20 | balanced | review_follow_up_group_fingerprint=abc123. |'
-            ].join('\n'), 'utf8');
-            writeEvent(eventsDir, TASK_ID, {
-                timestamp_utc: now,
-                task_id: TASK_ID,
-                event_type: 'COMPLETION_GATE_PASSED',
-                outcome: 'PASS',
-                actor: 'gate',
-                message: 'Completion gate passed.'
-            });
-            writePreflight(reviewsDir, TASK_ID, {
-                changed_files: ['src/gates/next-step/next-step.ts'],
-                metrics: { changed_lines_total: 12 },
-                required_reviews: {}
-            });
-
-            const result = buildTaskAuditSummary({
-                taskId: TASK_ID,
-                repoRoot: tmpDir,
-                eventsRoot: eventsDir,
-                reviewsRoot: reviewsDir
-            });
-
-            assert.equal(
-                result.final_report_contract.commit_command_suggestion,
-                'node garda-agent-orchestrator/bin/garda.js gate human-commit --task-id "T-AUDIT-1" --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp of the answer>" --message "fix(orchestration): next step transition table"'
-            );
         });
 
         it('initializes git fixtures without inheriting global commit signing or hooks', () => {
@@ -282,8 +250,9 @@ describe('gates/task-audit-summary', () => {
             assert.match(result.final_report_contract.commit_command_suggestion, /human-commit .*--message "/);
             assert.equal(result.final_report_contract.commit_question, 'Do you want me to commit now? (yes/no)');
             assert.deepEqual(result.final_report_contract.required_order, [
-                'short agent-authored summary of what changed',
                 'verbatim Garda final user report',
+                'short agent-authored summary of what changed',
+                'git add -- "src/gates/task-audit-summary.ts"',
                 'Do you want me to commit now? (yes/no)'
             ]);
         });
@@ -318,8 +287,9 @@ describe('gates/task-audit-summary', () => {
             assert.match(result.final_report_contract.commit_command_suggestion, /human-commit .*--message "/);
             assert.equal(result.final_report_contract.commit_question, 'Do you want me to commit now? (yes/no)');
             assert.deepEqual(result.final_report_contract.required_order, [
-                'short agent-authored summary of what changed',
                 'verbatim Garda final user report',
+                'short agent-authored summary of what changed',
+                'git add -- "tests/node/gates/new-task.test.ts"',
                 'Do you want me to commit now? (yes/no)'
             ]);
         });
@@ -378,7 +348,7 @@ describe('gates/task-audit-summary', () => {
 
             assert.equal(
                 result.final_report_contract.commit_command_suggestion,
-                'node garda-agent-orchestrator/bin/garda.js gate human-commit --task-id "T-AUDIT-1" --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp of the answer>" --message "fix(orchestration): dirty baseline recovery commit scope"'
+                'node garda-agent-orchestrator/bin/garda.js gate human-commit --task-id "T-AUDIT-1" --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp of the answer>" --message "<type>(orchestration): <describe the actual change in plain words, without task numbers>"'
             );
         });
 
@@ -474,8 +444,8 @@ describe('gates/task-audit-summary', () => {
             assert.equal(result.final_report_contract.commit_command_suggestion, 'No commit required: no committable changes are present.');
             assert.equal(result.final_report_contract.commit_question, 'No commit confirmation required.');
             assert.deepEqual(result.final_report_contract.required_order, [
-                'short agent-authored summary of what changed',
-                'verbatim Garda final user report'
+                'verbatim Garda final user report',
+                'short agent-authored summary of what changed'
             ]);
             assert.ok(!renderedMarkdown.includes('git commit -m "'));
             assert.ok(renderedMarkdown.includes('Commit guidance:'));
@@ -509,8 +479,8 @@ describe('gates/task-audit-summary', () => {
 
             assert.equal(result.final_report_contract.commit_command_suggestion, 'No commit required: no committable changes are present.');
             assert.deepEqual(result.final_report_contract.required_order, [
-                'short agent-authored summary of what changed',
-                'verbatim Garda final user report'
+                'verbatim Garda final user report',
+                'short agent-authored summary of what changed'
             ]);
             assert.ok(!result.final_report_contract.required_order.join('\n').includes('git commit -m "'));
             assert.ok(!result.final_report_contract.required_order.join('\n').includes('Do you want me to commit now?'));
@@ -519,7 +489,6 @@ describe('gates/task-audit-summary', () => {
 
     describe('final closeout materialization', () => {
         it('suppresses commit command and question when the worktree is already clean', () => {
-            // Setup a clean git repo in tmpDir
             const execSync = require('node:child_process').execSync;
             execSync('git init', { cwd: tmpDir, stdio: 'ignore' });
             const configPath = path.join(tmpDir, '.git', 'config');
@@ -556,8 +525,8 @@ describe('gates/task-audit-summary', () => {
                 'No commit required: no committable changes are present.'
             );
             assert.deepEqual(result.final_report_contract.required_order, [
-                'short agent-authored summary of what changed',
-                'verbatim Garda final user report'
+                'verbatim Garda final user report',
+                'short agent-authored summary of what changed'
             ]);
             assert.ok(!result.final_report_contract.required_order.join('\n').includes('git commit -m "'));
             assert.ok(!result.final_report_contract.required_order.join('\n').includes('Do you want me to commit now?'));

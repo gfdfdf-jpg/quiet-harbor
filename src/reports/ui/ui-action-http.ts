@@ -47,7 +47,7 @@ export function buildUiSettingsPayload(repoRoot: string, actionsEnabled: boolean
     const qualityGateTab = buildQualityGateTab({
         repoRoot,
         reviewsRoot: joinOrchestratorPath(repoRoot, path.join('runtime', 'reviews')),
-        eventsRoot: joinOrchestratorPath(repoRoot, path.join('runtime', 'task-events')),
+        eventsRoot: null,
         workflowConfigTab
     });
     return {

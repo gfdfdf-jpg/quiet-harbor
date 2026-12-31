@@ -28,14 +28,19 @@ import {
     POST_COMPILE_GATES,
     POST_REVIEW_GATES,
     readNavigatorRoute,
+    readPreflightTaskId,
     REVIEW_LAUNCH_GATES,
+    routeNamesGate,
     routesIntactCycleElsewhere
 } from './gate-flows/support/out-of-order-gate-guard';
+import { getReviewLifecycleGuard } from '../../gates/review/review-lifecycle-guard';
+import { REVIEW_RESTART_APPROVED_OPTION } from './gate-flows/recovery/recovery-flow-review-restart-approval';
 import { resolveGateExecutionPath } from '../../gates/isolation/isolation-sandbox';
 import {
-    runClassifyChangeCommand,
+    formatClassifyChangeConsoleOutput,
     runCompileGateCommand
 } from './gate-flows/compile/compile-flow';
+import { runClassifyChangeWithRulePackRebind } from './gate-flows/compile/classify-change-rule-pack-rebind';
 import {
     readTimelineEventsSummary,
     runBuildReviewContextCommand,
@@ -78,15 +83,35 @@ export async function handleClassifyChange(gateArgv: string[]): Promise<void> {
         '--force-code-review': { key: 'forceCodeReview', type: 'boolean' },
         '--output-path': { key: 'outputPath', type: 'string' },
         '--metrics-path': { key: 'metricsPath', type: 'string' },
-        '--emit-metrics': { key: 'emitMetrics', type: 'boolean' }
+        '--emit-metrics': { key: 'emitMetrics', type: 'boolean' },
+        '--as-json': { key: 'asJson', type: 'boolean' }
     };
     const { options } = parseOptions(gateArgv, defs);
-    const result = runClassifyChangeCommand(options);
-    process.stdout.write(result.outputText);
+    const { asJson, ...classifyOptions } = options as ParsedOptionsRecord;
+    const lateChange = readUnapprovedLateChange(classifyOptions);
+    if (lateChange) {
+        process.stdout.write(lateChange.join('\n') + '\n');
+        process.exitCode = EXIT_GATE_FAILURE;
+        return;
+    }
+    const result = runClassifyChangeWithRulePackRebind(classifyOptions);
+    // The preflight artifact is the authoritative record; the console names it with its hash.
+    process.stdout.write(asJson === true
+        ? result.outputText
+        : formatClassifyChangeConsoleOutput(result.outputText, result.preflightPath, result.foreignChanges));
+    if (asJson === true && result.foreignChanges) process.stderr.write(`${result.foreignChanges.join('\n')}\n`);
+    const rebind = result.rulePackRebind;
+    if (rebind) {
+        // JSON output stays the bare preflight; the rebinding is reported beside it, a failed one always on stderr.
+        (asJson === true || !rebind.passed ? process.stderr : process.stdout).write(`${rebind.outputLines.join('\n')}\n`);
+        if (!rebind.passed) process.exitCode = EXIT_GATE_FAILURE;
+    }
 }
 
 export async function handleCompileGate(gateArgv: string[]): Promise<void> {
     const defs = {
+        '--compile-command': { key: 'compileCommand', type: 'string' },
+        '--compile-not-applicable-reason': { key: 'compileNotApplicableReason', type: 'string' },
         '--commands-path': { key: 'commandsPath', type: 'string' },
         '--task-id': { key: 'taskId', type: 'string' },
         '--task-mode-path': { key: 'taskModePath', type: 'string' },
@@ -128,7 +153,8 @@ export async function handleBuildScopedDiff(gateArgv: string[]): Promise<void> {
         '--full-diff-path': { key: 'fullDiffPath', type: 'string' },
         '--use-staged': { key: 'useStaged', type: 'boolean' },
         '--repo-root': { key: 'repoRoot', type: 'string' },
-        '--hunk-level': { key: 'hunkLevel', type: 'boolean' }
+        '--hunk-level': { key: 'hunkLevel', type: 'boolean' },
+        '--expected-preflight-sha256': { key: 'expectedPreflightSha256', type: 'string' }
     };
     const { options: rawOptions } = parseOptions(gateArgv, defs);
     const options = rawOptions as ParsedOptionsRecord;
@@ -159,7 +185,9 @@ export async function handleBuildScopedDiff(gateArgv: string[]): Promise<void> {
         fullDiffPath,
         repoRoot,
         useStaged,
-        hunkLevel: options.hunkLevel === true
+        hunkLevel: options.hunkLevel === true,
+        expectedPreflightSha256: typeof options.expectedPreflightSha256 === 'string'
+            ? options.expectedPreflightSha256 : undefined
     });
     const outputKV: Record<string, unknown> = {
         outputPath: result.output_path,
@@ -203,6 +231,26 @@ export async function handleBuildReviewContext(gateArgv: string[]): Promise<void
 }
 
 /**
+ * A new classification after the review gate starts a new review cycle. While next-step asks for the user's approval of a
+ * late change, classify-change would skip that question. On every other route, also when next-step names classify-change
+ * itself or cannot route, it stays available.
+ */
+function readUnapprovedLateChange(options: ParsedOptionsRecord): string[] | null {
+    const repoRoot = path.resolve(String(options.repoRoot || '.'));
+    const taskId = gateHelpers.resolveTaskId(String(options.taskId || ''), String(options.outputPath || ''));
+    if (!taskId || getReviewLifecycleGuard(repoRoot, taskId, 'classify-change', 'review_phase').status !== 'BLOCK') {
+        return null;
+    }
+    const route = readNavigatorRoute(repoRoot, taskId);
+    if (!route || routeNamesGate(route, 'classify-change')
+        || !route.commands.some((command) => command.includes(REVIEW_RESTART_APPROVED_OPTION))) {
+        return null;
+    }
+    return ['CLASSIFY_CHANGE_REFUSED', `TaskId: ${taskId}`, formatOutOfOrderRefusal('classify-change', taskId, route,
+        'A new classification would start a new review cycle without the user\'s approval.')];
+}
+
+/**
  * compile-gate run after the cycle's compile already passed would invalidate the full-suite, review-context and
  * review evidence bound to it; run before implementation it compiles a baseline without the change. Refused
  * before any state change when next-step routes the intact cycle elsewhere.
@@ -219,7 +267,7 @@ function readOutOfOrderCompile(options: ParsedOptionsRecord): string[] | null {
     return ['COMPILE_GATE_REFUSED', `TaskId: ${taskId}`, formatOutOfOrderRefusal('compile-gate', taskId, route,
         route.nextGate === 'implementation'
             ? 'Compiling before the implementation would bind the cycle to a baseline without the change.'
-            : 'The current compile pass is still valid; compiling again would invalidate the full-suite and review evidence bound to it.')];
+            : 'The current compile pass is still valid; compiling again would invalidate the task-test and review evidence bound to it.')];
 }
 
 /**
@@ -229,16 +277,7 @@ function readOutOfOrderCompile(options: ParsedOptionsRecord): string[] | null {
 function readOutOfOrderReviewContext(options: ParsedOptionsRecord): string[] | null {
     const reviewType = String(options.reviewType || '').trim().toLowerCase();
     const repoRoot = path.resolve(String(options.repoRoot || '.'));
-    let taskId = '';
-    try {
-        const preflightPath = gateHelpers.resolvePathInsideRepo(String(options.preflightPath || ''), repoRoot, { allowMissing: true });
-        const preflight = preflightPath && fs.existsSync(preflightPath)
-            ? JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as { task_id?: unknown }
-            : null;
-        taskId = String(preflight?.task_id || '').trim();
-    } catch {
-        return null;
-    }
+    const taskId = readPreflightTaskId(repoRoot, options.preflightPath);
     if (!taskId || !reviewType) {
         return null;
     }

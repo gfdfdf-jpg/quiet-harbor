@@ -31,7 +31,7 @@ export function isExplicitLocalGitPath(repoUrl: string): boolean {
         || (path.sep === '\\' && (source.startsWith('.\\') || source.startsWith('..\\')));
 }
 
-export function assertGitUpdateTransport(repoUrl: string, _sourceReference: string): void {
+export function assertGitUpdateTransport(repoUrl: string): void {
     const source = String(repoUrl).trim();
     if (isExplicitLocalGitPath(source)) return;
     const isAllowedUrl = /^https:\/\//iu.test(source);

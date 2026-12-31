@@ -135,6 +135,75 @@ function getPinnedReviewerLaunchInputArtifactSha256(
     );
 }
 
+/** The input file the caller launched the reviewer with; only the file this launch was prepared with is accepted. */
+function resolveLaunchInputArtifactPath(
+    repoRoot: string,
+    preparedArtifact: Record<string, unknown>,
+    rawPath: unknown,
+    violations: string[]
+): string | null {
+    const rawArtifactPath = String(rawPath || '').trim();
+    if (!rawArtifactPath) {
+        violations.push('launch_input_artifact_path is required for launch_artifact_path mode');
+        return null;
+    }
+    const artifactPath = gateHelpers.resolvePathInsideRepo(rawArtifactPath, repoRoot, { allowMissing: true });
+    if (!artifactPath) {
+        violations.push('launch_input_artifact_path could not be resolved inside the repository');
+        return null;
+    }
+    const preparedArtifactPath = getPreparedReviewerLaunchInputArtifactPath(repoRoot, preparedArtifact);
+    if (!preparedArtifactPath) {
+        violations.push('reviewer_launch_input_artifact_path is required for launch_artifact_path attestation');
+        return null;
+    }
+    if (normalizePath(artifactPath).toLowerCase() !== normalizePath(preparedArtifactPath).toLowerCase()) {
+        violations.push(
+            'launch_input_artifact_path must match ReviewerLaunchInputArtifactPath; ' +
+            'ReviewerLaunchArtifactPath control metadata is not valid reviewer launch input'
+        );
+        return null;
+    }
+    return artifactPath;
+}
+
+/** The accepted input file with its digest, which must be the pinned one and the one the caller attests. */
+function resolveLaunchInputArtifact(
+    options: { repoRoot: string; preparedArtifact: Record<string, unknown>; preparedLaunchArtifactSha256: string; rawArtifactPath: unknown },
+    launchInputSha256: string,
+    violations: string[]
+): { path: string; sha256: string } | null {
+    const artifactPath = resolveLaunchInputArtifactPath(
+        options.repoRoot, options.preparedArtifact, options.rawArtifactPath, violations
+    );
+    const pinnedSha256 = artifactPath ? getPinnedReviewerLaunchInputArtifactSha256(options.preparedArtifact) : '';
+    const isPinned = /^[0-9a-f]{64}$/.test(pinnedSha256);
+    if (artifactPath && !isPinned) {
+        violations.push('reviewer_launch_input_artifact_sha256 is required for ReviewerLaunchInputArtifactPath attestation');
+    }
+    if (!options.preparedLaunchArtifactSha256) {
+        violations.push('prepared reviewer launch artifact could not be hashed before completion');
+        return null;
+    }
+    if (!artifactPath) {
+        return null;
+    }
+    const artifactSha256 = fileSha256(artifactPath) || '';
+    if (!artifactSha256) {
+        violations.push('launch_input_artifact_path must point to a hashable reviewer launch input artifact');
+        return null;
+    }
+    if (!isPinned) {
+        violations.push('expected reviewer launch input artifact sha256 could not be resolved');
+    } else if (artifactSha256 !== pinnedSha256) {
+        violations.push('launch_input_artifact_sha256 must match the selected reviewer launch input artifact sha256');
+    }
+    if (launchInputSha256 && launchInputSha256 !== artifactSha256) {
+        violations.push('launch_input_sha256 must match the selected reviewer launch input artifact sha256');
+    }
+    return { path: artifactPath, sha256: artifactSha256 };
+}
+
 export function resolveReviewerLaunchInputAttestation(options: {
     repoRoot: string;
     launchArtifactPath: string;
@@ -163,70 +232,13 @@ export function resolveReviewerLaunchInputAttestation(options: {
         violations.push('launch_input_sha256 must be a lowercase sha256 hex digest');
     }
 
-    let launchInputArtifactPath: string | null = null;
-    let launchInputArtifactSha256: string | null = null;
-    let expectedLaunchInputArtifactSha256 = '';
+    let launchInputArtifact: { path: string; sha256: string } | null = null;
     if (mode === REVIEWER_LAUNCH_INPUT_MODE_COPY_PASTE_PROMPT) {
         if (launchInputSha256 && copyPasteReviewerLaunchPromptSha256 && launchInputSha256 !== copyPasteReviewerLaunchPromptSha256) {
             violations.push('launch_input_sha256 must match copy_paste_reviewer_launch_prompt_sha256 for copy_paste_prompt mode');
         }
     } else if (mode === REVIEWER_LAUNCH_INPUT_MODE_LAUNCH_ARTIFACT_PATH) {
-        const rawArtifactPath = String(options.rawArtifactPath || '').trim();
-        if (!rawArtifactPath) {
-            violations.push('launch_input_artifact_path is required for launch_artifact_path mode');
-        } else {
-            const resolvedArtifactPath = gateHelpers.resolvePathInsideRepo(rawArtifactPath, options.repoRoot, { allowMissing: true });
-            if (!resolvedArtifactPath) {
-                violations.push('launch_input_artifact_path could not be resolved inside the repository');
-            } else {
-                const preparedInputArtifactPath = getPreparedReviewerLaunchInputArtifactPath(
-                    options.repoRoot,
-                    options.preparedArtifact
-                );
-                const normalizedResolvedArtifactPath = normalizePath(resolvedArtifactPath).toLowerCase();
-                const normalizedPreparedInputArtifactPath = preparedInputArtifactPath
-                    ? normalizePath(preparedInputArtifactPath).toLowerCase()
-                    : '';
-                if (!normalizedPreparedInputArtifactPath) {
-                    violations.push('reviewer_launch_input_artifact_path is required for launch_artifact_path attestation');
-                } else if (normalizedResolvedArtifactPath !== normalizedPreparedInputArtifactPath) {
-                    violations.push(
-                        'launch_input_artifact_path must match ReviewerLaunchInputArtifactPath; ' +
-                        'ReviewerLaunchArtifactPath control metadata is not valid reviewer launch input'
-                    );
-                } else {
-                    launchInputArtifactPath = resolvedArtifactPath;
-                    const pinnedInputArtifactSha256 = getPinnedReviewerLaunchInputArtifactSha256(
-                        options.preparedArtifact
-                    );
-                    if (!pinnedInputArtifactSha256 || !/^[0-9a-f]{64}$/.test(pinnedInputArtifactSha256)) {
-                        violations.push(
-                            'reviewer_launch_input_artifact_sha256 is required for ReviewerLaunchInputArtifactPath attestation'
-                        );
-                    } else {
-                        expectedLaunchInputArtifactSha256 = pinnedInputArtifactSha256;
-                    }
-                }
-            }
-        }
-        if (!options.preparedLaunchArtifactSha256) {
-            violations.push('prepared reviewer launch artifact could not be hashed before completion');
-        } else if (launchInputArtifactPath) {
-            const resolvedInputArtifactSha256 = fileSha256(launchInputArtifactPath) || '';
-            if (!resolvedInputArtifactSha256) {
-                violations.push('launch_input_artifact_path must point to a hashable reviewer launch input artifact');
-            } else {
-                launchInputArtifactSha256 = resolvedInputArtifactSha256;
-                if (!expectedLaunchInputArtifactSha256) {
-                    violations.push('expected reviewer launch input artifact sha256 could not be resolved');
-                } else if (resolvedInputArtifactSha256 !== expectedLaunchInputArtifactSha256) {
-                    violations.push('launch_input_artifact_sha256 must match the selected reviewer launch input artifact sha256');
-                }
-                if (launchInputSha256 && launchInputSha256 !== resolvedInputArtifactSha256) {
-                    violations.push('launch_input_sha256 must match the selected reviewer launch input artifact sha256');
-                }
-            }
-        }
+        launchInputArtifact = resolveLaunchInputArtifact(options, launchInputSha256, violations);
     }
 
     if (violations.length > 0) {
@@ -243,7 +255,7 @@ export function resolveReviewerLaunchInputAttestation(options: {
         mode: mode!,
         sha256: launchInputSha256,
         copyPasteReviewerLaunchPromptSha256,
-        artifactPath: launchInputArtifactPath,
-        artifactSha256: launchInputArtifactSha256
+        artifactPath: launchInputArtifact?.path ?? null,
+        artifactSha256: launchInputArtifact?.sha256 ?? null
     };
 }

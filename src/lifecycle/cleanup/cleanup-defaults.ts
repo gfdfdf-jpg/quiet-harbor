@@ -22,9 +22,6 @@ export interface RetentionPolicyDefaultMetadata {
 export const RETENTION_POLICY_DEFAULTS = Object.freeze([
     { flag: '--max-age-days', optionKey: 'maxAgeDays', policyKey: 'maxAgeDays', label: 'days' },
     { flag: '--max-backups', optionKey: 'maxBackups', policyKey: 'maxBackups', label: 'backups' },
-    { flag: '--max-task-events', optionKey: 'maxTaskEvents', policyKey: 'maxTaskEvents', label: 'task events' },
-    { flag: '--max-reviews', optionKey: 'maxReviews', policyKey: 'maxReviews', label: 'review sets' },
-    { flag: '--max-working-plans', optionKey: 'maxWorkingPlans', policyKey: 'maxWorkingPlans', label: 'working plans' },
     { flag: '--max-update-reports', optionKey: 'maxUpdateReports', policyKey: 'maxUpdateReports', label: 'update reports' },
     { flag: '--max-update-rollbacks', optionKey: 'maxUpdateRollbacks', policyKey: 'maxUpdateRollbacks', label: 'rollbacks' },
     { flag: '--max-bundle-backups', optionKey: 'maxBundleBackups', policyKey: 'maxBundleBackups', label: 'bundle backups' },

@@ -7,14 +7,15 @@ import type {
     EvidenceArtifactContract,
     TaskAuditSummaryContract
 } from '../../core/task-audit-contracts';
+import type { TaskTestEvidenceFormatSummary } from '../../core/task-test-evidence-format';
 import {
     buildRuntimeRetentionPreview,
     type RuntimeRetentionHealthState,
     type RuntimeRetentionTier
 } from '../../lifecycle/runtime-retention-policy';
 
-export type TaskHistoryLedgerVerificationStatus = 'VERIFIED' | 'INCOMPLETE' | 'CONTRADICTORY';
-export type TaskHistoryLedgerScanStatus = TaskHistoryLedgerVerificationStatus | 'MISSING' | 'INVALID';
+import { readTaskHistoryLedgerScanStatus, resolveTaskHistoryLedgerRoot, type TaskHistoryLedgerVerificationStatus } from './task-history-ledger-reader';
+export * from './task-history-ledger-reader';
 
 export interface TaskHistoryLedgerArtifactRef {
     path: string;
@@ -83,6 +84,8 @@ export interface TaskHistoryLedgerArtifact {
             required: boolean;
             status: string | null;
             required_summary_line: string | null;
+            /** Historical format label; it never changes verification. */
+            evidence_format?: TaskTestEvidenceFormatSummary | null;
         };
     };
     artifact_refs: {
@@ -183,7 +186,7 @@ function determineVerificationStatus(
         contradictory = true;
     }
     if (fullSuiteRequired && summary.gates.some((gate) => gate.gate === 'full-suite-validation' && gate.status === 'PASS') && !refs.full_suite_validation.exists) {
-        issues.push('Full-suite validation passed but full-suite artifact is missing.');
+        issues.push('Task-test validation passed but task-test artifact is missing.');
         contradictory = true;
     }
     if (summary.final_closeout.project_memory?.required && summary.final_closeout.project_memory.evidence_status !== 'NOT_REQUIRED' && !refs.project_memory_impact.exists) {
@@ -215,39 +218,6 @@ function determineVerificationStatus(
         status: 'VERIFIED',
         issues: []
     };
-}
-
-export function resolveTaskHistoryLedgerRoot(bundleRoot: string): string {
-    return path.join(bundleRoot, 'runtime', 'task-ledger');
-}
-
-export function resolveTaskHistoryLedgerPath(bundleRoot: string, taskId: string): string {
-    return path.join(resolveTaskHistoryLedgerRoot(bundleRoot), `${taskId}.json`);
-}
-
-export function readTaskHistoryLedgerScanStatus(bundleRoot: string, taskId: string): TaskHistoryLedgerScanStatus {
-    const ledgerPath = resolveTaskHistoryLedgerPath(bundleRoot, taskId);
-    if (!fs.existsSync(ledgerPath) || !fs.statSync(ledgerPath).isFile()) {
-        return 'MISSING';
-    }
-
-    try {
-        const parsed = JSON.parse(fs.readFileSync(ledgerPath, 'utf8')) as Record<string, unknown>;
-        if (parsed.schema_version !== 1 || parsed.event_source !== 'task-history-ledger' || parsed.task_id !== taskId) {
-            return 'INVALID';
-        }
-        const verification = parsed.verification;
-        if (!verification || typeof verification !== 'object' || Array.isArray(verification)) {
-            return 'INVALID';
-        }
-        const status = String((verification as Record<string, unknown>).status || '').trim().toUpperCase();
-        if (status === 'VERIFIED' || status === 'INCOMPLETE' || status === 'CONTRADICTORY') {
-            return status as TaskHistoryLedgerScanStatus;
-        }
-        return 'INVALID';
-    } catch {
-        return 'INVALID';
-    }
 }
 
 export function scanTaskHistoryLedgerRoot(bundleRoot: string): TaskHistoryLedgerScanSummary {
@@ -400,7 +370,8 @@ export function buildTaskHistoryLedger(summary: TaskAuditSummaryContract, repoRo
             full_suite: {
                 required: fullSuiteRequired,
                 status: summary.gates.find((gate) => gate.gate === 'full-suite-validation')?.status || null,
-                required_summary_line: summary.final_closeout.workflow?.visible_summary_line || null
+                required_summary_line: summary.final_closeout.workflow?.visible_summary_line || null,
+                evidence_format: summary.final_closeout.workflow?.task_test_evidence ?? null
             }
         },
         artifact_refs: artifactRefs

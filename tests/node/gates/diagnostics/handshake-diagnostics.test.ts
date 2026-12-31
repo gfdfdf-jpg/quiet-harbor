@@ -71,31 +71,32 @@ describe('gates/handshake-diagnostics', () => {
     });
 
     describe('buildHandshakeDiagnostics', () => {
-        it('produces PASS for a complete GitHubCopilot source-checkout workspace', () => {
+        // GitHub Copilot's orchestrator profile is retired; Windsurf still ships a bridge.
+        it('produces PASS for a complete Windsurf source-checkout workspace', () => {
             scaffoldWorkspace(tempDir, {
                 sourceCheckout: true,
-                entrypoint: '.github/copilot-instructions.md',
-                bridge: '.github/agents/orchestrator.md',
+                entrypoint: '.windsurf/rules/rules.md',
+                bridge: '.windsurf/agents/orchestrator.md',
                 startTaskRouter: true,
-                canonicalSourceOfTruth: 'GitHubCopilot'
+                canonicalSourceOfTruth: 'Windsurf'
             });
 
             const result = buildHandshakeDiagnostics({
                 taskId: 'T-TEST-01',
                 repoRoot: tempDir,
-                provider: 'GitHubCopilot',
-                providerBridge: '.github/agents/orchestrator.md'
+                provider: 'Windsurf',
+                providerBridge: '.windsurf/agents/orchestrator.md'
             });
 
             assert.equal(result.status, 'PASSED');
             assert.equal(result.outcome, 'PASS');
             assert.equal(result.task_id, 'T-TEST-01');
-            assert.equal(result.provider, 'GitHubCopilot');
-            assert.equal(result.execution_provider, 'GitHubCopilot');
-            assert.equal(result.canonical_source_of_truth, 'GitHubCopilot');
-            assert.equal(result.canonical_entrypoint, '.github/copilot-instructions.md');
+            assert.equal(result.provider, 'Windsurf');
+            assert.equal(result.execution_provider, 'Windsurf');
+            assert.equal(result.canonical_source_of_truth, 'Windsurf');
+            assert.equal(result.canonical_entrypoint, '.windsurf/rules/rules.md');
             assert.equal(result.canonical_entrypoint_exists, true);
-            assert.equal(result.provider_bridge, '.github/agents/orchestrator.md');
+            assert.equal(result.provider_bridge, '.windsurf/agents/orchestrator.md');
             assert.equal(result.provider_bridge_exists, true);
             assert.equal(result.execution_provider_source, 'provider_bridge');
             assert.equal(result.runtime_identity_status, 'resolved');
@@ -114,6 +115,8 @@ describe('gates/handshake-diagnostics', () => {
                 startTaskRouter: true,
                 canonicalSourceOfTruth: 'Claude'
             });
+            // CLAUDE.md imports the canonical AGENTS.md.
+            fs.writeFileSync(path.join(tempDir, 'AGENTS.md'), '# Entrypoint', 'utf8');
 
             const result = buildHandshakeDiagnostics({
                 taskId: 'T-TEST-02',
@@ -127,7 +130,7 @@ describe('gates/handshake-diagnostics', () => {
             assert.equal(result.provider, 'Claude');
             assert.equal(result.execution_provider, 'Claude');
             assert.equal(result.canonical_source_of_truth, 'Claude');
-            assert.equal(result.canonical_entrypoint, 'CLAUDE.md');
+            assert.equal(result.canonical_entrypoint, 'AGENTS.md');
             assert.equal(result.canonical_entrypoint_exists, true);
             assert.equal(result.provider_bridge, null);
             assert.equal(result.provider_bridge_exists, false);
@@ -160,6 +163,83 @@ describe('gates/handshake-diagnostics', () => {
             assert.equal(result.reviewer_subagent_launch_status, 'launchable');
             assert.equal(result.reviewer_subagent_launch_route, '.github/copilot-instructions.md');
             assert.equal(result.violations.length, 0);
+        });
+
+        it('names an accepted route, not the retired Copilot bridge, when that bridge route is rejected', () => {
+            scaffoldWorkspace(tempDir, {
+                sourceCheckout: true,
+                entrypoint: '.github/copilot-instructions.md',
+                bridge: '.github/agents/orchestrator.md',
+                startTaskRouter: true,
+                canonicalSourceOfTruth: 'GitHubCopilot'
+            });
+
+            const rejected = buildHandshakeDiagnostics({
+                taskId: 'T-TEST-02D',
+                repoRoot: tempDir,
+                provider: 'GitHubCopilot',
+                routedTo: '.github/agents/orchestrator.md'
+            });
+
+            assert.equal(rejected.status, 'FAILED');
+            assert.equal(rejected.runtime_identity_status, 'contradictory');
+            assert.ok(!String(rejected.reviewer_subagent_launch_remediation).includes('.github/agents/orchestrator.md'));
+            assert.ok(!rejected.violations.some(v => v.includes("through '.github/agents/orchestrator.md'")));
+            assert.match(String(rejected.reviewer_subagent_launch_remediation), /through '\.github\/copilot-instructions\.md'/);
+
+            const retried = buildHandshakeDiagnostics({
+                taskId: 'T-TEST-02D',
+                repoRoot: tempDir,
+                provider: 'GitHubCopilot',
+                routedTo: rejected.reviewer_subagent_launch_route
+            });
+            assert.equal(retried.status, 'PASSED', retried.violations.join('\n'));
+            assert.equal(retried.runtime_identity_status, 'resolved');
+        });
+
+        it('accepts the shared AGENTS.md route for a Claude session', () => {
+            scaffoldWorkspace(tempDir, {
+                entrypoint: 'CLAUDE.md',
+                startTaskRouter: true,
+                canonicalSourceOfTruth: 'Claude'
+            });
+            fs.writeFileSync(path.join(tempDir, 'AGENTS.md'), '# Entrypoint', 'utf8');
+
+            const shared = buildHandshakeDiagnostics({
+                taskId: 'T-TEST-02E',
+                repoRoot: tempDir,
+                provider: 'Claude',
+                routedTo: 'AGENTS.md'
+            });
+
+            assert.equal(shared.status, 'PASSED', shared.violations.join('\n'));
+            assert.equal(shared.runtime_identity_status, 'resolved');
+            assert.equal(shared.provider_bridge, null);
+        });
+
+        it('accepts AGENTS.md without a provider bridge for legacy installations', () => {
+            for (const [provider, entrypoint] of [
+                ['Windsurf', '.windsurf/rules/rules.md', '.windsurf/agents/orchestrator.md'],
+                ['Antigravity', '.antigravity/rules.md', '.antigravity/agents/orchestrator.md']
+            ] as const) {
+                const root = fs.mkdtempSync(path.join(tempDir, `${provider}-`));
+                scaffoldWorkspace(root, {
+                    entrypoint,
+                    startTaskRouter: true,
+                    canonicalSourceOfTruth: provider
+                });
+
+                const shared = buildHandshakeDiagnostics({
+                    taskId: 'T-TEST-02F',
+                    repoRoot: root,
+                    provider,
+                    routedTo: 'AGENTS.md'
+                });
+
+                assert.equal(shared.status, 'PASSED', shared.violations.join('\n'));
+                assert.equal(shared.runtime_identity_status, 'resolved');
+                assert.equal(shared.provider_bridge, null);
+            }
         });
 
         it('produces PASS when canonical SourceOfTruth and execution provider intentionally differ', () => {
@@ -326,7 +406,7 @@ describe('gates/handshake-diagnostics', () => {
             assert.ok(result.diagnostics.some(d => d.check === 'cli_path' && d.status === 'error'));
         });
 
-        it('detects Antigravity bridge', () => {
+        it('ignores the retired Antigravity bridge', () => {
             scaffoldWorkspace(tempDir, {
                 entrypoint: '.antigravity/rules.md',
                 bridge: '.antigravity/agents/orchestrator.md',
@@ -340,50 +420,50 @@ describe('gates/handshake-diagnostics', () => {
                 provider: 'Antigravity'
             });
 
-            assert.equal(result.provider_bridge, '.antigravity/agents/orchestrator.md');
-            assert.equal(result.provider_bridge_exists, true);
+            assert.equal(result.provider_bridge, null);
+            assert.equal(result.provider_bridge_exists, false);
         });
 
         it('keeps missing provider bridge non-blocking for explicit provider sessions', () => {
             scaffoldWorkspace(tempDir, {
-                entrypoint: '.github/copilot-instructions.md',
+                entrypoint: '.windsurf/rules/rules.md',
                 startTaskRouter: true,
-                canonicalSourceOfTruth: 'GitHubCopilot'
+                canonicalSourceOfTruth: 'Windsurf'
             });
 
             const result = buildHandshakeDiagnostics({
                 taskId: 'T-TEST-10',
                 repoRoot: tempDir,
-                provider: 'GitHubCopilot'
+                provider: 'Windsurf'
             });
 
             assert.equal(result.status, 'PASSED');
             assert.equal(result.outcome, 'PASS');
-            assert.equal(result.provider_bridge, '.github/agents/orchestrator.md');
+            assert.equal(result.provider_bridge, null);
             assert.equal(result.provider_bridge_exists, false);
             assert.ok(result.diagnostics.some((entry) => (
                 entry.check === 'provider_bridge'
-                && entry.status === 'warning'
+                && entry.status === 'ok'
             )));
             assert.ok(!result.violations.some(v => v.includes('Provider bridge') && v.includes('missing')));
         });
 
         it('reports FAIL when a bridge-routed runtime session is missing its provider bridge', () => {
             scaffoldWorkspace(tempDir, {
-                entrypoint: '.github/copilot-instructions.md',
+                entrypoint: '.windsurf/rules/rules.md',
                 startTaskRouter: true,
-                canonicalSourceOfTruth: 'GitHubCopilot'
+                canonicalSourceOfTruth: 'Windsurf'
             });
 
             const result = buildHandshakeDiagnostics({
                 taskId: 'T-TEST-10B',
                 repoRoot: tempDir,
-                routedTo: '.github/agents/orchestrator.md'
+                routedTo: '.windsurf/agents/orchestrator.md'
             });
 
             assert.equal(result.status, 'FAILED');
             assert.equal(result.outcome, 'FAIL');
-            assert.equal(result.provider_bridge, '.github/agents/orchestrator.md');
+            assert.equal(result.provider_bridge, '.windsurf/agents/orchestrator.md');
             assert.equal(result.provider_bridge_exists, false);
             assert.ok(result.violations.some(v => v.includes('bridge-routed runtime session')));
         });
@@ -415,6 +495,7 @@ describe('gates/handshake-diagnostics', () => {
                 startTaskRouter: true,
                 canonicalSourceOfTruth: 'Claude'
             });
+            fs.writeFileSync(path.join(tempDir, 'AGENTS.md'), '# Entrypoint', 'utf8');
 
             const result = buildHandshakeDiagnostics({
                 taskId: 'T-TEST-CLIPATH-01',
@@ -438,6 +519,7 @@ describe('gates/handshake-diagnostics', () => {
                 startTaskRouter: true,
                 canonicalSourceOfTruth: 'Claude'
             });
+            fs.writeFileSync(path.join(tempDir, 'AGENTS.md'), '# Entrypoint', 'utf8');
 
             const result = buildHandshakeDiagnostics({
                 taskId: 'T-TEST-CLIPATH-02',
@@ -784,7 +866,7 @@ describe('gates/handshake-diagnostics', () => {
             assert.equal(evidence.violations.length, 0);
         });
 
-        it('accepts a legacy handshake artifact without launch status only when task-mode evidence corroborates launchability', () => {
+        it('rejects a handshake artifact without launch status even when task-mode evidence is launchable', () => {
             const artifact: HandshakeDiagnosticsArtifact = {
                 schema_version: 1,
                 timestamp_utc: new Date().toISOString(),
@@ -866,154 +948,8 @@ describe('gates/handshake-diagnostics', () => {
             ].join('\n') + '\n', 'utf8');
 
             const evidence = getHandshakeEvidence(tempDir, 'T-HANDSHAKE-COMPAT-01', { timelinePath });
-            assert.equal(evidence.evidence_status, 'PASS');
-            assert.equal(evidence.violations.length, 0);
-        });
-
-        it('accepts legacy handshake compatibility when corroborating task-mode evidence lives at a custom path', () => {
-            const artifact: HandshakeDiagnosticsArtifact = {
-                schema_version: 1,
-                timestamp_utc: new Date().toISOString(),
-                event_source: 'handshake-diagnostics',
-                task_id: 'T-HANDSHAKE-COMPAT-01B',
-                status: 'PASSED',
-                outcome: 'PASS',
-                provider: 'Codex',
-                execution_provider: 'Codex',
-                canonical_source_of_truth: 'Codex',
-                canonical_entrypoint: 'AGENTS.md',
-                canonical_entrypoint_exists: true,
-                provider_bridge: null,
-                provider_bridge_exists: false,
-                routed_to: 'AGENTS.md',
-                execution_provider_source: 'explicit_provider',
-                runtime_identity_status: 'resolved',
-                start_task_router_path: '.agents/workflows/start-task.md',
-                start_task_router_exists: true,
-                execution_context: 'source-checkout',
-                cli_path: 'node bin/garda.js',
-                effective_cwd: '/test',
-                workspace_root: '/test',
-                diagnostics: [],
-                violations: []
-            };
-
-            const reviewsDir = path.join(tempDir, 'garda-agent-orchestrator', 'runtime', 'reviews');
-            fs.mkdirSync(reviewsDir, { recursive: true });
-            const artifactPath = path.join(reviewsDir, 'T-HANDSHAKE-COMPAT-01B-handshake.json');
-            fs.writeFileSync(artifactPath, JSON.stringify(artifact, null, 2), 'utf8');
-
-            const customTaskModePath = path.join(tempDir, 'custom-artifacts', 'task-mode', 'compat-01b.json');
-            fs.mkdirSync(path.dirname(customTaskModePath), { recursive: true });
-            const taskModeArtifact = buildTaskModeArtifact({
-                taskId: 'T-HANDSHAKE-COMPAT-01B',
-                entryMode: 'EXPLICIT_TASK_EXECUTION',
-                requestedDepth: 2,
-                effectiveDepth: 2,
-                taskSummary: 'Validate legacy handshake compatibility against a custom task-mode path.',
-                provider: 'Codex',
-                canonicalSourceOfTruth: 'Codex',
-                executionProviderSource: 'explicit_provider',
-                reviewerCapabilityLevel: 'delegation_required',
-                reviewerExpectedExecutionMode: 'delegated_subagent',
-                reviewerFallbackAllowed: false,
-                reviewerFallbackReasonRequired: false,
-                reviewerSubagentLaunchStatus: 'launchable',
-                reviewerSubagentLaunchRoute: 'AGENTS.md',
-                runtimeIdentityStatus: 'resolved',
-                routedTo: 'AGENTS.md'
-            });
-            fs.writeFileSync(
-                customTaskModePath,
-                JSON.stringify(taskModeArtifact, null, 2),
-                'utf8'
-            );
-
-            const crypto = require('node:crypto');
-            const hash = crypto.createHash('sha256').update(fs.readFileSync(artifactPath)).digest('hex');
-
-            const timelineDir = path.join(tempDir, 'garda-agent-orchestrator', 'runtime', 'task-events');
-            fs.mkdirSync(timelineDir, { recursive: true });
-            const timelinePath = path.join(timelineDir, 'T-HANDSHAKE-COMPAT-01B.jsonl');
-            fs.writeFileSync(timelinePath, [
-                JSON.stringify({
-                    event_type: 'TASK_MODE_ENTERED',
-                    timestamp_utc: '2026-04-22T09:00:00.000Z',
-                    details: {
-                        artifact_path: customTaskModePath.replace(/\\/g, '/'),
-                        reviewer_subagent_launch_status: 'launchable',
-                        runtime_identity_status: 'resolved'
-                    }
-                }),
-                JSON.stringify({
-                    event_type: 'HANDSHAKE_DIAGNOSTICS_RECORDED',
-                    timestamp_utc: new Date().toISOString(),
-                    details: { artifact_hash: hash }
-                })
-            ].join('\n') + '\n', 'utf8');
-
-            const evidence = getHandshakeEvidence(tempDir, 'T-HANDSHAKE-COMPAT-01B', {
-                timelinePath,
-                taskModePath: customTaskModePath
-            });
-            assert.equal(evidence.evidence_status, 'PASS');
-            assert.equal(evidence.violations.length, 0);
-        });
-
-        it('keeps legacy handshake artifacts without launch status invalid when task-mode evidence cannot corroborate launchability', () => {
-            const artifact: HandshakeDiagnosticsArtifact = {
-                schema_version: 1,
-                timestamp_utc: new Date().toISOString(),
-                event_source: 'handshake-diagnostics',
-                task_id: 'T-HANDSHAKE-COMPAT-02',
-                status: 'PASSED',
-                outcome: 'PASS',
-                provider: 'Codex',
-                execution_provider: 'Codex',
-                canonical_source_of_truth: 'Codex',
-                canonical_entrypoint: 'AGENTS.md',
-                canonical_entrypoint_exists: true,
-                provider_bridge: null,
-                provider_bridge_exists: false,
-                routed_to: 'AGENTS.md',
-                execution_provider_source: 'explicit_provider',
-                runtime_identity_status: 'resolved',
-                start_task_router_path: '.agents/workflows/start-task.md',
-                start_task_router_exists: true,
-                execution_context: 'source-checkout',
-                cli_path: 'node bin/garda.js',
-                effective_cwd: '/test',
-                workspace_root: '/test',
-                diagnostics: [],
-                violations: []
-            };
-
-            const reviewsDir = path.join(tempDir, 'garda-agent-orchestrator', 'runtime', 'reviews');
-            fs.mkdirSync(reviewsDir, { recursive: true });
-            const artifactPath = path.join(reviewsDir, 'T-HANDSHAKE-COMPAT-02-handshake.json');
-            fs.writeFileSync(artifactPath, JSON.stringify(artifact, null, 2), 'utf8');
-
-            const crypto = require('node:crypto');
-            const hash = crypto.createHash('sha256').update(fs.readFileSync(artifactPath)).digest('hex');
-
-            const timelineDir = path.join(tempDir, 'garda-agent-orchestrator', 'runtime', 'task-events');
-            fs.mkdirSync(timelineDir, { recursive: true });
-            const timelinePath = path.join(timelineDir, 'T-HANDSHAKE-COMPAT-02.jsonl');
-            fs.writeFileSync(timelinePath, [
-                JSON.stringify({
-                    event_type: 'TASK_MODE_ENTERED',
-                    timestamp_utc: '2026-04-22T09:00:00.000Z'
-                }),
-                JSON.stringify({
-                    event_type: 'HANDSHAKE_DIAGNOSTICS_RECORDED',
-                    timestamp_utc: new Date().toISOString(),
-                    details: { artifact_hash: hash }
-                })
-            ].join('\n') + '\n', 'utf8');
-
-            const evidence = getHandshakeEvidence(tempDir, 'T-HANDSHAKE-COMPAT-02', { timelinePath });
             assert.equal(evidence.evidence_status, 'EVIDENCE_RUNTIME_SESSION_INVALID');
-            assert.ok(evidence.violations.some((violation) => violation.includes("reviewer_subagent_launch_status is 'unknown'")));
+            assert.match(evidence.violations.join(' '), /reviewer_subagent_launch_status is 'unknown'.*garda gate task-reset/u);
         });
 
         it('does not let a later task-mode cycle revive a legacy handshake artifact that omitted launch status', () => {
