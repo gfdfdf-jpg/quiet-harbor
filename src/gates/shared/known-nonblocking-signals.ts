@@ -1,6 +1,6 @@
 export interface KnownNonBlockingSignal {
     id: string;
-    source: 'project-memory' | 'reviewer-launch';
+    source: 'project-memory' | 'reviewer-launch' | 'recorded-failure-recheck' | 'review-history' | 'parent-validation';
     action_required: false;
     summary: string;
 }

@@ -184,7 +184,7 @@ for (const legacyMode of ['FULL', 'DELTA'] as const) test(
         assert.ok(['record-review-routing', 'prepare-reviewer-launch'].includes(String(after.next_gate)), after.reason);
         assert.ok(fs.readFileSync(timelinePath, 'utf8').startsWith(timelineBefore), 'stored restart events remain unchanged');
         if (legacyMode === 'DELTA') {
-            // Code began FULL under R1, but completes after an evidence-only R2 restarts test.
+            // The code review starts FULL after the first restart but completes after a second, evidence-only restart of the test review.
             const preservedClassification = { source: 'runtime_fix' as const, classification: {
                 category: 'review_evidence_only', reason: 'Only test reviewer evidence changed.',
                 blocked_before_reuse: false, invalidated_review_types: ['test']
@@ -207,7 +207,7 @@ for (const legacyMode of ['FULL', 'DELTA'] as const) test(
                 fullReviewScope: ['src/app.ts'], reviewExecution: context.review_execution,
                 reviewContextPath, receiptPath, acceptPreservedPendingReuse: true };
             assert.equal(resolvePersistedRemediationReviewExecutionAuthority(authorityOptions), null,
-                'R2 requires a fresh authenticated review result');
+                'the second restart requires a fresh authenticated review result');
             fs.writeFileSync(reviewArtifactPath, 'REVIEW PASSED\n');
             appendTaskEvent(bundleRoot, taskId, 'REVIEW_RECORDED', 'PASS', 'R1 FULL review completes after R2.', {
                 task_id: taskId, review_type: 'code', preflight_sha256: preflightSha256,
@@ -216,7 +216,7 @@ for (const legacyMode of ['FULL', 'DELTA'] as const) test(
                 review_artifact_path: reviewArtifactPath, review_artifact_sha256: fileSha256(reviewArtifactPath)
             });
             assert.equal(resolvePersistedRemediationReviewExecutionAuthority(authorityOptions)?.authoritativeDecisionSha256,
-                decision.decision_sha256, 'the FULL review retains its legacy R1 authority after R2');
+                decision.decision_sha256, 'the FULL review retains the legacy authority of the first restart after the second one');
             assert.equal(resolvePersistedRemediationReviewExecutionAuthority({ ...authorityOptions,
                 reviewExecution: { ...context.review_execution, mode: 'DELTA' } }), null,
             'the recorded legacy DELTA mode still cannot satisfy a FULL review');

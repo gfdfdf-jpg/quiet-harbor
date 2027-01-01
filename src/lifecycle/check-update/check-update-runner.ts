@@ -3,6 +3,7 @@ import { resolveBundleName } from '../../core/constants';
 import { pathExists } from '../../core/filesystem';
 import { getTimestamp, validateTargetRoot } from '../common';
 import { assertUpdateApplyAllowedInSwitchMode } from '../update/update-off-mode';
+import { assertNoActiveTasksBeforeUpdateApply } from '../update/active-task-preflight';
 import {
     applyAvailableUpdate,
     applyUpdateAvailabilitySnapshot,
@@ -11,71 +12,16 @@ import {
     readLatestSourceVersionOrThrow
 } from './check-update-bundle-sync';
 import { acquireUpdateSource } from './check-update-source';
-import { type CheckUpdateOptions, type CheckUpdateResult } from './check-update-types';
+import { type AcquiredUpdateSource, type CheckUpdateOptions, type CheckUpdateResult } from './check-update-types';
 import { traceUpdateProgress } from '../update/update-progress';
 
-export async function runCheckUpdate(options: CheckUpdateOptions): Promise<CheckUpdateResult> {
-    traceUpdateProgress('check:validate');
-    const {
-        targetRoot,
-        bundleRoot,
-        initAnswersPath = path.join(resolveBundleName(), 'runtime', 'init-answers.json'),
-        packageSpec = null,
-        sourcePath = null,
-        apply = false,
-        noPrompt = false,
-        dryRun = false,
-        skipVerify = false,
-        skipManifestValidation = false,
-        trustOverride = false,
-        runningScriptPath = null,
-        signal = null,
-        onProgress = null,
-        diagnosticSourceReference = null,
-        diagnosticTool = null,
-        prevalidatedPathTrustResult = null,
-        npmViewRunner = null,
-        npmInstallRunner = null,
-        installedPackageRootResolver = null,
-        updateRunner = null,
-        _testHooks = null
-    } = options;
-
-    const normalizedTarget = validateTargetRoot(targetRoot, bundleRoot);
-    const deployedBundleRoot = path.join(normalizedTarget, resolveBundleName());
-    if (!pathExists(deployedBundleRoot)) {
-        throw new Error(`Deployed bundle not found: ${deployedBundleRoot}`);
-    }
-    assertUpdateApplyAllowedInSwitchMode({
-        targetRoot: normalizedTarget,
-        bundleRoot: deployedBundleRoot,
-        applyRequested: apply,
-        dryRun,
-        commandName: 'update apply'
-    });
-
-    const currentVersion = readCurrentBundleVersionOrThrow(deployedBundleRoot);
-
-    const timestamp = getTimestamp();
-    const syncBackupRoot = path.join(deployedBundleRoot, 'runtime', 'bundle-backups', timestamp);
-    traceUpdateProgress('check:acquire-source');
-    const source = await acquireUpdateSource({
-        deployedBundleRoot,
-        packageSpec,
-        sourcePath,
-        trustOverride,
-        signal,
-        onProgress,
-        diagnosticSourceReference,
-        diagnosticTool,
-        prevalidatedPathTrustResult,
-        npmViewRunner,
-        npmInstallRunner,
-        installedPackageRootResolver
-    });
-
-    const result: CheckUpdateResult = {
-        targetRoot: normalizedTarget,
+/** The result of a check that has acquired its source and compared nothing yet. */
+function createCheckUpdateResult(
+    source: AcquiredUpdateSource,
+    request: Pick<CheckUpdateResult, 'targetRoot' | 'currentVersion' | 'applyRequested' | 'noPrompt' | 'dryRun'>
+): CheckUpdateResult {
+    return {
+        targetRoot: request.targetRoot,
         sourceType: source.sourceType,
         sourceReference: source.sourceReference,
         packageSpec: source.packageSpec,
@@ -88,15 +34,15 @@ export async function runCheckUpdate(options: CheckUpdateOptions): Promise<Check
         releaseProvenanceRecommendation: source.releaseProvenanceRecommendation,
         sourcePath: source.sourceType === 'path' ? source.sourceReference : null,
         packageName: source.packageName,
-        currentVersion,
+        currentVersion: request.currentVersion,
         latestVersion: null,
         updateAvailable: false,
         versionDiffDetected: false,
         contentDriftDetected: false,
         driftedSyncItems: [],
-        applyRequested: apply,
-        noPrompt,
-        dryRun,
+        applyRequested: request.applyRequested,
+        noPrompt: request.noPrompt,
+        dryRun: request.dryRun,
         trustPolicy: source.trustPolicy || 'enforced',
         trustOverrideUsed: source.trustOverrideUsed,
         trustOverrideSource: source.trustOverrideSource || 'none',
@@ -110,6 +56,66 @@ export async function runCheckUpdate(options: CheckUpdateOptions): Promise<Check
         updateApplied: false,
         checkUpdateResult: 'UNKNOWN'
     };
+}
+
+/** Opens the installed bundle that the check compares and refuses an apply that is not allowed on it now. */
+function openInstalledBundle(
+    targetRoot: string, bundleRoot: string, apply: boolean, dryRun: boolean
+): { normalizedTarget: string; deployedBundleRoot: string; currentVersion: string } {
+    const normalizedTarget = validateTargetRoot(targetRoot, bundleRoot);
+    const deployedBundleRoot = path.join(normalizedTarget, resolveBundleName());
+    if (!pathExists(deployedBundleRoot)) {
+        throw new Error(`Deployed bundle not found: ${deployedBundleRoot}`);
+    }
+    assertUpdateApplyAllowedInSwitchMode({
+        targetRoot: normalizedTarget,
+        bundleRoot: deployedBundleRoot,
+        applyRequested: apply,
+        dryRun,
+        commandName: 'update apply'
+    });
+    if (apply && !dryRun) assertNoActiveTasksBeforeUpdateApply(normalizedTarget, deployedBundleRoot);
+    return { normalizedTarget, deployedBundleRoot, currentVersion: readCurrentBundleVersionOrThrow(deployedBundleRoot) };
+}
+
+export async function runCheckUpdate(options: CheckUpdateOptions): Promise<CheckUpdateResult> {
+    traceUpdateProgress('check:validate');
+    const {
+        initAnswersPath = path.join(resolveBundleName(), 'runtime', 'init-answers.json'),
+        apply = false,
+        noPrompt = false,
+        dryRun = false,
+        skipVerify = false,
+        skipManifestValidation = false,
+        runningScriptPath = null,
+        updateRunner = null,
+        _testHooks = null
+    } = options;
+
+    const { normalizedTarget, deployedBundleRoot, currentVersion } = openInstalledBundle(
+        options.targetRoot, options.bundleRoot, apply, dryRun
+    );
+
+    const syncBackupRoot = path.join(deployedBundleRoot, 'runtime', 'bundle-backups', getTimestamp());
+    traceUpdateProgress('check:acquire-source');
+    const source = await acquireUpdateSource({
+        deployedBundleRoot,
+        packageSpec: options.packageSpec,
+        sourcePath: options.sourcePath,
+        trustOverride: options.trustOverride,
+        signal: options.signal,
+        onProgress: options.onProgress,
+        diagnosticSourceReference: options.diagnosticSourceReference,
+        diagnosticTool: options.diagnosticTool,
+        prevalidatedPathTrustResult: options.prevalidatedPathTrustResult,
+        npmViewRunner: options.npmViewRunner,
+        npmInstallRunner: options.npmInstallRunner,
+        installedPackageRootResolver: options.installedPackageRootResolver
+    });
+
+    const result = createCheckUpdateResult(source, {
+        targetRoot: normalizedTarget, currentVersion, applyRequested: apply, noPrompt, dryRun
+    });
 
     try {
         const effectiveDiagnosticSource = source.diagnosticSourceReference || source.sourceReference;

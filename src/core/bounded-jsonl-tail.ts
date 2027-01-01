@@ -1,4 +1,3 @@
-import * as fs from 'node:fs';
 
 export interface BoundedJsonlTailLimits {
     maxBytes: number;
@@ -40,38 +39,6 @@ function normalizeTotalSize(totalSize: number, sourceLength: number): number {
         throw new Error('totalSize must be a non-negative safe integer not smaller than the source buffer.');
     }
     return totalSize;
-}
-
-export function readBoundedJsonlTail<T>(
-    filePath: string,
-    requestedLimits: BoundedJsonlTailLimits
-): BoundedJsonlTailResult<T> {
-    const limits = normalizeBoundedJsonlTailLimits(requestedLimits);
-    const stats = fs.statSync(filePath);
-    const bytesRead = Math.min(stats.size, limits.maxBytes);
-    const start = Math.max(0, stats.size - bytesRead);
-    const buffer = Buffer.alloc(bytesRead);
-    const handle = fs.openSync(filePath, 'r');
-    try {
-        let offset = 0;
-        while (offset < bytesRead) {
-            const chunkSize = fs.readSync(
-                handle,
-                buffer,
-                offset,
-                bytesRead - offset,
-                start + offset
-            );
-            if (chunkSize <= 0) {
-                throw new Error(`Bounded JSONL tail changed while reading: ${filePath}`);
-            }
-            offset += chunkSize;
-        }
-    } finally {
-        fs.closeSync(handle);
-    }
-
-    return readBoundedJsonlTailBuffer(buffer, stats.size, limits);
 }
 
 export function readBoundedJsonlTailBuffer<T>(

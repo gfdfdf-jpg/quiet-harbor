@@ -6,6 +6,7 @@ import { readInvocationVerifiedEventIndex, readTaskTimelineValidationQuery } fro
 import { beginValidationTimelineQueryPass, type ValidationTimelineQuery } from '../../gate-runtime/timeline/validation-timeline-query';
 import { countNextStepWork } from '../../core/next-step-measurement';
 import * as path from 'node:path';
+import * as fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { runGit, runGitBinary } from '../../core/git-helpers';
 import { splitNulRecords } from '../../core/git-path-output';
@@ -21,7 +22,13 @@ import { resolveCurrentNoOpPreflightPath as resolveNativePreflightPath } from '.
 import { pathListSha256 } from '../shared/canonical-path-list';
 import { buildScopeContentFingerprint } from '../compile/compile-gate';
 import { freezeValidationRecipe, validationPaths } from './authority';
+import { ValidationInspectionRaceError } from '../../core/project-validation-errors';
+import { recordDeclaredValidationInspectionInputs } from './inspection-observation';
 import type { FrozenValidationRecipe } from '../../core/project-validation-contract';
+import { createIntermediateExecutionPreflightIdentity, getIntermediatePreflightSemanticSha256,
+    isIntermediateExecutionEpochBoundary, readIntermediateExecutionClassification,
+    type IntermediateExecutionPreflightIdentity, type IntermediatePreflightLineageEntry
+} from '../../core/intermediate-execution-preflight-identity';
 
 const MAXIMUM_CONTROL_BYTES = 8 * 1024 * 1024;
 const MAXIMUM_EVENTS = 10_000;
@@ -29,6 +36,34 @@ const MAXIMUM_GIT_EOL_PATHSPEC_CHARS = 16_000;
 interface GitEolMetadata { index: string; worktree: string; attributes: string }
 type ValidationEvent = { event_type: string; details?: Record<string, unknown>; integrity?: { task_sequence?: number } };
 export type ValidationEvidenceInspection = 'active' | 'retained_completed';
+
+function readExecutionClassification(event: ValidationEvent) {
+    return readIntermediateExecutionClassification(event.details?.intermediate_execution_preflight);
+}
+
+function readExecutionWorktree(repoRoot: string): { root: string; identity: string } {
+    const root = fs.realpathSync.native(repoRoot);
+    const rootStat = fs.statSync(root, { bigint: true });
+    const metadata = fs.lstatSync(path.join(root, '.git'), { bigint: true });
+    if (!rootStat.isDirectory() || metadata.isSymbolicLink() || !metadata.isDirectory() && !metadata.isFile())
+        throw new Error('Native execution worktree metadata is unavailable.');
+    const pointer = metadata.isFile() ? readValidationFile(root, '.git', MAXIMUM_CONTROL_BYTES).identity : null;
+    return { root, identity: validationDigest([root, String(rootStat.dev), String(rootStat.ino), String(rootStat.birthtimeNs),
+        String(metadata.dev), String(metadata.ino), String(metadata.birthtimeNs), pointer]) };
+}
+
+function executionEpoch(events: readonly ValidationEvent[], modeIndex: number): ValidationEvent {
+    return events.slice(modeIndex).filter(event => isIntermediateExecutionEpochBoundary(event.event_type, event.details)).at(-1)!;
+}
+
+function executionLineage(events: readonly ValidationEvent[], modeIndex: number): IntermediatePreflightLineageEntry[] {
+    return events.slice(modeIndex + 1).filter(event => event.event_type === 'PREFLIGHT_CLASSIFIED').map(event => {
+        let binding: ReturnType<typeof readExecutionClassification> = null;
+        try { binding = readExecutionClassification(event); } catch { /* Invalid historical bindings cannot bridge a refresh. */ }
+        return { sequence: Number(event.integrity?.task_sequence), preflight_sha256: binding?.preflight_sha256 ?? null,
+            semantic_sha256: binding?.semantic_sha256 ?? null };
+    });
+}
 
 /** Results may be evaluated late; execution recency is established by native START order. */
 export function latestValidationRecipeAttempt<T extends ValidationEvent>(events: readonly T[], recipeId: string): T | undefined {
@@ -80,6 +115,10 @@ export function withValidationEvidenceBatch<T>(options: {
     const observationSha256 = validationDigest(observation);
     const recipes = new Map(options.recipeIds.map(id => [id, freezeValidationRecipe(repoRoot, taskId, id)]));
     const recipeHashes = new Map([...recipes].map(([id, recipe]) => [id, recipe.snapshot_sha256]));
+    if (active && recipes.size) recordDeclaredValidationInspectionInputs(repoRoot, [
+        observation.preflight_path, validationPaths(repoRoot, taskId).timeline, ...observation.changed_files,
+        ...[...recipes.values()].flatMap(recipe => recipe.inputs.map(input => input.path))
+    ], { preflightPath: observation.preflight_path, recipeIds: options.recipeIds });
     const batch = Object.freeze({}) as ValidationEvidenceBatch;
     activeBatches.set(batch, { repoRoot: path.resolve(repoRoot), taskId, inspection,
         events: 'events' in observation ? observation.events : null,
@@ -90,11 +129,13 @@ export function withValidationEvidenceBatch<T>(options: {
             throw new Error('Validation evidence batch requires synchronous read-only inspection');
         for (const [id, hash] of recipeHashes) {
             if (freezeValidationRecipe(repoRoot, taskId, id).snapshot_sha256 !== hash)
-                throw new Error('Validation recipe or source identities changed during batch inspection');
+                throw new ValidationInspectionRaceError('Validation recipe or source identities changed during batch inspection',
+                    'identities', null, options.recipeIds);
         }
         if (validationDigest(active ? readCurrentValidationSnapshot(repoRoot, taskId, inspection)
             : readValidationEventSnapshot(repoRoot, taskId, inspection)) !== observationSha256)
-            throw new Error('Validation timeline or scope changed during batch inspection');
+            throw new ValidationInspectionRaceError('Validation timeline or scope changed during batch inspection', 'timeline',
+                null, options.recipeIds);
         return result;
     } finally { activeBatches.delete(batch); }
 }
@@ -190,12 +231,7 @@ export function readValidationEventSnapshot(repoRoot: string, taskId: string,
     return { ...snapshot, events: cloneJson(snapshot.events) as ValidationEvent[] };
 }
 
-/** Internal immutable evidence; callers that mutate must use the public snapshot above. */
-export function readImmutableValidationEventSnapshot(repoRoot: string, taskId: string,
-    inspection: ValidationEvidenceInspection = 'active'): {
-        events: ValidationEvent[]; preflight_path: string; preflight_sha256: string; scope_content_sha256: string;
-        preflight_sequence: number; timeline_sha256: string; changed_files: string[];
-    } {
+function readValidationContext(repoRoot: string, taskId: string, inspection: ValidationEvidenceInspection) {
     const paths = validationPaths(repoRoot, taskId);
     const status = readTaskQueueStatusToken(readTaskQueueEntries(repoRoot).get(taskId)?.status ?? null);
     if (inspection === 'retained_completed') {
@@ -207,6 +243,47 @@ export function readImmutableValidationEventSnapshot(repoRoot: string, taskId: s
     const timeline = readValidationFile(repoRoot, paths.timeline, MAXIMUM_CONTROL_BYTES);
     const eventInspection = inspectTaskEventFile(path.join(repoRoot, paths.timeline), taskId);
     if (!['PASS', 'PASS_WITH_LEGACY_PREFIX'].includes(eventInspection.status)) throw new Error('Validation timeline integrity failed');
+    return { paths, preflightPath, timeline };
+}
+
+function readBoundPreflight(repoRoot: string, taskId: string, { paths, preflightPath, timeline }: ReturnType<typeof readValidationContext>,
+    classifiedEvent: ValidationEvent) {
+    const classified = classifiedEvent.details;
+    const preflightRelative = path.relative(path.resolve(repoRoot), preflightPath).replace(/\\/gu, '/');
+    const retainedPreflight = readValidationFile(repoRoot, preflightRelative, MAXIMUM_CONTROL_BYTES);
+    const preflight = JSON.parse(retainedPreflight.bytes.toString('utf8')) as Record<string, unknown>;
+    const executionClassification = readExecutionClassification(classifiedEvent);
+    if (executionClassification && (executionClassification.preflight_sha256 !== retainedPreflight.identity.sha256
+        || executionClassification.semantic_sha256 !== getIntermediatePreflightSemanticSha256(preflight)))
+        throw new Error('Native execution classification differs from its canonical preflight.');
+    const executionWorktree = executionClassification ? readExecutionWorktree(repoRoot) : null;
+    const metrics = preflight.metrics as Record<string, unknown> | undefined;
+    if (preflight.task_id !== taskId || !Array.isArray(preflight.changed_files) || !metrics || !classified
+        || metrics.scope_sha256 !== classified.scope_sha256 || metrics.scope_content_sha256 !== classified.scope_content_sha256
+        || metrics.changed_files_sha256 !== pathListSha256(preflight.changed_files as string[]))
+        throw new Error('Validation preflight scope binding changed');
+    const contentFingerprint = classifiedContentFingerprint(repoRoot, String(preflight.detection_source), preflight.changed_files as string[]);
+    if (!contentFingerprint || contentFingerprint !== classified.scope_content_sha256)
+        throw new Error('Validation preflight scope binding changed');
+    if (readValidationFile(repoRoot, paths.timeline, MAXIMUM_CONTROL_BYTES).identity.sha256 !== timeline.identity.sha256) throw new Error('Validation timeline changed during inspection');
+    if (readValidationFile(repoRoot, preflightRelative, MAXIMUM_CONTROL_BYTES).identity.sha256 !== retainedPreflight.identity.sha256)
+        throw new Error('Validation preflight changed during inspection');
+    if (executionWorktree && readExecutionWorktree(repoRoot).identity !== executionWorktree.identity)
+        throw new Error('Native execution worktree changed during inspection.');
+    return { preflight, retainedPreflight, executionWorktree, contentFingerprint };
+}
+
+/** Internal immutable evidence; callers that mutate must use the public snapshot above. */
+export function readImmutableValidationEventSnapshot(repoRoot: string, taskId: string,
+    inspection: ValidationEvidenceInspection = 'active'): {
+        inspection: ValidationEvidenceInspection; events: ValidationEvent[]; timeline_sha256: string;
+        preflight_path: string; preflight_sha256: string; preflight_sequence: number;
+        scope_content_sha256: string; changed_files: string[];
+        execution_preflight_identity: IntermediateExecutionPreflightIdentity | null;
+        execution_preflight_lineage: IntermediatePreflightLineageEntry[];
+    } {
+    const context = readValidationContext(repoRoot, taskId, inspection);
+    const { paths, preflightPath, timeline } = context;
     const timelinePath = path.join(repoRoot, paths.timeline);
     const captured = readInvocationVerifiedEventIndex(timelinePath, taskId);
     // Whitespace-only rows differ in validation JSONL; retain the exact native rejection.
@@ -243,29 +320,22 @@ export function readImmutableValidationEventSnapshot(repoRoot: string, taskId: s
             || typeof completion.preflight_path !== 'string' || path.resolve(completion.preflight_path) !== path.resolve(preflightPath))
             throw new Error('Retained validation inspection lacks current canonical completion binding');
     }
-    const classified = classifiedEvent.details;
-    const preflightRelative = path.relative(path.resolve(repoRoot), preflightPath).replace(/\\/gu, '/');
-    const retainedPreflight = readValidationFile(repoRoot, preflightRelative, MAXIMUM_CONTROL_BYTES);
-    const preflight = JSON.parse(retainedPreflight.bytes.toString('utf8')) as Record<string, unknown>;
-    const metrics = preflight.metrics as Record<string, unknown> | undefined;
-    if (preflight.task_id !== taskId || !Array.isArray(preflight.changed_files) || !metrics || !classified
-        || metrics.scope_sha256 !== classified.scope_sha256 || metrics.scope_content_sha256 !== classified.scope_content_sha256
-        || metrics.changed_files_sha256 !== pathListSha256(preflight.changed_files as string[]))
-        throw new Error('Validation preflight scope binding changed');
-    const contentFingerprint = classifiedContentFingerprint(repoRoot, String(preflight.detection_source), preflight.changed_files as string[]);
-    if (!contentFingerprint || contentFingerprint !== classified.scope_content_sha256)
-        throw new Error('Validation preflight scope binding changed');
-    if (readValidationFile(repoRoot, paths.timeline, MAXIMUM_CONTROL_BYTES).identity.sha256 !== timeline.identity.sha256) throw new Error('Validation timeline changed during inspection');
-    if (readValidationFile(repoRoot, preflightRelative, MAXIMUM_CONTROL_BYTES).identity.sha256 !== retainedPreflight.identity.sha256)
-        throw new Error('Validation preflight changed during inspection');
-    return { events, preflight_path: preflightPath, preflight_sha256: retainedPreflight.identity.sha256,
+    const { preflight, retainedPreflight, executionWorktree, contentFingerprint } =
+        readBoundPreflight(repoRoot, taskId, context, classifiedEvent);
+    const executionIdentity = executionWorktree ? createIntermediateExecutionPreflightIdentity({
+        repoRoot: executionWorktree.root, worktreeIdentity: executionWorktree.identity, taskId,
+        taskModeSha256: validationDigest(events[modeIndex]), epochSha256: validationDigest(executionEpoch(events, modeIndex)),
+        preflight
+    }) : null;
+    return { inspection, events, preflight_path: preflightPath, preflight_sha256: retainedPreflight.identity.sha256,
         changed_files: preflight.changed_files as string[],
         scope_content_sha256: contentFingerprint, preflight_sequence: Number(preflightSequence),
-        timeline_sha256: timeline.identity.sha256 };
+        timeline_sha256: timeline.identity.sha256, execution_preflight_identity: executionIdentity,
+        execution_preflight_lineage: executionLineage(events, modeIndex) };
 }
 
-export type CurrentValidationSnapshot = Omit<ReturnType<typeof readValidationEventSnapshot>, 'events'>
-    & { query: ValidationTimelineQuery };
+export type CurrentValidationSnapshot = Omit<ReturnType<typeof readValidationEventSnapshot>, 'events' | 'execution_preflight_lineage'>
+    & { query: ValidationTimelineQuery; execution_preflight_lineage: readonly IntermediatePreflightLineageEntry[] };
 
 function compactLegacyValidationSnapshot(snapshot: ReturnType<typeof readValidationEventSnapshot>): CurrentValidationSnapshot {
     const { events, ...metadata } = snapshot;
@@ -281,17 +351,8 @@ export function readCurrentValidationSnapshot(repoRoot: string, taskId: string,
     inspection: ValidationEvidenceInspection = 'active'): CurrentValidationSnapshot {
     const legacy = (): CurrentValidationSnapshot => compactLegacyValidationSnapshot(readValidationEventSnapshot(repoRoot, taskId, inspection));
     if (!isInvocationReadObservationActive()) return legacy();
-    const paths = validationPaths(repoRoot, taskId);
-    const status = readTaskQueueStatusToken(readTaskQueueEntries(repoRoot).get(taskId)?.status ?? null);
-    if (inspection === 'retained_completed') {
-        if (status !== 'DONE') throw new Error('Retained validation inspection requires a completed native task');
-    } else if (inspection !== 'active' || (status !== 'IN_PROGRESS' && status !== 'IN_REVIEW')) {
-        throw new Error('Validation requires an active native task');
-    }
-    const preflightPath = resolveNativePreflightPath(repoRoot, taskId);
-    const timeline = readValidationFile(repoRoot, paths.timeline, MAXIMUM_CONTROL_BYTES);
-    const eventInspection = inspectTaskEventFile(path.join(repoRoot, paths.timeline), taskId);
-    if (!['PASS', 'PASS_WITH_LEGACY_PREFIX'].includes(eventInspection.status)) throw new Error('Validation timeline integrity failed');
+    const context = readValidationContext(repoRoot, taskId, inspection);
+    const { paths, preflightPath, timeline } = context;
     const projected = readTaskTimelineValidationQuery(path.join(repoRoot, paths.timeline), taskId, true);
     if (!projected) return legacy();
     if (projected.sha256 !== timeline.identity.sha256) throw new Error('Validation timeline changed during inspection');
@@ -307,22 +368,14 @@ export function readCurrentValidationSnapshot(repoRoot: string, taskId: string,
             || typeof completion.preflight_path !== 'string' || path.resolve(completion.preflight_path) !== path.resolve(preflightPath))
             throw new Error('Retained validation inspection lacks current canonical completion binding');
     }
-    const classified = classifiedEvent!.details as Record<string, unknown> | undefined;
-    const preflightRelative = path.relative(path.resolve(repoRoot), preflightPath).replace(/\\/gu, '/');
-    const retainedPreflight = readValidationFile(repoRoot, preflightRelative, MAXIMUM_CONTROL_BYTES);
-    const preflight = JSON.parse(retainedPreflight.bytes.toString('utf8')) as Record<string, unknown>;
-    const metrics = preflight.metrics as Record<string, unknown> | undefined;
-    if (preflight.task_id !== taskId || !Array.isArray(preflight.changed_files) || !metrics || !classified
-        || metrics.scope_sha256 !== classified.scope_sha256 || metrics.scope_content_sha256 !== classified.scope_content_sha256
-        || metrics.changed_files_sha256 !== pathListSha256(preflight.changed_files as string[]))
-        throw new Error('Validation preflight scope binding changed');
-    const contentFingerprint = classifiedContentFingerprint(repoRoot, String(preflight.detection_source), preflight.changed_files as string[]);
-    if (!contentFingerprint || contentFingerprint !== classified.scope_content_sha256)
-        throw new Error('Validation preflight scope binding changed');
-    if (readValidationFile(repoRoot, paths.timeline, MAXIMUM_CONTROL_BYTES).identity.sha256 !== timeline.identity.sha256) throw new Error('Validation timeline changed during inspection');
-    if (readValidationFile(repoRoot, preflightRelative, MAXIMUM_CONTROL_BYTES).identity.sha256 !== retainedPreflight.identity.sha256)
-        throw new Error('Validation preflight changed during inspection');
-    return { query, preflight_path: preflightPath, preflight_sha256: retainedPreflight.identity.sha256,
+    const { preflight, retainedPreflight, executionWorktree, contentFingerprint } =
+        readBoundPreflight(repoRoot, taskId, context, classifiedEvent as ValidationEvent);
+    const executionIdentity = executionWorktree ? createIntermediateExecutionPreflightIdentity({
+        repoRoot: executionWorktree.root, worktreeIdentity: executionWorktree.identity, taskId,
+        taskModeSha256: validationDigest(query.modeEvent), epochSha256: validationDigest(query.executionEpochEvent), preflight
+    }) : null;
+    return { inspection, query, execution_preflight_identity: executionIdentity,
+        execution_preflight_lineage: query.executionPreflightLineage, preflight_path: preflightPath, preflight_sha256: retainedPreflight.identity.sha256,
         changed_files: preflight.changed_files as string[],
         scope_content_sha256: contentFingerprint, preflight_sequence: Number(preflightSequence),
         timeline_sha256: timeline.identity.sha256 };

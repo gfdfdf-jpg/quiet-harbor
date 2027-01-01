@@ -1,7 +1,6 @@
 export {
     acquireFilesystemLock,
     acquireFilesystemLockAsync,
-    buildLockWaitDiagnostics,
     classifyLockContention,
     cleanupStaleTaskEventLocks,
     filesystemLockRequiresExplicitForeignHostRecovery,
@@ -18,7 +17,6 @@ export {
     type LockInspectionResult,
     type LockOptions,
     type LockOwnerMetadata,
-    type LockWaitDiagnostics,
     type TaskEventLockCleanupResult,
     type TaskEventLockHealth,
     type TaskEventLockScanResult,
@@ -35,10 +33,15 @@ export {
 } from './task-events-helpers';
 export {
     inspectTaskEventFile,
-    normalizeIntegrityValue,
     type InspectTaskEventOptions,
     type InspectTaskEventResult
 } from './task-events-integrity';
+export {
+    isAuthenticatedTaskHistoryStatus,
+    isSignedTaskEvent,
+    signedTaskHistoryEntries,
+    signedTaskHistoryEvents
+} from './task-history-authentication';
 export {
     MAX_TASK_TIMELINE_SNAPSHOT_BYTES,
     readTaskTimelineBoundedJsonlTail,

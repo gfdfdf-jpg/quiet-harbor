@@ -3,7 +3,6 @@ import * as path from 'node:path';
 
 import { pathExists } from '../core/filesystem';
 import {
-    BASELINE_SKILL_DIRECTORIES,
     normalizeNonNegativeInteger,
     normalizeOptionalString,
     normalizeRequiredString,
@@ -206,8 +205,4 @@ export function tryBuildLiveSkillEntry(
     } catch {
         return null;
     }
-}
-
-export function isBaselineSkillDirectory(skillId: string): boolean {
-    return BASELINE_SKILL_DIRECTORIES.includes(skillId);
 }

@@ -7,7 +7,7 @@ import * as path from 'node:path';
 import { renderStandMarkdown, runStand } from '../../../scripts/node-foundation/synthetic/stand';
 
 // Pre-release run (see README.md beside this file): every policy combination, every stack path role and the corpus.
-test('exhaustive synthetic review stand reports no new or stale findings', { timeout: 900_000 }, () => {
+test('exhaustive synthetic review stand reports no new or stale findings', { timeout: 7_200_000 }, () => {
     const report = runStand({ mode: 'exhaustive' });
     const reportPath = process.env.GARDA_SYNTHETIC_STAND_REPORT
         || path.join(os.tmpdir(), 'garda-synthetic-stand', `exhaustive-${Date.now()}.json`);

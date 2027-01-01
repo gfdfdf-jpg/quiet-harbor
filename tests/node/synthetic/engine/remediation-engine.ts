@@ -161,7 +161,9 @@ export function expectScenario(scenario: EngineScenario): EngineExpectation {
         || edits.some((edit) => edit.operation === 'added' && !expectedForRole(edit.role, edit.operation, edit.changedLines).isTest);
     const nonEditRequiresFull = edits.some((edit) => edit.operation !== 'modified'
         && !(edit.operation === 'added' && expectedForRole(edit.role, edit.operation, edit.changedLines).isTest));
-    const failedLaneMode = documentsOnly || nonEditRequiresFull || owners.includes(scenario.failedLane as typeof owners[number]) ? 'FULL' : expectedMode({
+    // A reviewed file that left the task diff (reverted to HEAD) cannot match a DELTA contract, so the failed
+    // review runs FULL even for a test or document, which still widens no other review (scopeMembershipChanged).
+    const failedLaneMode = documentsOnly || nonEditRequiresFull || scenario.leftScope !== undefined || owners.includes(scenario.failedLane as typeof owners[number]) ? 'FULL' : expectedMode({
         lane: scenario.failedLane,
         category,
         changedFiles: edits.length,
@@ -286,7 +288,7 @@ export function observeScenario(scenario: EngineScenario): EngineObservation {
             modePolicyValidationInputs: inputs.modePolicyValidationInputs,
             requiredReviews,
             reviewExecutionPolicyMode: 'strict_sequential',
-            // Every task carries this graph unless its profile declares one.
+            // A compatibility graph (no profile declaration); it re-opens no downstream lanes in any execution mode.
             reviewDependencyGraph: compileReviewDependencyGraph({
                 catalogLaneIds: [...REVIEW_LANES],
                 activeLaneIds: [...REVIEW_LANES],

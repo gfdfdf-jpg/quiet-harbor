@@ -4,9 +4,11 @@ import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 
 import { redactSecretText } from '../../core/redaction';
+import { buildTaskResetEnablementCommand } from '../../core/task-reset-availability';
 import { writeReviewArtifactText } from '../../gate-runtime/review-artifacts';
 import {
-    resolveBundleNameForTarget
+    resolveBundleNameForTarget,
+    UNCONFIGURED_FULL_SUITE_VALIDATION_COMMAND
 } from '../../core/constants';
 import {
     allocateParentDerivedTaskIds
@@ -17,6 +19,8 @@ import {
 import {
     normalizePath
 } from '../shared/helpers';
+import { resolveEventsRoot, resolveReviewsRoot } from '../task-audit/task-audit-summary-collectors';
+import { readAutoSplitParentTaskId } from '../task-mode/decomposition-children-materialization';
 import {
     formatNextStepInlineList,
     formatNextStepInlineValue,
@@ -45,8 +49,7 @@ const REVIEW_CYCLE_OPERATOR_CHOICES = Object.freeze([
 const REVIEW_CYCLE_OPERATOR_CHOICE_GUIDANCE = Object.freeze([
     'allow_one_more_cycle: task-scoped one-shot runtime approval; writes runtime evidence only and does not edit workflow-config.json',
     'raise_limits: permanent repo-local workflow-config change through workflow set; requires separate operator approval and changes future runs',
-    'split_task/create_follow_up_tasks: decompose work into child or follow-up tasks instead of increasing limits',
-    'mark_blocked: stop the current task attempt and preserve the blocker'
+    'split_task/create_follow_up_tasks: decompose work into child or follow-up tasks instead of increasing limits'
 ]);
 
 const REVIEW_CYCLE_AUTO_SPLIT_TEMPLATE_PATH = 'template/docs/prompts/review-cycle-auto-split.md';
@@ -58,7 +61,7 @@ interface ReviewCycleAutoSplitStateProjection {
     currentState: ReviewCycleAutoSplitCurrentState;
     stateNextAction: NextStepReviewCycleAutoSplitPrompt['state_next_action'];
     nextActionCommand: string;
-    validationLaneCommand: string;
+    validationLaneCommand: string | null;
     restorePreviewCommand: string;
     checkpointInspectionCommand: string;
     restoreApplyCommand: string;
@@ -170,6 +173,9 @@ function buildReviewCycleAutoSplitPromptContent(
         kind: 'followup',
         count: 1
     })[0];
+    const validationRoute = state.validationLaneCommand
+        ? `next_action=run_validation_lane; command=\`${state.validationLaneCommand}\``
+        : null;
     const replacements: Record<string, string> = {
         TASK_ID: taskId,
         GUARD_REASON: formatNextStepInlineValue(sanitizeReviewCycleAutoSplitSummary(evaluation)),
@@ -185,7 +191,8 @@ function buildReviewCycleAutoSplitPromptContent(
         WORK_PACKAGE_CONTRACT_PATH: `\`${state.workPackageContractPath}\``,
         NEXT_ACTION: state.stateNextAction,
         NEXT_ACTION_COMMAND: `\`${state.nextActionCommand}\``,
-        VALIDATION_LANE_COMMAND: `\`${state.validationLaneCommand}\``,
+        NO_DIFF_ROUTE: validationRoute ?? `next_action=inspect_split_scope; command=\`${state.checkpointInspectionCommand}\``,
+        VALIDATION_LANE_ROUTE: validationRoute ?? 'next_action=skip_validation_lane; reason=no_validation_command',
         RESTORE_PREVIEW_COMMAND: `\`${state.restorePreviewCommand}\``,
         CHECKPOINT_INSPECTION_COMMAND: `\`${state.checkpointInspectionCommand}\``,
         RESTORE_APPLY_COMMAND: `\`${state.restoreApplyCommand}\``,
@@ -220,7 +227,9 @@ function buildReviewCycleAutoSplitStateProjection(params: {
         : capturedFileCount > 0
             ? 'suspended_manifest'
             : 'no_diff';
-    const validationLaneCommand = params.fullSuiteCommand;
+    // The navigator already prefers a current task selection. A disabled project suite can still have a real command.
+    const command = params.fullSuiteCommand.trim();
+    const validationLaneCommand = command && command !== UNCONFIGURED_FULL_SUITE_VALIDATION_COMMAND ? command : null;
     const manifestPath = capture?.manifest_path;
     const restorePreviewCommand = manifestPath
         ? `${params.cliPrefix} gate restore-split-required-wip --task-id "${params.taskId}" --manifest-path "${manifestPath}" --dry-run --repo-root "."`
@@ -233,11 +242,11 @@ function buildReviewCycleAutoSplitStateProjection(params: {
     const stateNextAction = currentState === 'suspended_manifest'
         ? 'preview_restore'
         : currentState === 'no_diff'
-            ? 'run_validation_lane'
+            ? (validationLaneCommand ? 'run_validation_lane' : 'inspect_split_scope')
             : 'inspect_checkpoint_scope';
     const nextActionCommand = currentState === 'suspended_manifest'
         ? restorePreviewCommand
-        : currentState === 'no_diff'
+        : currentState === 'no_diff' && validationLaneCommand
             ? validationLaneCommand
             : checkpointInspectionCommand;
     return {
@@ -297,7 +306,7 @@ export function materializeReviewCycleAutoSplitPrompt(params: {
         instructions: [
             'inspect_actual_split_required_state',
             'define_root_cause_work_package_contract',
-            'run_validation_lane_before_child_creation',
+            state.validationLaneCommand ? 'run_validation_lane_before_child_creation' : 'skip_validation_lane_no_command',
             'create_parent_derived_child_tasks'
         ],
         constraints: [
@@ -313,7 +322,10 @@ export function materializeReviewCycleAutoSplitPrompt(params: {
 
 export function buildReviewCycleOperatorBlock(
     evaluation: ReviewCycleGuardEvaluation,
-    latestFailedReview: NextStepReviewCycleLatestFailedReview | null
+    latestFailedReview: NextStepReviewCycleLatestFailedReview | null,
+    { cliPrefix, taskId, repoRoot, eventsRoot, reviewsRoot }: {
+        cliPrefix: string; taskId: string; repoRoot: string; eventsRoot: string; reviewsRoot: string;
+    }
 ): NextStepReviewCycleBlock {
     const countsByReviewType = Object.fromEntries(
         Object.entries(evaluation.counts_by_review_type)
@@ -332,14 +344,28 @@ export function buildReviewCycleOperatorBlock(
         violation.metric === 'failed_non_test_review_count'
         || violation.metric === 'total_non_test_review_count'
     );
-    const autoSplitEnabled = evaluation.action === 'BLOCK_FOR_OPERATOR_DECISION'
+    const autoSplitConfigured = evaluation.action === 'BLOCK_FOR_OPERATOR_DECISION'
         && evaluation.violations.length > 0
         && evaluation.active
         && hasReviewCyclePressureViolation
         && evaluation.auto_split_enabled;
+    // An auto-split runs one level deep: a child it created goes to the operator decision instead of splitting again.
+    const autoSplitParentTaskId = autoSplitConfigured
+        ? readAutoSplitParentTaskId(reviewsRoot, taskId, readTaskQueueEntries(repoRoot).get(taskId)?.notes)
+        : null;
+    const autoSplitEnabled = autoSplitConfigured && !autoSplitParentTaskId;
     const reason = autoSplitEnabled
         ? sanitizeReviewCycleAutoSplitSummary(evaluation)
-        : evaluation.summary_line;
+        : autoSplitParentTaskId
+            ? `${evaluation.summary_line}; no repeated auto-split: ${taskId} was itself created by the auto-split of `
+                + `${autoSplitParentTaskId}, so the operator chooses how to continue`
+            : evaluation.summary_line;
+    const resetRoots = [
+        path.relative(resolveEventsRoot(repoRoot), eventsRoot)
+            ? ` --events-root ${quoteCommandValue(toRepoDisplayPath(repoRoot, eventsRoot))}` : '',
+        path.relative(resolveReviewsRoot(repoRoot), reviewsRoot)
+            ? ` --reviews-root ${quoteCommandValue(toRepoDisplayPath(repoRoot, reviewsRoot))}` : ''
+    ].join('');
 
     return {
         kind: 'review_cycle_guard',
@@ -365,7 +391,12 @@ export function buildReviewCycleOperatorBlock(
         excluded_review_types: evaluation.excluded_review_types,
         latest_failed_review: latestFailedReview,
         choices: [...REVIEW_CYCLE_OPERATOR_CHOICES],
-        operator_choice_guidance: [...REVIEW_CYCLE_OPERATOR_CHOICE_GUIDANCE],
+        operator_choice_guidance: [
+            ...REVIEW_CYCLE_OPERATOR_CHOICE_GUIDANCE,
+            'mark_blocked: the operator records the blocker in the task notes and stops this attempt. From the project root, '
+                + `if reset is disabled, approve and run ${buildTaskResetEnablementCommand(cliPrefix)} with the UTC timestamp of approval. `
+                + `Then run ${cliPrefix} gate task-reset --task-id ${quoteCommandValue(taskId)} --reopen --confirm --repo-root "."${resetRoots}`
+        ],
         auto_split_prompt: null
     };
 }

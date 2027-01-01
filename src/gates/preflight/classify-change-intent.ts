@@ -1,3 +1,5 @@
+import { withoutNonSecurityTerms } from './trigger-name-tokens';
+
 export function hasPerformanceSensitiveCacheIntent(taskIntent: string): boolean {
     return /\b(ttl|time-to-live|expir(?:y|ation|e)|evict(?:ion)?|lru|lfu|hit[-\s]?rate|miss[-\s]?rate|warm(?:up|-up)?|latency|throughput|performance|perf|benchmark|profil(?:e|ing)|redis|memcached|hot[-\s]?path|memory|size[-\s]?limit)\b/i.test(taskIntent);
 }
@@ -63,7 +65,7 @@ const FILESYSTEM_ALIAS_INCIDENTAL_SCOPE_PATTERN =
 const FILESYSTEM_ALIAS_MIXED_INTENT_CLAUSE_SEPARATOR_PATTERN =
     /\s+(?:and|plus|then|while|alongside)\s+|[,;:]\s*(?:then\s+)?|\s+[—–-]\s+/i;
 const LEGACY_SECURITY_RUNTIME_INTENT_PATTERN =
-    /\b(webhook|oauth2?|openid|oidc|jwt|token|credential|credentials|secret|callback|callback ownership|telegram bot api|bot api|file[-\s]?download|download token|sanitize(?:d)?[-\s]?observability|secret[-\s]?safe[-\s]?observability|redact(?:ion)?|pii|auth(?:entication|orization)?)\b/i;
+    /\b(webhook|oauth2?|openid|oidc|jwt|token|session[-\s]+(?:lifetime|expir(?:y|ation)|timeout|cookie)|credential|credentials|secret|callback|callback ownership|telegram bot api|bot api|file[-\s]?download|download token|sanitize(?:d)?[-\s]?observability|secret[-\s]?safe[-\s]?observability|redact(?:ion)?|pii|auth(?:entication|orization)?)\b/i;
 
 function hasRecoveryControlPlaneChangeIntent(taskIntent: string): boolean {
     if (OPERATIONAL_REVIEW_CYCLE_RESTART_PATTERN.test(taskIntent)) {
@@ -201,7 +203,7 @@ export function classifySecurityReviewIntent(taskIntent: string): SecurityReview
         reason !== 'explicit_security_follow_up_prefix'
         && reason !== 'explicit_security_review_request'
     );
-    if (!substantiveReasonFound && LEGACY_SECURITY_RUNTIME_INTENT_PATTERN.test(normalizedIntent)) {
+    if (!substantiveReasonFound && LEGACY_SECURITY_RUNTIME_INTENT_PATTERN.test(withoutNonSecurityTerms(normalizedIntent))) {
         reasons.push('security_sensitive_runtime_intent');
     }
 
@@ -215,18 +217,22 @@ export function hasSecurityReviewIntent(taskIntent: string): boolean {
     return classifySecurityReviewIntent(taskIntent).triggered;
 }
 
+/** Everyday words such as contract, request, queue or cleanup are left out: the changed files or an explicit declaration decide there. */
 export function hasApiReviewIntent(taskIntent: string): boolean {
-    return /\b(api|public webhook|webhook|callback|endpoint|route|handler|controller|request|response|dto|contract|openapi|swagger|graphql|telegram bot api|file[-\s]?download)\b/i.test(taskIntent);
+    return /\b(api|webhook|callback|handler|controller|dto|openapi|swagger|graphql|file[-\s]?download)\b/i.test(taskIntent)
+        || /\b(?:https?|rest(?:ful)?|public|private|web)[-\s]+(?:endpoints?|routes?|contracts?)\b/i.test(taskIntent)
+        || /\b(?:request|response)[-\s]+(?:contracts?|schemas?|payloads?)\b/i.test(taskIntent)
+        || /\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+\//u.test(taskIntent);
 }
 
 export function hasPerformanceReviewIntent(taskIntent: string): boolean {
-    const directIntent = /\b(performance|perf|queue|worker|workers|job queue|retry[-\s]?storm|retry storm|backoff|throttle|rate[-\s]?limit|throughput|latency|concurrency|parallelism|pool|batch|bulkhead)\b/i;
+    const directIntent = /\b(performance|perf|job queue|retry[-\s]?storm|retry storm|backoff|throttle|rate[-\s]?limit|throughput|latency|concurrency|parallelism|pool|bulkhead)\b/i;
     const memoryIntent = /(?:\b(?:memory|heap)\b.{0,40}\b(?:allocat(?:e|ed|ing|ion|ions)|consumption|footprint|growth|leak|limit|peak|pressure|usage)\b|\b(?:allocat(?:e|ed|ing|ion|ions)|consumption|footprint|growth|leak|limit|peak|pressure|usage)\b.{0,40}\b(?:memory|heap)\b)/i;
     return directIntent.test(taskIntent) || memoryIntent.test(taskIntent);
 }
 
 export function hasRefactorIntent(taskIntent: string): boolean {
-    return /\b(refactor|cleanup|restructure|extract|rename|modularization|modularize|decompose|simplify)\b/i.test(taskIntent)
+    return /\b(refactor|restructure|extract|modularization|modularize|decompose|simplify)\b/i.test(taskIntent)
         || /\bsplit\b.{0,80}\b(module|modules|component|components|renderer|renderers|helper|helpers|class|classes|function|functions)\b.{0,80}\b(out|from)\b/i.test(taskIntent)
         || /\bsplit\b.{0,80}\binto\b.{0,80}\b(module|modules|component|components|renderer|renderers|helper|helpers|class|classes|function|functions)\b/i.test(taskIntent);
 }

@@ -11,7 +11,9 @@ test('gate help does not load execution handler modules', () => {
         });
     `, gateModule], { encoding: 'utf8' });
     assert.equal(run.status, 0, run.stderr);
-    assert.match(run.stdout, /Available gates:/);
+    // Command help prints a styled "Available gates" section heading followed by one gate per line.
+    assert.match(run.stdout, /Available gates/);
+    assert.match(run.stdout, /^ {2}next-step$/mu);
     assert.deepEqual(JSON.parse(run.stderr), []);
 });
 

@@ -25,6 +25,9 @@ export interface TaskModePlanMetadata {
     plan_path: string;
     plan_sha256: string;
     plan_summary: string;
+    scope_files?: string[];
+    /** Known at plan admission; read back only from the authenticated task entry. */
+    has_required_validation_commands?: boolean;
 }
 
 export interface TaskModeMarkdownWorkingPlanMetadata {
@@ -125,6 +128,8 @@ export interface TaskModeEvidenceResult {
     task_id: string | null;
     evidence_path: string | null;
     timeline_artifact_path: string | null;
+    /** The digest the entry event recorded for its artifact; null for an entry of an earlier version. */
+    timeline_artifact_sha256?: string | null;
     timeline_declares_runtime_identity_metadata: boolean;
     timeline_declares_start_banner: boolean;
     timeline_start_banner: string | null;

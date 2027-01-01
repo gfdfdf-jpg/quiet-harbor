@@ -1,10 +1,10 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { parseParentCompletionPolicy, type ParentCompletionPolicy } from '../../core/parent-completion-policy';
+import { createHash } from 'node:crypto';
+import { readInvocationFileBytes } from '../../core/invocation-file-observation';
 
 import { assertValidTaskId } from '../../gate-runtime/task-events';
 import {
-    fileSha256,
     isPathRealpathInsideRoot,
     joinOrchestratorPath,
     normalizePath,
@@ -12,67 +12,28 @@ import {
     stringSha256,
     toStringArray
 } from '../shared/helpers';
+import { validateStrictDecompositionWorkPackageFindingSources } from './strict-decomposition-work-package-contract';
 import {
-    normalizeStrictDecompositionWorkPackageContract,
-    STRICT_DECOMPOSITION_REVIEW_TYPES,
-    validateStrictDecompositionWorkPackageFindingSources,
-    type StrictDecompositionReviewType,
-    type StrictDecompositionWorkPackageContract
-} from './strict-decomposition-work-package-contract';
+    resolveEffectiveStrictDecompositionFileCap,
+    type StrictDecompositionRecheckBaseline
+} from './strict-decomposition-plan-conformance';
+import { buildStrictDecompositionDecisionArtifact, normalizeShortKebab } from './strict-decomposition-decision-artifact';
 
 export {
     STRICT_DECOMPOSITION_REVIEW_TYPES,
     type StrictDecompositionReviewType,
     type StrictDecompositionWorkPackageContract
 } from './strict-decomposition-work-package-contract';
-
-export const STRICT_DECOMPOSITION_DECISIONS = Object.freeze([
-    'atomic',
-    'single-cycle',
-    'split-required'
-] as const);
-
-export type StrictDecompositionDecision = (typeof STRICT_DECOMPOSITION_DECISIONS)[number];
-
-export interface StrictDecompositionProposedChild {
-    task_id: string;
-    profile: string;
-}
-
-export interface StrictDecompositionDecisionArtifact {
-    parent_completion_policy?: ParentCompletionPolicy;
-    timestamp_utc: string;
-    event_source: 'strict-decomposition-decision';
-    task_id: string;
-    status: 'PASSED';
-    outcome: 'PASS';
-    decision: StrictDecompositionDecision;
-    task_profile: string;
-    task_summary: string;
-    task_summary_sha256: string;
-    reason: string;
-    scope_risk: string;
-    expected_review_types: StrictDecompositionReviewType[];
-    expected_review_types_declared_none: boolean;
-    atomicity_constraints: string[];
-    proposed_children: StrictDecompositionProposedChild[];
-    work_package_contract: StrictDecompositionWorkPackageContract | null;
-    work_package_contract_sha256: string | null;
-}
-
-export interface BuildStrictDecompositionDecisionArtifactOptions {
-    parentCompletionPolicy?: unknown;
-    taskId: unknown;
-    decision: unknown;
-    taskSummary: unknown;
-    taskProfile?: unknown;
-    reason: unknown;
-    scopeRisk: unknown;
-    expectedReviewTypes?: unknown;
-    atomicityConstraints?: unknown;
-    proposedChildTaskIds?: unknown;
-    workPackageContract?: unknown;
-}
+export {
+    buildStrictDecompositionDecisionArtifact,
+    normalizeEstimatedChangedFiles,
+    normalizeStrictDecompositionDecision,
+    STRICT_DECOMPOSITION_DECISIONS,
+    type BuildStrictDecompositionDecisionArtifactOptions,
+    type StrictDecompositionDecision,
+    type StrictDecompositionDecisionArtifact,
+    type StrictDecompositionProposedChild
+} from './strict-decomposition-decision-artifact';
 
 export interface StrictDecompositionDecisionEvidenceResult {
     task_id: string | null;
@@ -93,107 +54,9 @@ export interface StrictDecompositionDecisionEvidenceResult {
     finding_obligation_ids: string[];
     work_package_contract_sha256: string | null;
     reason: string | null;
-}
-
-function normalizeShortKebab(value: unknown): string {
-    return String(value || '').trim().toLowerCase().replace(/[\s_]+/g, '-');
-}
-
-export function normalizeStrictDecompositionDecision(value: unknown): StrictDecompositionDecision {
-    const normalized = normalizeShortKebab(value);
-    if (STRICT_DECOMPOSITION_DECISIONS.includes(normalized as StrictDecompositionDecision)) {
-        return normalized as StrictDecompositionDecision;
-    }
-    throw new Error(`Decision must be one of: ${STRICT_DECOMPOSITION_DECISIONS.join(', ')}.`);
-}
-
-function normalizeExpectedReviewTypes(value: unknown): {
-    expected_review_types: StrictDecompositionReviewType[];
-    expected_review_types_declared_none: boolean;
-} {
-    const rawValues = toStringArray(value, { trimValues: true })
-        .flatMap((entry) => String(entry).split(/[\r\n,;]+/))
-        .map((entry) => normalizeShortKebab(entry))
-        .filter(Boolean);
-    const uniqueValues = [...new Set(rawValues)];
-
-    if (uniqueValues.length === 0) {
-        throw new Error('ExpectedReviewType is required; pass at least one review type or "none".');
-    }
-    if (uniqueValues.includes('none')) {
-        if (uniqueValues.length > 1) {
-            throw new Error('ExpectedReviewType "none" cannot be combined with concrete review types.');
-        }
-        return {
-            expected_review_types: [],
-            expected_review_types_declared_none: true
-        };
-    }
-
-    const invalidValues = uniqueValues.filter(
-        (entry) => !STRICT_DECOMPOSITION_REVIEW_TYPES.includes(entry as StrictDecompositionReviewType)
-    );
-    if (invalidValues.length > 0) {
-        throw new Error(
-            `ExpectedReviewType contains unsupported value(s): ${invalidValues.join(', ')}. ` +
-            `Valid values: ${STRICT_DECOMPOSITION_REVIEW_TYPES.join(', ')}, none.`
-        );
-    }
-    return {
-        expected_review_types: uniqueValues as StrictDecompositionReviewType[],
-        expected_review_types_declared_none: false
-    };
-}
-
-function normalizeAtomicityConstraints(value: unknown): string[] {
-    const constraints = toStringArray(value, { trimValues: true })
-        .flatMap((entry) => String(entry).split(/[\r\n;]+/))
-        .map((entry) => entry.trim())
-        .filter(Boolean);
-    const uniqueConstraints = [...new Set(constraints)];
-    if (uniqueConstraints.length === 0) {
-        throw new Error('AtomicityConstraint is required; use "none" only when there is no atomicity constraint.');
-    }
-    for (const constraint of uniqueConstraints) {
-        if (constraint.length < 4) {
-            throw new Error('AtomicityConstraint entries must be at least 4 characters.');
-        }
-    }
-    return uniqueConstraints;
-}
-
-function normalizeProposedChildTaskIds(taskId: string, decision: StrictDecompositionDecision, value: unknown): string[] {
-    const childIds = toStringArray(value, { trimValues: true })
-        .flatMap((entry) => String(entry).split(/[\r\n,;]+/))
-        .map((entry) => entry.trim())
-        .filter(Boolean);
-    const uniqueChildIds = [...new Set(childIds)];
-
-    if (decision === 'split-required' && childIds.length !== uniqueChildIds.length) {
-        throw new Error('Decision split-required requires unique ProposedChildTaskId values.');
-    }
-    if (decision === 'split-required' && uniqueChildIds.length < 2) {
-        throw new Error('Decision split-required requires at least two ProposedChildTaskId values.');
-    }
-
-    return uniqueChildIds.map((childId) => {
-        const normalizedChildId = assertValidTaskId(childId);
-        if (!normalizedChildId.toLowerCase().startsWith(`${taskId.toLowerCase()}-`)) {
-            throw new Error(`ProposedChildTaskId '${normalizedChildId}' must be parent-derived from '${taskId}'.`);
-        }
-        if (normalizedChildId.toLowerCase() === taskId.toLowerCase()) {
-            throw new Error('ProposedChildTaskId must not equal the parent task id.');
-        }
-        return normalizedChildId;
-    });
-}
-
-function validateNonEmptyField(value: unknown, label: string, minimumLength = 12): string {
-    const text = String(value || '').trim();
-    if (text.length < minimumLength) {
-        throw new Error(`${label} is required and must be at least ${minimumLength} characters.`);
-    }
-    return text;
+    estimated_changed_files: number | null;
+    plan_file_cap: number | null;
+    recheck_baseline: StrictDecompositionRecheckBaseline | null;
 }
 
 export function resolveStrictDecompositionDecisionArtifactPath(
@@ -218,81 +81,6 @@ export function resolveStrictDecompositionDecisionArtifactPath(
     return joinOrchestratorPath(repoRoot, path.join('runtime', 'reviews', `${taskId}-strict-decomposition-decision.json`));
 }
 
-export function buildStrictDecompositionDecisionArtifact(
-    options: BuildStrictDecompositionDecisionArtifactOptions
-): StrictDecompositionDecisionArtifact {
-    const taskId = assertValidTaskId(options.taskId);
-    const decision = normalizeStrictDecompositionDecision(options.decision);
-    const taskProfile = normalizeShortKebab(options.taskProfile || 'strict');
-    if (!taskProfile) {
-        throw new Error('TaskProfile is required for guarded decomposition decisions.');
-    }
-    const taskSummary = validateNonEmptyField(options.taskSummary, 'TaskSummary');
-    const reason = validateNonEmptyField(options.reason, 'Reason');
-    const scopeRisk = validateNonEmptyField(options.scopeRisk, 'ScopeRisk');
-    const expectedReviews = normalizeExpectedReviewTypes(options.expectedReviewTypes);
-    const atomicityConstraints = normalizeAtomicityConstraints(options.atomicityConstraints);
-    const rawProposedChildTaskIds = toStringArray(options.proposedChildTaskIds, { trimValues: true })
-        .flatMap((entry) => String(entry).split(/[\r\n,;]+/))
-        .map((entry) => entry.trim())
-        .filter(Boolean);
-    let proposedChildTaskIds = rawProposedChildTaskIds.length > 0 || decision !== 'split-required'
-        ? normalizeProposedChildTaskIds(taskId, decision, rawProposedChildTaskIds)
-        : [];
-    const workPackageContract = decision === 'split-required'
-        ? normalizeStrictDecompositionWorkPackageContract(
-            taskId,
-            options.workPackageContract,
-            expectedReviews.expected_review_types,
-            taskProfile
-        )
-        : null;
-    const childProfile = workPackageContract?.work_packages[0]?.profile || 'strict';
-    if (decision !== 'split-required' && options.workPackageContract != null) {
-        throw new Error('WorkPackageContract is only allowed for decision split-required.');
-    }
-    if (workPackageContract) {
-        const contractTaskIds = workPackageContract.work_packages.map((entry) => entry.task_id);
-        if (proposedChildTaskIds.length === 0) {
-            proposedChildTaskIds = normalizeProposedChildTaskIds(taskId, decision, contractTaskIds);
-        } else if (
-            proposedChildTaskIds.length !== contractTaskIds.length
-            || proposedChildTaskIds.some((childTaskId) => !contractTaskIds.includes(childTaskId))
-        ) {
-            throw new Error('ProposedChildTaskId values must exactly match WorkPackageContract work package task ids.');
-        }
-    }
-    const workPackageContractSha256 = workPackageContract
-        ? stringSha256(JSON.stringify(workPackageContract))
-        : null;
-    const proposedChildren = proposedChildTaskIds.map((childTaskId) => ({
-        task_id: childTaskId,
-        profile: childProfile
-    }));
-
-    return {
-        timestamp_utc: new Date().toISOString(),
-        ...(decision === 'split-required' && options.parentCompletionPolicy !== undefined
-            ? { parent_completion_policy: parseParentCompletionPolicy(options.parentCompletionPolicy) } : {}),
-        event_source: 'strict-decomposition-decision',
-        task_id: taskId,
-        status: 'PASSED',
-        outcome: 'PASS',
-        decision,
-        task_profile: taskProfile,
-        task_summary: taskSummary,
-        task_summary_sha256: stringSha256(taskSummary) || '',
-        reason,
-        scope_risk: scopeRisk,
-        expected_review_types: expectedReviews.expected_review_types,
-        expected_review_types_declared_none: expectedReviews.expected_review_types_declared_none,
-        atomicity_constraints: atomicityConstraints,
-        proposed_children: proposedChildren,
-        work_package_contract: workPackageContract,
-        work_package_contract_sha256: workPackageContractSha256
-    };
-}
-
 function buildUnknownEvidence(taskId: string | null): StrictDecompositionDecisionEvidenceResult {
     return {
         task_id: taskId,
@@ -312,8 +100,132 @@ function buildUnknownEvidence(taskId: string | null): StrictDecompositionDecisio
         work_package_root_cause_areas: [],
         finding_obligation_ids: [],
         work_package_contract_sha256: null,
-        reason: null
+        reason: null,
+        estimated_changed_files: null,
+        plan_file_cap: null,
+        recheck_baseline: null
     };
+}
+
+/** The trimmed, non-empty text of one field across a recorded list; anything but objects is skipped. */
+function readEntryTexts(entries: unknown, field: string): string[] {
+    if (!Array.isArray(entries)) return [];
+    return entries
+        .map((entry) => (entry && typeof entry === 'object' ? String((entry as Record<string, unknown>)[field] || '').trim() : ''))
+        .filter(Boolean);
+}
+
+/** Copies what the artifact claims; nothing here is validated yet. */
+function projectRecordedDecision(result: StrictDecompositionDecisionEvidenceResult, artifactObject: Record<string, unknown>): void {
+    result.evidence_status = String(artifactObject.status || '').trim().toUpperCase();
+    result.evidence_outcome = String(artifactObject.outcome || '').trim().toUpperCase();
+    result.evidence_task_id = String(artifactObject.task_id || '').trim() || null;
+    result.evidence_source = String(artifactObject.event_source || '').trim() || null;
+    result.decision = String(artifactObject.decision || '').trim() || null;
+    result.task_profile = String(artifactObject.task_profile || '').trim() || null;
+    result.task_summary_sha256 = String(artifactObject.task_summary_sha256 || '').trim().toLowerCase() || null;
+    result.expected_review_types = toStringArray(artifactObject.expected_review_types, { trimValues: true });
+    result.proposed_child_task_ids = readEntryTexts(artifactObject.proposed_children, 'task_id');
+    const rawWorkPackageContract = artifactObject.work_package_contract;
+    if (rawWorkPackageContract && typeof rawWorkPackageContract === 'object' && !Array.isArray(rawWorkPackageContract)) {
+        const contractRecord = rawWorkPackageContract as Record<string, unknown>;
+        result.work_package_task_ids = readEntryTexts(contractRecord.work_packages, 'task_id');
+        result.work_package_root_cause_areas = readEntryTexts(contractRecord.work_packages, 'root_cause_area');
+        result.finding_obligation_ids = readEntryTexts(contractRecord.finding_obligations, 'obligation_id');
+    }
+    result.work_package_contract_sha256 = String(artifactObject.work_package_contract_sha256 || '').trim().toLowerCase() || null;
+    result.reason = String(artifactObject.reason || '').trim() || null;
+}
+
+/** The refusal for an artifact that does not record a passed decision of this task, or null. */
+function assessRecordedOutcome(
+    result: StrictDecompositionDecisionEvidenceResult,
+    taskId: string,
+    proposedChildren: unknown
+): string | null {
+    if (result.evidence_task_id !== taskId) return 'EVIDENCE_TASK_MISMATCH';
+    if ((result.evidence_source || '').toLowerCase() !== 'strict-decomposition-decision') return 'EVIDENCE_SOURCE_INVALID';
+    if (result.evidence_status !== 'PASSED' || result.evidence_outcome !== 'PASS') return 'EVIDENCE_NOT_PASS';
+    if (Array.isArray(proposedChildren) && proposedChildren.some((child) => !child || typeof child !== 'object')) {
+        return 'EVIDENCE_INVALID: Proposed child entries must be objects.';
+    }
+    return null;
+}
+
+/**
+ * Rebuilds the decision from its recorded inputs, fills the derived fields of the result and returns the digest of the
+ * recorded summary. Throws when the artifact does not match its rebuilt form.
+ */
+function verifyRebuiltDecision(
+    repoRoot: string,
+    taskId: string,
+    artifactObject: Record<string, unknown>,
+    result: StrictDecompositionDecisionEvidenceResult
+): string {
+    const rebuiltArtifact = buildStrictDecompositionDecisionArtifact({
+        taskId,
+        decision: artifactObject.decision,
+        taskProfile: artifactObject.task_profile,
+        taskSummary: artifactObject.task_summary,
+        reason: artifactObject.reason,
+        scopeRisk: artifactObject.scope_risk,
+        expectedReviewTypes: (artifactObject.expected_review_types_declared_none === true)
+            ? ['none']
+            : artifactObject.expected_review_types,
+        atomicityConstraints: artifactObject.atomicity_constraints,
+        proposedChildTaskIds: result.proposed_child_task_ids,
+        workPackageContract: artifactObject.work_package_contract,
+        parentCompletionPolicy: artifactObject.parent_completion_policy,
+        estimatedChangedFiles: artifactObject.estimated_changed_files,
+        planDispositions: artifactObject.plan_dispositions,
+        planCapRevision: artifactObject.plan_cap_revision,
+        taskPlan: artifactObject.task_plan,
+        recheckBaseline: artifactObject.recheck_baseline
+    });
+    result.estimated_changed_files = rebuiltArtifact.estimated_changed_files ?? null;
+    result.plan_file_cap = resolveEffectiveStrictDecompositionFileCap(rebuiltArtifact.task_plan ?? null,
+        rebuiltArtifact.plan_cap_revision?.justification ?? null);
+    result.recheck_baseline = rebuiltArtifact.recheck_baseline ?? null;
+    if (result.work_package_contract_sha256 !== rebuiltArtifact.work_package_contract_sha256) {
+        throw new Error('WorkPackageContract sha256 is missing or mismatched.');
+    }
+    const childProfile = rebuiltArtifact.proposed_children[0]?.profile || 'strict';
+    if (Array.isArray(artifactObject.proposed_children)) {
+        for (const child of artifactObject.proposed_children) {
+            const declaredProfile = (child as Record<string, unknown>).profile;
+            if (typeof declaredProfile !== 'string' || declaredProfile.trim().toLowerCase() !== childProfile) {
+                throw new Error(`Proposed child profile must be ${childProfile}.`);
+            }
+        }
+    }
+    result.child_task_profile = rebuiltArtifact.proposed_children.length > 0 ? childProfile : null;
+    if (rebuiltArtifact.work_package_contract) {
+        const sourceViolations = validateStrictDecompositionWorkPackageFindingSources(
+            repoRoot,
+            taskId,
+            rebuiltArtifact.work_package_contract
+        );
+        if (sourceViolations.length > 0) {
+            throw new Error(sourceViolations.join(' '));
+        }
+    }
+    return rebuiltArtifact.task_summary_sha256;
+}
+
+/** A split always binds its recorded summary; an expected summary must match in every decision. */
+function assessTaskSummary(
+    result: StrictDecompositionDecisionEvidenceResult,
+    recordedSummarySha: string,
+    expectedTaskSummary: string,
+    expectedSplitSummary: string
+): string | null {
+    const isSplit = result.decision === 'split-required';
+    const expectedSummaryText = String((isSplit ? expectedSplitSummary : expectedTaskSummary) || '').trim();
+    if (!expectedSummaryText && !isSplit) return null;
+    if (!result.task_summary_sha256) return 'EVIDENCE_TASK_SUMMARY_HASH_MISSING';
+    return (isSplit && result.task_summary_sha256 !== recordedSummarySha)
+        || (expectedSummaryText && result.task_summary_sha256 !== stringSha256(expectedSummaryText))
+        ? 'EVIDENCE_TASK_SUMMARY_MISMATCH' : null;
 }
 
 export function getStrictDecompositionDecisionEvidence(
@@ -321,7 +233,9 @@ export function getStrictDecompositionDecisionEvidence(
     taskId: string | null,
     artifactPath = '',
     expectedTaskSummary = '',
-    expectedTaskProfile = ''
+    expectedTaskProfile = '',
+    expectedSplitSummary = expectedTaskSummary,
+    capturedArtifactBytes?: Buffer
 ): StrictDecompositionDecisionEvidenceResult {
     const result = buildUnknownEvidence(taskId);
     if (!taskId) {
@@ -333,131 +247,31 @@ export function getStrictDecompositionDecisionEvidence(
     result.task_id = resolvedTaskId;
     const resolvedPath = resolveStrictDecompositionDecisionArtifactPath(repoRoot, resolvedTaskId, artifactPath);
     result.evidence_path = normalizePath(resolvedPath);
-    if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
+    if (!capturedArtifactBytes && (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile())) {
         result.evidence_status = 'EVIDENCE_FILE_MISSING';
         return result;
     }
 
     let artifactObject: Record<string, unknown>;
     try {
-        artifactObject = JSON.parse(fs.readFileSync(resolvedPath, 'utf8')) as Record<string, unknown>;
+        const bytes = capturedArtifactBytes ?? readInvocationFileBytes(resolvedPath);
+        artifactObject = JSON.parse(bytes.toString('utf8')) as Record<string, unknown>;
+        result.evidence_hash = createHash('sha256').update(bytes).digest('hex');
     } catch {
         result.evidence_status = 'EVIDENCE_INVALID_JSON';
         return result;
     }
 
-    result.evidence_hash = fileSha256(resolvedPath);
-    result.evidence_status = String(artifactObject.status || '').trim().toUpperCase();
-    result.evidence_outcome = String(artifactObject.outcome || '').trim().toUpperCase();
-    result.evidence_task_id = String(artifactObject.task_id || '').trim() || null;
-    result.evidence_source = String(artifactObject.event_source || '').trim() || null;
-    result.decision = String(artifactObject.decision || '').trim() || null;
-    result.task_profile = String(artifactObject.task_profile || '').trim() || null;
-    result.task_summary_sha256 = String(artifactObject.task_summary_sha256 || '').trim().toLowerCase() || null;
-    result.expected_review_types = toStringArray(artifactObject.expected_review_types, { trimValues: true });
-    result.proposed_child_task_ids = Array.isArray(artifactObject.proposed_children)
-        ? artifactObject.proposed_children
-            .map((entry) => (
-                entry && typeof entry === 'object'
-                    ? String((entry as Record<string, unknown>).task_id || '').trim()
-                    : ''
-            ))
-            .filter(Boolean)
-        : [];
-    const rawWorkPackageContract = artifactObject.work_package_contract;
-    if (rawWorkPackageContract && typeof rawWorkPackageContract === 'object' && !Array.isArray(rawWorkPackageContract)) {
-        const contractRecord = rawWorkPackageContract as Record<string, unknown>;
-        result.work_package_task_ids = Array.isArray(contractRecord.work_packages)
-            ? contractRecord.work_packages.map((entry) => (
-                entry && typeof entry === 'object'
-                    ? String((entry as Record<string, unknown>).task_id || '').trim()
-                    : ''
-            )).filter(Boolean)
-            : [];
-        result.work_package_root_cause_areas = Array.isArray(contractRecord.work_packages)
-            ? contractRecord.work_packages.map((entry) => (
-                entry && typeof entry === 'object'
-                    ? String((entry as Record<string, unknown>).root_cause_area || '').trim()
-                    : ''
-            )).filter(Boolean)
-            : [];
-        result.finding_obligation_ids = Array.isArray(contractRecord.finding_obligations)
-            ? contractRecord.finding_obligations.map((entry) => (
-                entry && typeof entry === 'object'
-                    ? String((entry as Record<string, unknown>).obligation_id || '').trim()
-                    : ''
-            )).filter(Boolean)
-            : [];
-    }
-    result.work_package_contract_sha256 = String(artifactObject.work_package_contract_sha256 || '').trim().toLowerCase() || null;
-    result.reason = String(artifactObject.reason || '').trim() || null;
-
-    if (result.evidence_task_id !== resolvedTaskId) {
-        result.evidence_status = 'EVIDENCE_TASK_MISMATCH';
+    projectRecordedDecision(result, artifactObject);
+    const outcomeRefusal = assessRecordedOutcome(result, resolvedTaskId, artifactObject.proposed_children);
+    if (outcomeRefusal) {
+        result.evidence_status = outcomeRefusal;
         return result;
-    }
-    if ((result.evidence_source || '').toLowerCase() !== 'strict-decomposition-decision') {
-        result.evidence_status = 'EVIDENCE_SOURCE_INVALID';
-        return result;
-    }
-    if (result.evidence_status !== 'PASSED' || result.evidence_outcome !== 'PASS') {
-        result.evidence_status = 'EVIDENCE_NOT_PASS';
-        return result;
-    }
-    if (Array.isArray(artifactObject.proposed_children)) {
-        for (const child of artifactObject.proposed_children) {
-            if (!child || typeof child !== 'object') {
-                result.evidence_status = 'EVIDENCE_INVALID: Proposed child entries must be objects.';
-                return result;
-            }
-        }
     }
 
+    let recordedSummarySha: string;
     try {
-        const rebuiltArtifact = buildStrictDecompositionDecisionArtifact({
-            taskId: resolvedTaskId,
-            decision: artifactObject.decision,
-            taskProfile: artifactObject.task_profile,
-            taskSummary: artifactObject.task_summary,
-            reason: artifactObject.reason,
-            scopeRisk: artifactObject.scope_risk,
-            expectedReviewTypes: (artifactObject.expected_review_types_declared_none === true)
-                ? ['none']
-                : artifactObject.expected_review_types,
-            atomicityConstraints: artifactObject.atomicity_constraints,
-            proposedChildTaskIds: Array.isArray(artifactObject.proposed_children)
-                ? artifactObject.proposed_children.map((entry) => (
-                    entry && typeof entry === 'object'
-                        ? String((entry as Record<string, unknown>).task_id || '')
-                        : ''
-                ))
-                : [],
-            workPackageContract: artifactObject.work_package_contract,
-            parentCompletionPolicy: artifactObject.parent_completion_policy
-        });
-        if (result.work_package_contract_sha256 !== rebuiltArtifact.work_package_contract_sha256) {
-            throw new Error('WorkPackageContract sha256 is missing or mismatched.');
-        }
-        const childProfile = rebuiltArtifact.proposed_children[0]?.profile || 'strict';
-        if (Array.isArray(artifactObject.proposed_children)) {
-            for (const child of artifactObject.proposed_children) {
-                const declaredProfile = (child as Record<string, unknown>).profile;
-                if (typeof declaredProfile !== 'string' || declaredProfile.trim().toLowerCase() !== childProfile) {
-                    throw new Error(`Proposed child profile must be ${childProfile}.`);
-                }
-            }
-        }
-        result.child_task_profile = rebuiltArtifact.proposed_children.length > 0 ? childProfile : null;
-        if (rebuiltArtifact.work_package_contract) {
-            const sourceViolations = validateStrictDecompositionWorkPackageFindingSources(
-                repoRoot,
-                resolvedTaskId,
-                rebuiltArtifact.work_package_contract
-            );
-            if (sourceViolations.length > 0) {
-                throw new Error(sourceViolations.join(' '));
-            }
-        }
+        recordedSummarySha = verifyRebuiltDecision(repoRoot, resolvedTaskId, artifactObject, result);
     } catch (error) {
         result.evidence_status = error instanceof Error
             ? `EVIDENCE_INVALID: ${error.message}`
@@ -465,17 +279,10 @@ export function getStrictDecompositionDecisionEvidence(
         return result;
     }
 
-    const expectedSummaryText = String(expectedTaskSummary || '').trim();
-    if (expectedSummaryText) {
-        const expectedSummarySha = stringSha256(expectedSummaryText);
-        if (!result.task_summary_sha256) {
-            result.evidence_status = 'EVIDENCE_TASK_SUMMARY_HASH_MISSING';
-            return result;
-        }
-        if (result.task_summary_sha256 !== expectedSummarySha) {
-            result.evidence_status = 'EVIDENCE_TASK_SUMMARY_MISMATCH';
-            return result;
-        }
+    const summaryRefusal = assessTaskSummary(result, recordedSummarySha, expectedTaskSummary, expectedSplitSummary);
+    if (summaryRefusal) {
+        result.evidence_status = summaryRefusal;
+        return result;
     }
 
     const expectedProfile = normalizeShortKebab(expectedTaskProfile);

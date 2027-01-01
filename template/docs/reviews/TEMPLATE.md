@@ -8,14 +8,14 @@ For every new review cycle, use the task-owned generated artifacts in
 - `<task-id>-<review-type>-output-template.md`
 - `<task-id>-<review-type>-evidence-manifest.json`
 
-The generated output template is the immutable fill-in form and the exact
-`ReviewOutputPath` is the only permitted reviewer write. Return one JSON object
+The generated output template is the immutable fill-in form.
+Garda alone writes the report to `ReviewOutputPath`. Submit one JSON object
 with `schema_version`, task/context/tree bindings, `validation_notes`, the
 complete `coverage_ledger`, severity-grouped `findings`, `residual_risks`, and
 `reviewer_notes`. Include the required `review_execution` object and preserve its
-generated bindings. Before returning, run the exact read-only
-`record-review-result --check-only` command in the launch handoff. Fix every
-diagnostic and repeat until it passes; the command records no evidence.
+generated bindings. Submit via the printed `record-review-result --submit-attempt` command.
+Correct validation errors until accepted and reply with the acknowledgment.
+Return the original JSON only when direct submission is unavailable.
 
 The canonical machine-readable schema is
 `garda-agent-orchestrator/live/schemas/review-findings-report.schema.json`.

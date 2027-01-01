@@ -1,5 +1,5 @@
+import { readInvocationFileBytes, readInvocationFileContent } from '../../core/invocation-file-observation';
 import * as path from 'node:path';
-import * as fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { pathExists } from '../../core/filesystem';
 import { formatJson } from '../../core/json';
@@ -312,9 +312,8 @@ export function computeFileSha256(filePath: string | null | undefined): string |
     if (!filePath || !pathExists(filePath)) {
         return null;
     }
-    const hash = createHash('sha256');
-    hash.update(fs.readFileSync(filePath));
-    return hash.digest('hex');
+    return readInvocationFileContent(filePath)?.sha256
+        ?? createHash('sha256').update(readInvocationFileBytes(filePath)).digest('hex');
 }
 
 function normalizeSelectedSkillFingerprintEntries(
@@ -353,13 +352,13 @@ export function computeOptionalSkillSelectionFingerprint(payload: {
     selected_installed_skills?: OptionalSkillSelectionEntry[] | null;
     recommended_missing_packs?: OptionalSkillSelectionRecommendedPack[] | null;
     as_is_reason?: OptionalSkillSelectionAsIsReason | string | null;
-}): string {
+}, legacyPathEvidenceSource?: OptionalSkillPathEvidenceSource): string {
     const selectionPhase = normalizeOptionalSkillSelectionPhase(payload.selection_phase, 'pre_implementation');
     const normalizedPayload = {
         policy_mode: String(payload.policy_mode || '').trim(),
         decision: String(payload.decision || '').trim(),
         selection_phase: selectionPhase,
-        path_evidence_source: normalizeOptionalSkillPathEvidenceSource(payload.path_evidence_source, 'none'),
+        ...(legacyPathEvidenceSource === undefined ? {} : { path_evidence_source: legacyPathEvidenceSource }),
         selected_installed_skills: normalizeSelectedSkillFingerprintEntries(payload.selected_installed_skills),
         recommended_missing_packs: normalizeRecommendedPackFingerprintEntries(payload.recommended_missing_packs),
         as_is_reason: payload.as_is_reason || null

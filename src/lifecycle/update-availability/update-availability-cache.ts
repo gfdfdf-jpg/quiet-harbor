@@ -1,10 +1,12 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { assertContainedDestination, bindContainedDestination, ensureContainedDirectory, writeContainedFile } from '../../core/contained-filesystem';
+import { assertContainedDestination, bindContainedDestination, ensureContainedDirectory, writeContainedFile, type ContainedDestination } from '../../core/contained-filesystem';
+import { sleepMsSync } from '../../gate-runtime/timeline/task-events-locking-support';
 import { isUpdateMetadata } from './update-availability-source';
 import { type UpdateAvailabilityCacheEntry, type UpdateAvailabilitySource, UPDATE_CHECK_TTL_MS } from './update-availability-types';
 
 export const UPDATE_CACHE_MAX_ENTRIES = 32;
+const MISSING_DIRECTORY = 'Update cache directory is missing.';
 interface CacheEnvelope { schema: 2; automaticBlockedUntil: number; entries: UpdateAvailabilityCacheEntry[] }
 const emptyEnvelope = (): CacheEnvelope => ({ schema: 2, automaticBlockedUntil: 0, entries: [] });
 
@@ -13,10 +15,14 @@ export function updateCachePaths(source: UpdateAvailabilitySource): { directory:
     return { directory, file: path.join(directory, 'cache.json'), lock: path.join(directory, 'cache.lock') };
 }
 
-export function prepareUpdateCache(source: UpdateAvailabilitySource): void {
+/** Background work passes create=false: a missing directory then means the project is being deleted. */
+export function prepareUpdateCache(source: UpdateAvailabilitySource, create: boolean): ContainedDestination {
     const paths = updateCachePaths(source);
-    ensureContainedDirectory(source.bundleRoot, paths.directory);
+    if (create) ensureContainedDirectory(source.bundleRoot, paths.directory);
+    const directory = bindContainedDestination(source.bundleRoot, paths.directory);
+    if (directory.missingAt) throw new Error(MISSING_DIRECTORY);
     bindContainedDestination(source.bundleRoot, paths.lock);
+    return directory;
 }
 
 function readJson(source: UpdateAvailabilitySource, filePath: string, maxBytes: number): unknown {
@@ -93,6 +99,20 @@ export function isAutomaticUpdateCacheBlocked(source: UpdateAvailabilitySource, 
     return readEnvelope(source, now).automaticBlockedUntil > now;
 }
 
+/** On Windows a reader that has the file open for a moment makes its replacement fail. */
+function replaceCacheFile(source: UpdateAvailabilitySource, content: string): void {
+    const paths = updateCachePaths(source);
+    const directory = bindContainedDestination(source.bundleRoot, paths.directory);
+    if (directory.missingAt) throw new Error(MISSING_DIRECTORY);
+    for (const retryMs of [10, 25, 50, 100, 0]) {
+        assertContainedDestination(directory);
+        try { return writeContainedFile(source.bundleRoot, paths.file, content); } catch (error) {
+            if (!retryMs || !['EACCES', 'EBUSY', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+            sleepMsSync(retryMs);
+        }
+    }
+}
+
 /** Called under the shared cache lock. Clean up only this source's recognizable legacy cache. */
 export function writeUpdateCache(source: UpdateAvailabilitySource, entry: UpdateAvailabilityCacheEntry, now = Date.now()): void {
     const paths = updateCachePaths(source);
@@ -108,7 +128,7 @@ export function writeUpdateCache(source: UpdateAvailabilitySource, entry: Update
         envelope.automaticBlockedUntil = now + UPDATE_CHECK_TTL_MS;
     }
     envelope.entries.push(entry);
-    writeContainedFile(source.bundleRoot, paths.file, JSON.stringify(envelope) + '\n');
+    replaceCacheFile(source, JSON.stringify(envelope) + '\n');
     if (ownedLegacy) {
         const binding = bindContainedDestination(source.bundleRoot, legacyPath);
         assertContainedDestination(binding);

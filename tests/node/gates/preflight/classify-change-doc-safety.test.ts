@@ -18,7 +18,6 @@ import {
     runShellSmokePreflightCommand
 } from '../../../../src/cli/commands/gates';
 import {
-    createTempRepo,
     getOrchestratorRoot,
     initializeGitRepo,
     loadTaskEntryRulePack,
@@ -26,6 +25,7 @@ import {
     seedInitAnswers,
     seedTaskQueue
 } from '../../cli/commands/gates/preflight/gates-preflight-fixtures';
+import { createTempRepo, seedCompletedAgentInitialization } from '../../cli/commands/gate-test-repo-bootstrap';
 import { defaultCapabilities, makeConfig } from './classify-change-test-support';
 
 const ordinaryDocPaths = ['docs/**', 'doc/**', 'examples/**', 'custom-notes/**'];
@@ -152,6 +152,26 @@ describe('ordinary documentation file safety', () => {
         })), true);
     });
 
+    it('takes a txt file as documentation only by its folder, its document name or an exact configured path', () => {
+        for (const filePath of ['docs/guide.txt', 'packages/help/doc/guide.txt', 'documentation/en/guide.txt', 'README.txt',
+            'README.ru.txt', 'src/README.txt', 'CHANGELOG.txt', 'LICENSE.txt', 'LICENSE-MIT.txt', 'licence.txt', 'COPYING.txt',
+            'fonts/OFL.txt', 'NOTICE.txt', 'THIRD-PARTY-NOTICES.txt', 'ThirdPartyNotices.txt', 'RELEASE_NOTES.txt',
+            'release-notes-2.0.txt', 'Release Notes.txt', 'README en.txt', 'Third Party Notices.txt', 'notes.txt', 'CONTRIBUTING.txt', 'AUTHORS.txt']) {
+            assert.equal(isSafeOrdinaryDocumentationPath(filePath, config), true, filePath);
+            assert.equal(classifyFile(filePath).scope_category, 'docs-only', filePath);
+        }
+        for (const filePath of ['meson_options.txt', 'runtime.txt', 'robots.txt', 'security.txt', '.well-known/security.txt',
+            'src/prompts/system.txt', 'cpp/CMakeLists.txt', 'readmeparser.txt', 'keynotes.txt', 'custom-notes/worker.txt']) {
+            assert.equal(isDocumentationLikePath(filePath, ordinaryDocPaths), false, filePath);
+            assert.equal(isSafeOrdinaryDocumentationPath(filePath, config), false, filePath);
+            const result = classifyFile(filePath);
+            assert.equal(result.scope_category, 'code', filePath);
+            assert.equal(result.required_reviews.code, true, filePath);
+        }
+        assert.equal(isSafeOrdinaryDocumentationPath('assets/copy.txt', makeConfig({ ordinary_doc_paths: ['assets/copy.txt'] })), true);
+        assert.equal(isSafeOrdinaryDocumentationPath('assets/copy.txt', makeConfig({ ordinary_doc_paths: ['assets/*.txt'] })), false);
+    });
+
     it('requires an exact explicit path for an unfamiliar extensionless document', () => {
         for (const filePath of ['docs/worker', 'doc/worker', 'examples/worker', 'custom-notes/worker']) {
             assert.equal(isSafeOrdinaryDocumentationPath(filePath, config), false, filePath);
@@ -218,6 +238,7 @@ function prepareNativePreflight(profile: string, apiEnabled = defaultCapabilitie
     fs.writeFileSync(path.join(configRoot, 'review-capabilities.json'), JSON.stringify({ ...defaultCapabilities, api: apiEnabled }));
     seedTaskQueue(repoRoot, taskId, 'TODO', profile, 'fixture', 'Classify a single file');
     seedInitAnswers(repoRoot);
+    seedCompletedAgentInitialization(repoRoot);
     fs.writeFileSync(path.join(repoRoot, 'VERSION'), '0.0.0-test\n');
     fs.mkdirSync(path.join(repoRoot, '.agents', 'workflows'), { recursive: true });
     fs.writeFileSync(path.join(repoRoot, '.agents', 'workflows', 'start-task.md'), '# fixture router\n');
@@ -226,7 +247,7 @@ function prepareNativePreflight(profile: string, apiEnabled = defaultCapabilitie
     initializeGitRepo(repoRoot);
     assert.equal(runEnterTaskMode({ repoRoot, taskId, provider: 'Codex', taskSummary: 'Classify a single file' }).exitCode, 0);
     assert.equal(loadTaskEntryRulePack(repoRoot, taskId).exitCode, 0);
-    const handshake = runHandshakeDiagnosticsCommand({ repoRoot, taskId, provider: 'Codex', emitMetrics: false });
+    const handshake = runHandshakeDiagnosticsCommand({ canLaunchSubagents: 'yes', repoRoot, taskId, provider: 'Codex', emitMetrics: false });
     assert.equal(handshake.exitCode, 0, handshake.outputLines.join('\n'));
     const smoke = runShellSmokePreflightCommand({ repoRoot, taskId, emitMetrics: false });
     assert.equal(smoke.exitCode, 0, smoke.outputLines.join('\n'));

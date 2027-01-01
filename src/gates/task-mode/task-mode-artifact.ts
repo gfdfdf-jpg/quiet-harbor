@@ -101,8 +101,8 @@ export function buildTaskModeArtifact(options: BuildTaskModeArtifactOptions): Ta
         ? options.effectiveDepthSource
         : undefined;
     const taskSummary = String(options.taskSummary || '').trim();
-    if (taskSummary.length < 8) {
-        throw new Error('TaskSummary is required (>= 8 characters).');
+    if (!taskSummary) {
+        throw new Error('TaskSummary is required.');
     }
     const requestedStartBanner = String(options.startBanner || '').trim();
     const normalizedStartBanner = requestedStartBanner
@@ -120,7 +120,8 @@ export function buildTaskModeArtifact(options: BuildTaskModeArtifactOptions): Ta
         ? {
             plan_path: options.plan.plan_path,
             plan_sha256: options.plan.plan_sha256,
-            plan_summary: options.plan.plan_summary
+            plan_summary: options.plan.plan_summary,
+            ...(options.plan.scope_files ? { scope_files: [...options.plan.scope_files] } : {})
         }
         : null;
     const markdownWorkingPlan = options.markdownWorkingPlan

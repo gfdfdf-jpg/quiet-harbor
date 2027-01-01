@@ -312,7 +312,10 @@ describe('gates/task-audit-summary', () => {
             });
 
             const recordStructuredAttempt = (verdict: 'fail_for_fix_now' | 'pass_no_findings'): void => {
-                const content = `${JSON.stringify({ structured_review: true, disposition: verdict })}\n`;
+                const findings = verdict === 'fail_for_fix_now' ? {
+                    high: [{ id: 'F-001', title: 'Missing guard', description: 'A missing value reaches the handler.' }]
+                } : {};
+                const content = `${JSON.stringify({ findings })}\n`;
                 writeArtifact(reviewsDir, TASK_ID, '-code.md', content);
                 writeArtifact(reviewsDir, TASK_ID, '-code-receipt.json', {
                     schema_version: 2,
@@ -351,6 +354,7 @@ describe('gates/task-audit-summary', () => {
             });
 
             assert.equal(result.review_attempt_summary?.total_attempts, 2);
+            assert.deepEqual(result.review_attempt_summary?.findings_by_severity, { critical: 0, high: 1, medium: 0, low: 0 });
             assert.deepEqual(result.review_attempt_summary?.review_types, [{
                 review_type: 'code',
                 total_attempts: 2,
@@ -359,6 +363,30 @@ describe('gates/task-audit-summary', () => {
                 reused_count: 0,
                 missing_or_invalid_count: 0
             }]);
+        });
+
+        it('keeps identical findings with the same ID in separate review lanes', () => {
+            const content = JSON.stringify({ findings: {
+                medium: [{ id: 'F-001', title: 'Same title', description: 'Same evidence' }]
+            } });
+            const timelineEvents = ['code', 'test'].map(reviewType => {
+                writeArtifact(reviewsDir, TASK_ID, `-${reviewType}.md`, content);
+                writeArtifact(reviewsDir, TASK_ID, `-${reviewType}-receipt.json`, {
+                    schema_version: 2,
+                    task_id: TASK_ID,
+                    review_type: reviewType,
+                    review_artifact_sha256: createHash('sha256').update(content, 'utf8').digest('hex'),
+                    review_output_format: 'findings_json',
+                    review_findings_validation: { status: 'accepted', accepted: true },
+                    review_findings_disposition: { verdict: 'fail_for_fix_now' }
+                });
+                return {
+                    event_type: 'REVIEW_RECORDED',
+                    details: buildReviewRecordedTelemetryDetails(reviewsDir, TASK_ID, reviewType)
+                };
+            });
+            const summary = buildReviewAttemptSummary({ reviewsRoot: reviewsDir, taskId: TASK_ID, timelineEvents });
+            assert.deepEqual(summary?.findings_by_severity, { critical: 0, high: 0, medium: 2, low: 0 });
         });
 
         it('dedupes duplicate materialization of one fresh reviewer invocation', () => {
@@ -1159,6 +1187,25 @@ describe('gates/task-audit-summary', () => {
                 }
             ]);
             assert.ok(formatTaskAuditSummaryText(result).includes('missing/invalid=1'));
+        });
+
+        it('counts a replaced attempt with lost files from its signed verdict and nothing else', () => {
+            const recorded = (digit: string, verdict: string | null, signed = true) => ({
+                event_type: 'REVIEW_RECORDED', outcome: 'PASS',
+                ...(signed ? { integrity: { event_sha256: digit.repeat(64) } } : {}),
+                details: { task_id: TASK_ID, review_type: 'code',
+                    receipt_snapshot_path: `${TASK_ID}-code-receipt-${digit.repeat(64)}.json`, receipt_snapshot_sha256: digit.repeat(64),
+                    review_artifact_snapshot_path: `${TASK_ID}-code-artifact-${digit.repeat(64)}.md`,
+                    review_artifact_snapshot_sha256: digit.repeat(64),
+                    ...(verdict ? { review_findings_disposition: { verdict } } : {}) }
+            });
+            const summary = buildReviewAttemptSummary({ reviewsRoot: reviewsDir, taskId: TASK_ID, timelineEvents: [
+                recorded('1', 'fail_for_fix_now'), recorded('2', 'pass_no_findings'),
+                recorded('3', null), recorded('4', 'pass_no_findings', false),
+                recorded('5', 'pass_no_findings') // the latest result still needs its files
+            ] });
+            assert.deepEqual(summary?.review_types, [{ review_type: 'code', total_attempts: 5, pass_count: 1, fail_count: 1,
+                reused_count: 0, missing_or_invalid_count: 3, evidence_lost_count: 2 }]);
         });
 
         it('downgrades snapshot attempts to missing or invalid when the receipt hash does not bind to the artifact snapshot', () => {

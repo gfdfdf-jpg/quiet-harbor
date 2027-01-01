@@ -11,8 +11,8 @@ import {
     emitSkillTelemetryEvent,
     emitSkillTelemetryEventAsync,
     emitSkillSuggestedEvent,
-    emitSkillSelectedEvent,
-    emitSkillReferenceLoadedEvent
+    emitSkillSelectedEventAsync,
+    emitSkillReferenceLoadedEventAsync
 } from '../../../src/runtime/skill-telemetry';
 
 import { inspectTaskEventFile } from '../../../src/gate-runtime/task-events';
@@ -215,10 +215,10 @@ test('emitSkillSuggestedEvent writes correct event shape', () => {
     }
 });
 
-test('emitSkillSelectedEvent writes correct event shape', () => {
+test('emitSkillSelectedEventAsync writes correct event shape', async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-skill-telemetry-'));
     try {
-        emitSkillSelectedEvent(
+        await emitSkillSelectedEventAsync(
             tempDir,
             'T-TEL-SEL',
             'frontend-react',
@@ -238,10 +238,10 @@ test('emitSkillSelectedEvent writes correct event shape', () => {
     }
 });
 
-test('emitSkillReferenceLoadedEvent writes correct event shape', () => {
+test('emitSkillReferenceLoadedEventAsync writes correct event shape', async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-skill-telemetry-'));
     try {
-        emitSkillReferenceLoadedEvent(
+        await emitSkillReferenceLoadedEventAsync(
             tempDir,
             'T-TEL-REF',
             'live/skills/code-review/SKILL.md',
@@ -261,10 +261,10 @@ test('emitSkillReferenceLoadedEvent writes correct event shape', () => {
     }
 });
 
-test('emitSkillReferenceLoadedEvent defaults trigger_reason to bridge_route', () => {
+test('emitSkillReferenceLoadedEventAsync defaults trigger_reason to bridge_route', async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-skill-telemetry-'));
     try {
-        emitSkillReferenceLoadedEvent(
+        await emitSkillReferenceLoadedEventAsync(
             tempDir,
             'T-TEL-DEF',
             'live/references/api-spec.yaml',
@@ -283,11 +283,11 @@ test('emitSkillReferenceLoadedEvent defaults trigger_reason to bridge_route', ()
 });
 
 
-test('skill telemetry events are appended to all-tasks.jsonl', () => {
+test('skill telemetry events are appended to all-tasks.jsonl', async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-skill-telemetry-'));
     try {
         emitSkillSuggestedEvent(tempDir, 'T-TEL-AGG', { id: 'a', pack: 'a', score: 50 }, 'test', { passThru: true });
-        emitSkillSelectedEvent(tempDir, 'T-TEL-AGG', 'a', 'a', 'test', { passThru: true });
+        await emitSkillSelectedEventAsync(tempDir, 'T-TEL-AGG', 'a', 'a', 'test', { passThru: true });
 
         const allTasksFile = path.join(tempDir, 'runtime', 'task-events', 'all-tasks.jsonl');
         assert.ok(fs.existsSync(allTasksFile));

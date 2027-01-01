@@ -15,7 +15,8 @@ import { getManagedAgentignoreActiveEntries } from '../../../src/materialization
 
 describe('getCanonicalEntrypointFile', () => {
     it('maps all source-of-truth values to entrypoint files', () => {
-        assert.equal(getCanonicalEntrypointFile('Claude'), 'CLAUDE.md');
+        // Claude reads CLAUDE.md, which imports the canonical AGENTS.md.
+        assert.equal(getCanonicalEntrypointFile('Claude'), 'AGENTS.md');
         assert.equal(getCanonicalEntrypointFile('Codex'), 'AGENTS.md');
         assert.equal(getCanonicalEntrypointFile('Cursor'), 'AGENTS.md');
         assert.equal(getCanonicalEntrypointFile('DeepSeek'), 'AGENTS.md');
@@ -28,8 +29,8 @@ describe('getCanonicalEntrypointFile', () => {
     });
 
     it('is case-insensitive', () => {
-        assert.equal(getCanonicalEntrypointFile('claude'), 'CLAUDE.md');
-        assert.equal(getCanonicalEntrypointFile('CLAUDE'), 'CLAUDE.md');
+        assert.equal(getCanonicalEntrypointFile('claude'), 'AGENTS.md');
+        assert.equal(getCanonicalEntrypointFile('CLAUDE'), 'AGENTS.md');
     });
 
     it('throws for unsupported values', () => {
@@ -102,9 +103,10 @@ describe('convertActiveAgentEntrypointFilesToString', () => {
 });
 
 describe('getProviderOrchestratorProfileDefinitions', () => {
-    it('returns 4 provider profiles with required properties', () => {
+    it('returns the remaining provider profiles with required properties', () => {
         const profiles = getProviderOrchestratorProfileDefinitions();
-        assert.equal(profiles.length, 4);
+        // Copilot and Junie orchestrator profiles are retired.
+        assert.deepEqual(profiles.map((p) => p.providerLabel).sort(), ['Antigravity', 'Windsurf']);
         for (const p of profiles) {
             assert.ok(p.entrypointFile);
             assert.ok(p.providerLabel);
@@ -116,11 +118,13 @@ describe('getProviderOrchestratorProfileDefinitions', () => {
     it('uses directory-only ignores for directory-scoped providers', () => {
         const profiles = getProviderOrchestratorProfileDefinitions();
         const windsurf = profiles.find((p) => p.providerLabel === 'Windsurf');
-        const junie = profiles.find((p) => p.providerLabel === 'Junie');
         const antigravity = profiles.find((p) => p.providerLabel === 'Antigravity');
         assert.deepEqual(windsurf!.gitignoreEntries, ['.windsurf/']);
-        assert.deepEqual(junie!.gitignoreEntries, ['.junie/']);
         assert.deepEqual(antigravity!.gitignoreEntries, ['.antigravity/']);
+        // Junie has no profile now; its entrypoint directory stays ignored as a whole.
+        const junieEntries = getManagedGitignoreEntries(false, ['.junie/guidelines.md']);
+        assert.ok(junieEntries.includes('.junie/'));
+        assert.ok(!junieEntries.includes('.junie/guidelines.md'));
     });
 });
 

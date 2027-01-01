@@ -2,6 +2,10 @@ import {
     resolveReviewerRoutingPolicy
 } from '../../../../gates/review/reviewer-routing';
 import {
+    differsFromRecordedEntry, getTaskModeEvidence, getTaskModeEvidenceViolations, type TaskModeEvidenceResult
+} from '../../../../gates/task-mode/task-mode';
+import { LOST_TASK_MODE_RECOVERY } from '../../../../gates/task-mode/task-mode-evidence-status';
+import {
     quotePowerShellCliValue,
     buildGateCommandBase
 } from './task-mode-command-format';
@@ -41,6 +45,23 @@ export function resolveTaskModeReviewerRoutingFields(provider: string | null | u
     };
 }
 
+/** How a routing decision is recorded in the task-mode artifact. Launchability is confirmed later, at handshake. */
+export function buildTaskModeRoutingFields(routingDecision: RoutingDecision) {
+    return {
+        provider: routingDecision.provider,
+        canonicalSourceOfTruth: routingDecision.canonicalSourceOfTruth,
+        executionProviderSource: routingDecision.executionProviderSource,
+        ...resolveTaskModeReviewerRoutingFields(routingDecision.provider),
+        reviewerSubagentLaunchStatus: 'unknown',
+        reviewerSubagentLaunchRoute: routingDecision.reviewerSubagentLaunchRoute,
+        reviewerSubagentLaunchReason: 'Pending agent confirmation at handshake.',
+        reviewerSubagentLaunchRemediation: routingDecision.reviewerSubagentLaunchRemediation,
+        runtimeIdentityStatus: routingDecision.identityStatus,
+        runtimeIdentityViolations: routingDecision.violations,
+        routedTo: routingDecision.routedTo
+    };
+}
+
 export function buildTaskModeIdentitySuggestionCommand(
     repoRoot: string,
     taskId: string,
@@ -57,14 +78,7 @@ export function buildTaskModeIdentitySuggestionCommand(
         commandParts.push('--provider "<provider>"');
     }
     const safeRoutedIdentityHint = routingDecision.identityStatus !== 'contradictory'
-        ? (
-            routingDecision.reviewerSubagentLaunchRoute
-            || routingDecision.routedTo
-            || routingDecision.providerBridge
-            || routingDecision.executionEntrypoint
-            || routingDecision.canonicalEntrypoint
-        )
-        : null;
+        && routingDecision.provider ? routingDecision.routedTo : null;
     if (safeRoutedIdentityHint) {
         commandParts.push(`--routed-to ${quotePowerShellCliValue(safeRoutedIdentityHint)}`);
     }
@@ -141,6 +155,15 @@ export function assertTaskModeRuntimeIdentity(
     );
 }
 
+export function corruptEntryViolations(entry: TaskModeEvidenceResult): string[] {
+    if (entry.evidence_status === 'EVIDENCE_ARTIFACT_PATH_MISMATCH') return [];
+    if (entry.evidence_status === 'EVIDENCE_INVALID_JSON'
+        || (entry.evidence_hash && differsFromRecordedEntry(entry))) {
+        return [...getTaskModeEvidenceViolations(entry, ''), LOST_TASK_MODE_RECOVERY];
+    }
+    return [];
+}
+
 export function assertResolvedRuntimeIdentityForDependentPreflightGate(
     repoRoot: string,
     taskId: string,
@@ -168,6 +191,10 @@ export function assertResolvedRuntimeIdentityForDependentPreflightGate(
         return;
     }
 
+    if (gateName === 'shell-smoke-preflight') {
+        const recovery = corruptEntryViolations(getTaskModeEvidence(repoRoot, taskId, taskModePath));
+        if (recovery.length) throw new Error(recovery.join(' '));
+    }
     const violationText = routingDecision.violations.length > 0
         ? ` ${routingDecision.violations.join(' ')}`
         : '';

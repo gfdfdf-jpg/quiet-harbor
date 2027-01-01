@@ -107,22 +107,22 @@
   },
   "compile-gate-command": {
     "label": "Comando compile-gate",
-    "description": "Comando executado pelo compile-gate para validação de compilação, build e type-check. Sem configuração, o compile-gate falha de forma fechada até ser definido um comando específico do projeto."
+    "description": "Comando executado pelo compile-gate para validação de compilação, build e type-check. Sem configuração, o compile-gate falha de forma fechada até ser definido um comando específico do projeto. As alterações na interface local usam o mesmo caminho auditado `garda workflow set` das configurações de testes da tarefa e exigem confirmação explícita."
   },
   "compile-gate-command-fallback": {
     "description": "Não definido em workflow-config; o compile-gate falha de forma fechada até ser configurado um comando específico do projeto."
   },
   "full-suite-enabled": {
-    "label": "Validação completa obrigatória",
-    "description": "Controla se o comando configurado da suíte completa faz parte do ciclo de vida da tarefa.",
+    "label": "Validação obrigatória dos testes da tarefa",
+    "description": "Controla se o comando configurado dos testes da tarefa faz parte do ciclo de vida da tarefa.",
     "options": {
       "true": {
         "label": "Ativado",
-        "description": "O comando configurado da suíte completa é obrigatório no ciclo de vida da tarefa."
+        "description": "O comando configurado dos testes da tarefa é obrigatório no ciclo de vida da tarefa."
       },
       "false": {
         "label": "Desativado",
-        "description": "O gate da suíte completa é ignorado, salvo se outro caminho do workflow exigir."
+        "description": "O gate dos testes da tarefa é ignorado, salvo se outro caminho do workflow exigir."
       }
     }
   },
@@ -141,24 +141,24 @@
     }
   },
   "full-suite-command": {
-    "label": "Comando da suíte completa",
-    "description": "Comando executado pelo gate da suíte completa quando a validação completa obrigatória está ativada."
+    "label": "Comando dos testes da tarefa",
+    "description": "Comando executado pelo gate dos testes da tarefa quando a validação obrigatória dos testes da tarefa está ativada."
   },
   "full-suite-timeout-ms": {
-    "label": "Tempo limite da suíte completa",
-    "description": "Tempo máximo de execução do comando da suíte completa, em milissegundos."
+    "label": "Tempo limite dos testes da tarefa",
+    "description": "Tempo máximo de execução do comando dos testes da tarefa, em milissegundos."
   },
   "full-suite-green-summary-max-lines": {
     "label": "Tamanho do resumo de sucesso",
-    "description": "Quantas linhas de saída bem-sucedida da suíte completa permanecem visíveis nas evidências compactas da tarefa."
+    "description": "Quantas linhas de saída bem-sucedida dos testes da tarefa permanecem visíveis nas evidências compactas da tarefa."
   },
   "full-suite-red-failure-chunk-lines": {
     "label": "Tamanho do bloco de falha",
-    "description": "Quantas linhas de falha da suíte completa são mantidas por bloco compacto de erro."
+    "description": "Quantas linhas de falha dos testes da tarefa são mantidas por bloco compacto de erro."
   },
   "full-suite-out-of-scope-failure-policy": {
     "label": "Tratamento de falhas fora do escopo",
-    "description": "O que o workflow faz quando a suíte completa mostra uma falha fora do escopo da tarefa atual.",
+    "description": "O que o workflow faz quando os testes da tarefa mostram uma falha fora do escopo da tarefa atual.",
     "options": {
       "AUDIT_AND_BLOCK": {
         "label": "Registrar e bloquear",
@@ -171,20 +171,20 @@
     }
   },
   "full-suite-placement": {
-    "label": "Posicionamento da suíte completa",
-    "description": "Onde o gate obrigatório da suíte completa é executado no ciclo de vida da tarefa.",
+    "label": "Posicionamento dos testes da tarefa",
+    "description": "Onde o gate obrigatório dos testes da tarefa é executado no ciclo de vida da tarefa.",
     "options": {
       "after_compile_before_reviews": {
         "label": "Após compilação, antes das reviews",
-        "description": "Executa a suíte completa após a compilação passar e antes de iniciar o trabalho de review."
+        "description": "Executa os testes da tarefa após a compilação passar e antes de iniciar o trabalho de review."
       },
       "before_test_review": {
         "label": "Antes da review de testes",
-        "description": "Executa a suíte completa imediatamente antes de a lane de test review precisar de evidências."
+        "description": "Executa os testes da tarefa imediatamente antes de a lane de test review precisar de evidências."
       },
       "before_completion": {
         "label": "Antes da conclusão",
-        "description": "Adia a suíte completa até o caminho final de conclusão."
+        "description": "Adia os testes da tarefa até o caminho final de conclusão."
       }
     }
   },
@@ -202,7 +202,7 @@
       },
       "code_first_optional": {
         "label": "Code primeiro para opcionais",
-        "description": "API, performance, infra e dependency aguardam PASS de code; test permanece downstream."
+        "description": "O review de code roda primeiro; após o PASS de code, todos os outros reviews especializados obrigatórios rodam em paralelo; test permanece downstream."
       },
       "strict_sequential": {
         "label": "Estritamente sequencial",
@@ -288,7 +288,7 @@
   },
   "review-cycle-max-failed-non-test-reviews": {
     "label": "Limite de reviews não-test falhadas",
-    "description": "Número máximo de tentativas falhadas de review não-test antes de a guarda de ciclos de review reagir."
+    "description": "Número máximo de tentativas falhadas de review não-test antes de a guarda de ciclos de review reagir. Nos modos de review em paralelo (todos exceto strict_sequential), o limite efetivo é este valor × 1,5, arredondado para cima."
   },
   "review-cycle-max-total-non-test-reviews": {
     "label": "Limite total de reviews não-test",
@@ -474,22 +474,22 @@
     }
   },
   "full-suite-timeout-blocker": {
-    "label": "Bloqueador de timeout full-suite",
-    "description": "Controla se timeouts full-suite repetidos bloqueiam a tarefa e propõem uma tarefa de correção, ou continuam como aviso final.",
+    "label": "Bloqueador de timeout dos testes da tarefa",
+    "description": "Controla se timeouts dos testes da tarefa repetidos bloqueiam a tarefa e propõem uma tarefa de correção, ou continuam como aviso final.",
     "options": {
       "true": {
         "label": "true",
-        "description": "Timeouts full-suite repetidos bloqueiam a conclusão e propõem uma tarefa de correção."
+        "description": "Timeouts dos testes da tarefa repetidos bloqueiam a conclusão e propõem uma tarefa de correção."
       },
       "false": {
         "label": "false",
-        "description": "Timeouts full-suite repetidos são relatados como aviso e não bloqueiam a conclusão."
+        "description": "Timeouts dos testes da tarefa repetidos são relatados como aviso e não bloqueiam a conclusão."
       }
     }
   },
   "full-suite-timeout-retry-count": {
-    "label": "Tentativas de timeout full-suite",
-    "description": "Quantas vezes o comando full-suite é repetido após timeout antes de aplicar a política."
+    "label": "Tentativas de timeout dos testes da tarefa",
+    "description": "Quantas vezes o comando dos testes da tarefa é repetido após timeout antes de aplicar a política."
   },
   "optional-checks-enabled": {
     "label": "Verificações de qualidade opcionais",
@@ -497,11 +497,11 @@
     "options": {
       "true": {
         "label": "Ligado",
-        "description": "Os agentes executam as regras consultivas configuradas antes dos gates caros."
+        "description": "Quando são necessárias evidências da lista de verificação, os agentes executam as regras consultivas de autoverificação antes da compilação, da revisão ou dos testes da tarefa."
       },
       "false": {
         "label": "Desligado",
-        "description": "O gate opcional quality-checklist é ignorado sem substituir gates obrigatórios de compilação, revisão ou full-suite."
+        "description": "O gate opcional quality-checklist é ignorado sem substituir gates obrigatórios de compilação, revisão ou dos testes da tarefa."
       }
     }
   },
@@ -586,6 +586,20 @@
       "false": {
         "label": "Desativado",
         "description": "Encerrar automaticamente após aceitar todas as subtarefas."
+      }
+    }
+  },
+  "review-delegation-no-delegate": {
+    "label": "Desativar delegação de reviews",
+    "description": "Quando ativado, as reviews obrigatórias não podem ser delegadas a agentes revisores, e os gates de tarefa e de review param com segurança em vez de executar reviews.",
+    "options": {
+      "true": {
+        "label": "Ativado",
+        "description": "A delegação de reviews está desligada; gates que precisam de review param."
+      },
+      "false": {
+        "label": "Desativado",
+        "description": "As reviews obrigatórias são delegadas a agentes revisores."
       }
     }
   }

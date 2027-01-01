@@ -1,3 +1,4 @@
+import { readTaskWorkspaceSnapshot } from '../../gates/workspace/task-workspace-scope';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -536,10 +537,9 @@ function buildCurrentEvidenceContext(
         : 'git_auto';
     let currentSnapshot: ReturnType<WorkspaceSnapshotRequest['read']> | null;
     try {
-        currentSnapshot = workspaceSnapshotRequest.read(
-            currentDetectionSource,
-            currentDetectionSource !== 'git_staged_only',
-            []
+        currentSnapshot = readTaskWorkspaceSnapshot(
+            workspaceSnapshotRequest.repo_root, latestPreflight?.taskId || '', currentDetectionSource,
+            currentDetectionSource !== 'git_staged_only', latestPreflight?.changedFiles ?? [], workspaceSnapshotRequest
         );
     } catch {
         currentSnapshot = null;
@@ -924,7 +924,7 @@ function mergeActionRequiredHistory(
 export function buildQualityGateEvidence(options: {
     repoRoot: string;
     reviewsRoot: string;
-    eventsRoot: string;
+    eventsRoot: string | null;
     workflowConfigTab: ReportWorkflowConfigTab;
     workspaceSnapshotRequest?: WorkspaceSnapshotRequest;
 }): {
@@ -936,10 +936,9 @@ export function buildQualityGateEvidence(options: {
         options.workspaceSnapshotRequest
     );
     const artifacts = readQualityChecklistArtifacts(options.reviewsRoot);
-    const timelineEvidence = readQualityChecklistTimelineEvidence({
-        repoRoot: options.repoRoot,
-        eventsRoot: options.eventsRoot
-    });
+    const timelineEvidence = options.eventsRoot === null
+        ? { summary: { count: 0, latestEventUtc: null }, actionRequiredHistory: [] }
+        : readQualityChecklistTimelineEvidence({ repoRoot: options.repoRoot, eventsRoot: options.eventsRoot });
     const currentContext = buildCurrentEvidenceContext(
         options.reviewsRoot,
         workspaceSnapshotRequest

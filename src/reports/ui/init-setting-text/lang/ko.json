@@ -68,7 +68,7 @@
     "description": "초기화 중 workflow 구성에 기록된 컴파일/빌드/타입 검사 명령입니다."
   },
   "LastSeededFullSuiteCommand": {
-    "label": "시드된 전체 스위트 명령",
+    "label": "초기 설정에서 지정한 작업별 테스트 명령",
     "description": "초기화 중 workflow 구성에 기록된 테스트 명령입니다."
   },
   "reinit": {

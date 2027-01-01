@@ -40,7 +40,6 @@ function passedReviewAuthorshipAttestation(...reviewTypes: string[]): Record<str
         status: 'PASSED',
         required_review_types: reviewTypes,
         attested_review_types: reviewTypes,
-        skipped_review_types: [],
         attestations: Object.fromEntries(reviewTypes.map((reviewType) => [reviewType, true])),
         false_review_types: [],
         missing_review_types: [],
@@ -898,7 +897,6 @@ describe('gates/task-audit-summary', () => {
                     review_checks: {
                         code: {
                             required: true,
-                            skipped_by_override: false,
                             receipt_valid: true,
                             reviewer_execution_mode: 'same_agent_fallback',
                             reviewer_identity: `self:${TASK_ID}`,

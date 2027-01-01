@@ -8,6 +8,7 @@ import {
     normalizeOptionalQualityCheckScopeCategories,
     type OptionalQualityCheckRule
 } from '../../core/workflow-config';
+import { normalizeQualityCheckRuleId } from '../../core/trust-boundary-analysis';
 
 export interface QualityChecklistEffectivePolicyEntry {
     id: string;
@@ -29,10 +30,6 @@ export interface QualityChecklistPolicyCompatibility {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function normalizeRuleId(value: unknown): string {
-    return String(value || '').trim().toLowerCase();
 }
 
 function normalizeText(value: unknown): string {
@@ -67,7 +64,7 @@ export function buildQualityChecklistEffectivePolicyEntries(
 ): QualityChecklistEffectivePolicyEntry[] {
     return rules
         .map((rule) => {
-            const id = normalizeRuleId(rule.id);
+            const id = normalizeQualityCheckRuleId(rule.id);
             return {
                 id,
                 source: isBaselineOptionalQualityCheckRuleId(id) ? 'baseline' as const : 'custom' as const,
@@ -93,7 +90,7 @@ export function buildQualityChecklistEffectivePolicyEntriesFromArtifact(
     return value
         .filter(isRecord)
         .map((rule) => {
-            const id = normalizeRuleId(rule.id);
+            const id = normalizeQualityCheckRuleId(rule.id);
             const enabled = rule.enabled !== false;
             const rawApplicability = normalizeText(rule.scope_applicability);
             const scopeApplicability: QualityChecklistEffectivePolicyEntry['scope_applicability'] =
@@ -173,7 +170,7 @@ function answersRuleIds(value: unknown): string[] {
     return uniqueSorted(
         value
             .filter(isRecord)
-            .map((answer) => normalizeRuleId(answer.rule_id))
+            .map((answer) => normalizeQualityCheckRuleId(answer.rule_id))
             .filter(Boolean)
     );
 }
@@ -184,7 +181,7 @@ function answersRuleIdCounts(value: unknown): Map<string, number> {
         return counts;
     }
     for (const answer of value.filter(isRecord)) {
-        const ruleId = normalizeRuleId(answer.rule_id);
+        const ruleId = normalizeQualityCheckRuleId(answer.rule_id);
         if (!ruleId) {
             continue;
         }

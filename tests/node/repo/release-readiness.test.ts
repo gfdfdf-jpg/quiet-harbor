@@ -209,7 +209,7 @@ function buildCiWorkflow(options: BuildCiWorkflowOptions = {}): string {
         '  name: Release Validation / ${{ matrix.os }} / Node ${{ matrix.node-version }}',
         '  strategy:',
         '    matrix:',
-        includeNode ? '      node-version:\n        - \'22.13.0\'\n        - \'24\'' : '',
+        includeNode ? '      node-version:\n        - \'26\'\n        - \'24\'' : '',
         '      os:',
         '        - ubuntu-latest',
         '        - windows-latest',
@@ -218,13 +218,13 @@ function buildCiWorkflow(options: BuildCiWorkflowOptions = {}): string {
         'test-unit:',
         '  strategy:',
         '    matrix:',
-        includeNode ? '      node-version:\n        - \'22.13.0\'\n        - \'24\'' : '',
+        includeNode ? '      node-version:\n        - \'26\'\n        - \'24\'' : '',
         '  steps:',
         '    - run: npm run test:unit',
         'test-gates:',
         '  strategy:',
         '    matrix:',
-        includeNode ? '      node-version:\n        - \'22.13.0\'\n        - \'24\'' : '',
+        includeNode ? '      node-version:\n        - \'26\'\n        - \'24\'' : '',
         '  steps:',
         '    - run: npm run test:gates',
         '      env:',
@@ -232,7 +232,7 @@ function buildCiWorkflow(options: BuildCiWorkflowOptions = {}): string {
         'test-cli:',
         '  strategy:',
         '    matrix:',
-        includeNode ? '      node-version:\n        - \'22.13.0\'\n        - \'24\'' : '',
+        includeNode ? '      node-version:\n        - \'26\'\n        - \'24\'' : '',
         '  steps:',
         '    - run: npm run test:cli',
         '      env:',
@@ -240,19 +240,19 @@ function buildCiWorkflow(options: BuildCiWorkflowOptions = {}): string {
         'test-lifecycle:',
         '  strategy:',
         '    matrix:',
-        includeNode ? '      node-version:\n        - \'22.13.0\'\n        - \'24\'' : '',
+        includeNode ? '      node-version:\n        - \'26\'\n        - \'24\'' : '',
         '  steps:',
         '    - run: npm run test:lifecycle',
         'test-bin:',
         '  strategy:',
         '    matrix:',
-        includeNode ? '      node-version:\n        - \'22.13.0\'\n        - \'24\'' : '',
+        includeNode ? '      node-version:\n        - \'26\'\n        - \'24\'' : '',
         '  steps:',
         '    - run: npm run test:bin',
         'smoke:',
         '  strategy:',
         '    matrix:',
-        includeNode ? '      node-version:\n        - \'22.13.0\'\n        - \'24\'' : '',
+        includeNode ? '      node-version:\n        - \'26\'\n        - \'24\'' : '',
         '      os:',
         '        - ubuntu-latest',
         '        - windows-latest',
@@ -410,7 +410,7 @@ function createReadinessFixture(openChecklistItem?: string): string {
             'selected deployment branches/tags',
             'v*',
             'Trusted Publisher',
-            'Shubchynskyi',
+            'Garda-Studio',
             'publish.yml',
             'npm staged publishing approval',
             'Require two-factor authentication and disallow tokens',
@@ -456,16 +456,25 @@ function pinReadinessFixtureActions(repoRoot: string): void {
     // update fails this test if readiness normalization is left behind.
     const validatorSource = fs.readFileSync(path.join(process.cwd(), 'scripts', 'validate-workflow-references.cjs'), 'utf8');
     const catalogPins = new Map<string, { sha: string; version: string }>();
-    for (const match of validatorSource.matchAll(/\['([^']+)',\s*\{\s*sha:\s*'([0-9a-f]{40})',\s*version:\s*'(v\d+\.\d+\.\d+)'/gu)) {
+    for (const match of validatorSource.matchAll(/\['([^']+)',\s*\{\s*sha:\s*'([0-9a-f]{40})',\s*version:\s*'(v?\d+\.\d+\.\d+)'/gu)) {
         catalogPins.set(match[1], { sha: match[2], version: match[3] });
     }
-    assert.equal(catalogPins.size, 4, 'readiness fixture must reflect the complete reviewed workflow pin catalog');
     const reviewedPins = [
         ['actions/checkout', 'v7.0.0'],
         ['actions/setup-node', 'v6'],
         ['actions/upload-artifact', 'v7.0.1'],
         ['google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml', 'v2.3.0']
     ] as const;
+    // Catalog pins that no release workflow uses; readiness never normalizes them.
+    // actions/download-artifact is used only by the manual reference-stand workflow;
+    // the toolchain setup actions only by the CI real-toolchain job.
+    const nonReleasePins = ['actions/download-artifact', 'actions/setup-java', 'gradle/actions/setup-gradle', 'actions/setup-go',
+        'actions/setup-dotnet', 'actions/setup-python', 'shivammathur/setup-php', 'ruby/setup-ruby'] as const;
+    assert.deepEqual(
+        [...catalogPins.keys()].sort(),
+        [...reviewedPins.map(([identity]) => identity), ...nonReleasePins].sort(),
+        'readiness fixture must reflect the complete reviewed workflow pin catalog'
+    );
     for (const fileName of ['security.yml', 'secret-scanning.yml', 'sbom.yml', 'publish.yml']) {
         const workflowPath = path.join(repoRoot, '.github', 'workflows', fileName);
         let workflow = fs.readFileSync(workflowPath, 'utf8');
@@ -512,10 +521,6 @@ for (const [name, before, after] of [
     ['implicit staging', "jobs['stage-publish'].enabled", 'jobs.validate.enabled'],
     ['missing authorization dependency', '    needs: [authorize]\n', '    needs: []\n'],
     ['foreign checkout ref', '          ref: ${{ github.sha }}', '          ref: dev'],
-    ['masked validation history', 'node scripts/release-publish-history-evidence.cjs validate',
-        'node scripts/release-publish-history-evidence.cjs validate || true'],
-    ['masked staging history', 'node scripts/release-publish-history-evidence.cjs stage-publish',
-        'node scripts/release-publish-history-evidence.cjs stage-publish || true'],
     ['missing candidate Security attestation', 'node scripts/release-security-evidence.cjs attest',
         'echo scripts/release-security-evidence.cjs attest'],
     ['missing live Security re-verification', 'node scripts/release-security-evidence.cjs verify',
@@ -1028,80 +1033,6 @@ test('release readiness fails when tagged publish jobs keep the local release ta
     }
 });
 
-test('release readiness fails when manual publish jobs omit their bounded retry guards', () => {
-    const repoRoot = createReadinessFixture();
-    try {
-        const workflowPath = path.join(repoRoot, '.github', 'workflows', 'publish.yml');
-        writeFile(
-            workflowPath,
-            fs.readFileSync(workflowPath, 'utf8').replaceAll('node scripts/release-publish-history-evidence.cjs', 'echo history-not-checked')
-        );
-
-        const result = validateReleaseReadiness(repoRoot);
-        const output = formatReleaseReadinessResult(result);
-
-        assert.equal(result.passed, false);
-        assert.match(output, /validate job binds bounded complete same-tag attempt history=false/u);
-        assert.match(output, /publish job rejects started or uncertain staging history=false/u);
-        assert.ok(result.violations.some((violation) => violation.startsWith('trusted-publish-workflow:')));
-    } finally {
-        fs.rmSync(repoRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    }
-});
-
-test('release readiness fails when tagged publish validation omits prior-run history', () => {
-    const repoRoot = createReadinessFixture();
-    try {
-        const workflowPath = path.join(repoRoot, '.github', 'workflows', 'publish.yml');
-        writeFile(
-            workflowPath,
-            fs.readFileSync(workflowPath, 'utf8').replace(
-                '          node scripts/release-publish-history-evidence.cjs validate\n',
-                '          echo "workflow history omitted"\n'
-            )
-        );
-
-        const result = validateReleaseReadiness(repoRoot);
-        const output = formatReleaseReadinessResult(result);
-
-        assert.equal(result.passed, false);
-        assert.match(output, /validate job binds bounded complete same-tag attempt history=false/u);
-        assert.ok(result.violations.some((violation) => violation.startsWith('trusted-publish-workflow:')));
-    } finally {
-        fs.rmSync(repoRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    }
-});
-
-test('release readiness rejects inert text containing every prior-run history marker', () => {
-    const repoRoot = createReadinessFixture();
-    try {
-        const workflowPath = path.join(repoRoot, '.github', 'workflows', 'publish.yml');
-        writeFile(
-            workflowPath,
-            fs.readFileSync(workflowPath, 'utf8').replace(
-                /[ ]{6}- name: Check publication history before validation\n[\s\S]+?(?=[ ]{6}- name: Require successful CI)/u,
-                [
-                    '      - name: Check publication history before validation',
-                    '        shell: bash',
-                    '        run: |',
-                    '          : \'node scripts/release-publish-history-evidence.cjs validate\'',
-                    '          git update-ref -d "refs/tags/${GITHUB_REF_NAME}"',
-                    ''
-                ].join('\n')
-            )
-        );
-
-        const result = validateReleaseReadiness(repoRoot);
-        const output = formatReleaseReadinessResult(result);
-
-        assert.equal(result.passed, false);
-        assert.match(output, /validate job binds bounded complete same-tag attempt history=false/u);
-        assert.ok(result.violations.some((violation) => violation.startsWith('trusted-publish-workflow:')));
-    } finally {
-        fs.rmSync(repoRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    }
-});
-
 test('release readiness fails when workflow-run history permission is missing', () => {
     const repoRoot = createReadinessFixture();
     try {
@@ -1253,7 +1184,7 @@ test('release readiness fails when trusted publish validate job only echoes vers
         writeFile(
             workflowPath,
             fs.readFileSync(workflowPath, 'utf8').replace(
-                /[ ]{6}- name: Validate tag and package version\n[\s\S]+?(?=[ ]{6}- name: Check publication history before validation)/u,
+                /[ ]{6}- name: Validate tag and package version\n[\s\S]+?(?=[ ]{6}- name: Require successful CI for this release commit)/u,
                 [
                     '      - run: |',
                     '          echo "${GITHUB_REF_NAME}"',
@@ -1283,7 +1214,7 @@ test('release readiness fails when trusted publish validate guard markers are on
         writeFile(
             workflowPath,
             fs.readFileSync(workflowPath, 'utf8').replace(
-                /[ ]{6}- name: Validate tag and package version\n[\s\S]+?(?=[ ]{6}- name: Check publication history before validation)/u,
+                /[ ]{6}- name: Validate tag and package version\n[\s\S]+?(?=[ ]{6}- name: Require successful CI for this release commit)/u,
                 [
                     '      - name: Validate tag and package version',
                     '        shell: bash',
@@ -1498,6 +1429,8 @@ test('release readiness rejects publishing before candidate verification', () =>
 for (const [name, before, after] of [
     ['a download from another workflow run', 'gh run download "${GITHUB_RUN_ID}"', 'gh run download "${GITHUB_SHA}"'],
     ['verification whose failure is ignored', '"${EXPECTED_SHA256}" "${EXPECTED_NAME}"', '"${EXPECTED_SHA256}" "${EXPECTED_NAME}" || true'],
+    ['skipping remote tag verification', 'git ls-remote --exit-code origin', 'echo'],
+    ['ignoring a moved remote tag', '"${REMOTE_SHA}" != "${GITHUB_SHA}"', 'false'],
     ['staging a different tarball', 'npm stage publish "${RUNNER_TEMP}/release-candidate/${EXPECTED_NAME}"', 'npm stage publish "${RUNNER_TEMP}/other.tgz"'],
     ['a command between verification and staging', '      - name: Stage the validated tarball with npm Trusted Publishing', '      - run: rm -f "${RUNNER_TEMP}/release-candidate/${EXPECTED_NAME}"\n      - name: Stage the validated tarball with npm Trusted Publishing']
 ] as const) {
@@ -2707,7 +2640,7 @@ test('release readiness fails when CLI tests are not sharded in CI', () => {
                     '  strategy:',
                     '    matrix:',
                     '      node-version:',
-                    '        - \'22.13.0\'',
+                    '        - \'26\'',
                     '        - \'24\'',
                     '  steps:',
                     '    - run: npm run test:cli',
@@ -2964,9 +2897,27 @@ const CANDIDATE_TEST_NOW = new Date('2026-09-26T10:00:00.000Z');
 const CANDIDATE_TEST_REPOSITORY = 'Garda-Studio/garda-agent-orchestrator';
 const publicationCi = require(path.join(process.cwd(), 'scripts/release-candidate.cjs')) as {
     verifyCiRun(runId: string | number, commit: string, repository: string, dependencies?: {
-        root: string; now: Date; fetch: GithubEvidenceFetcher;
-    }): { run_id: number; run_attempt: number; verified_jobs: number; attempts: number[] };
+        root?: string; now?: Date; fetch?: GithubEvidenceFetcher; retryDelaysMs?: number[];
+    }): { commit: string; verified_jobs: number; runs: number[] };
 };
+
+// Commit-scoped publication CI evidence: one run list for the candidate commit, then each run's jobs in small pages.
+function publicationCiFetch(fixture: { request: CandidateReadinessRequest; ci: Record<string, unknown>; jobs: Record<string, unknown>[] },
+    extraRuns: Array<{ run: Record<string, unknown>; jobs: Record<string, unknown>[] }> = []): GithubEvidenceFetcher {
+    const actions = 'repos/' + fixture.request.repository + '/actions';
+    return endpoint => {
+        if (endpoint === actions + '/workflows/ci.yml/runs?head_sha=' + fixture.request.commit + '&event=workflow_dispatch&per_page=30') {
+            const runs = [fixture.ci, ...extraRuns.map(entry => entry.run)];
+            return [{ total_count: runs.length, workflow_runs: runs }];
+        }
+        for (const entry of [{ run: fixture.ci, jobs: fixture.jobs }, ...extraRuns]) {
+            if (endpoint === actions + '/runs/' + String(entry.run.id) + '/jobs?filter=all&per_page=30') {
+                return [{ total_count: entry.jobs.length, jobs: entry.jobs }];
+            }
+        }
+        throw new Error('Unexpected publication CI endpoint: ' + endpoint);
+    };
+}
 
 function candidateQueue(extraRows: string[] = []): string {
     return [
@@ -2984,7 +2935,7 @@ function candidateQueue(extraRows: string[] = []): string {
 
 function ciJobFixture(commit: string): Record<string, unknown>[] {
     const names: [string, string[]][] = [['Authorize CI selection', ['Authorize selected jobs']]];
-    for (const node of ['22.13.0', '24']) {
+    for (const node of ['24', '26']) {
         for (const [name, step] of [
             ['Static Checks', 'Run typecheck'], ['Unit Tests', 'Run unit tests'],
             ['Gate Tests', 'Run gate tests (parallel shards)'], ['CLI Tests', 'Run CLI tests (parallel shards)'],
@@ -2999,6 +2950,9 @@ function ciJobFixture(commit: string): Record<string, unknown>[] {
         for (const os of ['ubuntu-latest', 'windows-latest', 'macos-latest']) names.push(['Smoke / ' + os + ' / Node ' + node, [
             'Build', 'Build staged node-foundation test graph', 'Pack and install smoke test',
             'Lifecycle smoke (cross-platform E2E install → update → uninstall)'
+        ]]);
+        for (const os of ['ubuntu-latest', 'windows-latest']) names.push(['Real Toolchains / ' + os + ' / Node ' + node, [
+            'Install test runners', 'Build node-foundation', 'Run real toolchain walks'
         ]]);
     }
     return names.map(([name, steps], index) => ({
@@ -3112,7 +3066,7 @@ test('candidate readiness rejects legacy Security records and missing or altered
             schema_version?: number; security: Record<string, unknown>;
         };
         assert.equal(original.schema_version, 2);
-        assert.equal(original.security.selector_sha256, 'cb34c3544940e746ad023a8fa4c9e6de4b789fec05e1cdef106bbb7c0da034a5');
+        assert.equal(original.security.selector_sha256, '351512af57baaef0de80bc113895b4bdbb1b43ad203981e2bc9f1ae324d5a878');
         assert.equal(original.security.osv_checkout_ref, fixture.request.commit);
         const mutations = [
             (record: typeof original) => { record.schema_version = 1; },
@@ -3261,7 +3215,7 @@ test('candidate readiness accepts recovered upstream failures only after every s
     try {
         const original = fixture.jobs.map(job => ({ ...job }));
         const prior: Record<string, unknown> = { ...fixture.ci, conclusion: 'failure' };
-        const families = ['Unit Tests', 'Gate Tests', 'CLI Tests', 'Lifecycle Tests', 'Binary Tests', 'Release Validation', 'Smoke'];
+        const families = ['Unit Tests', 'Gate Tests', 'CLI Tests', 'Lifecycle Tests', 'Binary Tests', 'Release Validation', 'Smoke', 'Real Toolchains'];
         const fetch: GithubEvidenceFetcher = endpoint => endpoint.endsWith('/41/attempts/1') ? prior : fixture.fetch(endpoint);
         const verify = () => validateReleaseReadiness(fixture.root, fixture.request, { now: CANDIDATE_TEST_NOW, fetch });
         Object.assign(fixture.ci, { run_attempt: 2, run_started_at: '2026-09-26T09:40:00Z', updated_at: '2026-09-26T09:50:00Z' });
@@ -3273,7 +3227,7 @@ test('candidate readiness accepts recovered upstream failures only after every s
             // GitHub retains the literal expression-bearing name when a job-level if skips matrix expansion.
             const skipped = skippedFamilies.map((family, index) => ({
                 id: 900 + index, run_id: 41, head_sha: fixture.request.commit, run_attempt: 1,
-                name: family + (['Release Validation', 'Smoke'].includes(family)
+                name: family + (['Release Validation', 'Smoke', 'Real Toolchains'].includes(family)
                     ? ' / ${{ matrix.os }} / Node ${{ matrix.node-version }}' : ' / Node ${{ matrix.node-version }}'),
                 status: 'completed', conclusion: 'skipped', steps: [],
                 started_at: prior.updated_at, completed_at: prior.updated_at
@@ -3322,29 +3276,56 @@ test('candidate readiness accepts recovered upstream failures only after every s
     }
 });
 
-test('publication CI proof rejects failed and reversed retained attempts after authenticating the complete manual matrix', () => {
+test('publication CI proof counts one successful execution from any run or attempt on the candidate commit', () => {
     const fixture = createCandidateReadinessFixture();
     try {
         const endpoints: Array<{ endpoint: string; paginate: boolean }> = [];
-        const prior = { ...fixture.ci };
+        let extraRuns: Array<{ run: Record<string, unknown>; jobs: Record<string, unknown>[] }> = [];
         const fetch: GithubEvidenceFetcher = (endpoint, paginate = false) => {
             endpoints.push({ endpoint, paginate });
-            return endpoint.endsWith('/attempts/1') ? prior : fixture.fetch(endpoint);
+            return publicationCiFetch(fixture, extraRuns)(endpoint, paginate);
         };
         const verify = () => publicationCi.verifyCiRun('41', fixture.request.commit, fixture.request.repository,
             { root: fixture.root, now: CANDIDATE_TEST_NOW, fetch });
-        assert.deepEqual(verify(), { run_id: 41, run_attempt: 1, commit: fixture.request.commit,
-            verified_jobs: 23, attempts: [1] });
-        assert.ok(endpoints.some(call => call.endpoint.endsWith('/jobs?filter=all&per_page=100') && call.paginate));
-        fixture.jobs.push({ ...fixture.jobs[1], id: 900, run_attempt: 2,
+        assert.deepEqual(verify(), { commit: fixture.request.commit, verified_jobs: 25, runs: [41] });
+        // macOS smoke runs in CI but does not gate publication: missing or failed macOS rows still verify.
+        const ordered = [...fixture.jobs];
+        const macos = fixture.jobs.filter(job => String(job.name).startsWith('Smoke / macos-latest / '));
+        assert.equal(macos.length, 2);
+        fixture.jobs.splice(0, fixture.jobs.length, ...fixture.jobs.filter(job => !macos.includes(job)));
+        assert.equal(verify().verified_jobs, 25);
+        fixture.jobs.push(...macos.map(job => ({ ...job, conclusion: 'cancelled', steps: [] })));
+        assert.equal(verify().verified_jobs, 25);
+        fixture.jobs.splice(0, fixture.jobs.length, ...ordered);
+        assert.ok(endpoints.every(call => call.paginate));
+        assert.ok(endpoints.some(call => call.endpoint.endsWith('/runs/41/jobs?filter=all&per_page=30')));
+
+        // A failed first attempt is superseded by a later successful rerun, and the reverse also counts.
+        const original = fixture.jobs[1];
+        fixture.jobs[1] = { ...original, conclusion: 'failure' };
+        assert.throws(verify, /lacks a fresh successful execution of/u);
+        fixture.jobs.push({ ...original, id: 900, run_attempt: 2,
             started_at: '2026-09-26T09:40:00Z', completed_at: '2026-09-26T09:45:00Z' });
-        Object.assign(fixture.ci, { run_attempt: 2, run_started_at: '2026-09-26T09:40:00Z', updated_at: '2026-09-26T09:50:00Z' });
-        assert.deepEqual(verify().attempts, [1, 2]);
-        fixture.jobs[fixture.jobs.length - 1].conclusion = 'failure';
-        assert.throws(verify, /Latest CI matrix job did not succeed/u);
-        fixture.jobs[fixture.jobs.length - 1].conclusion = 'success';
-        prior.updated_at = '2026-09-26T09:55:00Z';
-        assert.throws(verify, /attempt timelines are reversed or overlapping/u);
+        assert.equal(verify().verified_jobs, 25);
+        fixture.jobs.splice(1, 1, original);
+        fixture.jobs[fixture.jobs.length - 1] = { ...fixture.jobs[fixture.jobs.length - 1], conclusion: 'failure' };
+        assert.equal(verify().verified_jobs, 25);
+        fixture.jobs.pop();
+
+        // A separately dispatched narrow run on the same commit completes a missing job.
+        const moved = fixture.jobs.pop() as Record<string, unknown>;
+        assert.throws(verify, new RegExp('lacks a fresh successful execution of: ' + String(moved.name).replace(/[/.]/gu, '\\$&'), 'u'));
+        extraRuns = [{ run: { ...fixture.ci, id: 43 }, jobs: [{ ...moved, id: 901, run_id: 43 }] }];
+        assert.deepEqual(verify().runs, [41, 43]);
+        extraRuns = [{ run: { ...fixture.ci, id: 43, head_sha: 'b'.repeat(40) }, jobs: [{ ...moved, id: 901, run_id: 43 }] }];
+        assert.throws(verify, /another repository or candidate commit/u);
+        extraRuns = [{ run: { ...fixture.ci, id: 43 }, jobs: [{ ...moved, id: 901, run_id: 41 }] }];
+        assert.throws(verify, /identity is duplicate or foreign/u);
+        extraRuns = [];
+        fixture.jobs.push(moved);
+
+        assert.throws(() => publicationCi.verifyCiRun('44', fixture.request.commit, fixture.request.repository,
+            { root: fixture.root, now: CANDIDATE_TEST_NOW, fetch }), /anchor run is not a manual CI run/u);
     } finally {
         fs.rmSync(fixture.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
@@ -3353,19 +3334,18 @@ test('publication CI proof rejects failed and reversed retained attempts after a
 test('publication CI proof rejects summary-only, missing, partial, skipped, forged and stale success', () => {
     const fixture = createCandidateReadinessFixture();
     try {
-        const verify = (fetch: GithubEvidenceFetcher = fixture.fetch) => publicationCi.verifyCiRun(41,
+        const verify = (fetch: GithubEvidenceFetcher = publicationCiFetch(fixture)) => publicationCi.verifyCiRun(41,
             fixture.request.commit, fixture.request.repository, { root: fixture.root, now: CANDIDATE_TEST_NOW, fetch });
-        assert.equal(verify().verified_jobs, 23);
-        assert.throws(() => verify(() => ({ workflow_runs: [fixture.ci] })), /another run, repository or candidate commit/u);
+        assert.equal(verify().verified_jobs, 25);
+        assert.throws(() => verify(() => ({ workflow_runs: [fixture.ci] })), /run list is incomplete/u);
         const originalRun = { ...fixture.ci };
         for (const mutation of [
             { id: 42 }, { head_sha: 'b'.repeat(40) }, { repository: { full_name: 'foreign/repo' } },
             { event: 'push' }, { event: 'pull_request' }, { head_branch: 'feature' },
-            { path: '.github/workflows/foreign.yml' }, { conclusion: 'failure' }, { status: 'in_progress' },
-            { updated_at: '2026-09-24T10:00:00Z' }, { updated_at: '2026-09-27T10:00:00Z' }
+            { path: '.github/workflows/foreign.yml' }
         ]) {
             Object.assign(fixture.ci, originalRun, mutation);
-            assert.throws(() => verify(), JSON.stringify(mutation));
+            assert.throws(() => verify(), Error, JSON.stringify(mutation));
         }
         Object.assign(fixture.ci, originalRun);
         const originalJobs = [...fixture.jobs];
@@ -3373,7 +3353,8 @@ test('publication CI proof rejects summary-only, missing, partial, skipped, forg
             [{ ...originalJobs[0], conclusion: 'skipped' }, ...originalJobs.slice(1)],
             [{ ...originalJobs[0], steps: [] }, ...originalJobs.slice(1)],
             [{ ...originalJobs[0], head_sha: 'b'.repeat(40) }, ...originalJobs.slice(1)],
-            [...originalJobs, { ...originalJobs[1], id: 999 }],
+            [{ ...originalJobs[0], completed_at: '2026-09-20T09:00:00Z', started_at: '2026-09-20T08:00:00Z' }, ...originalJobs.slice(1)],
+            [...originalJobs, { ...originalJobs[1] }],
             [...originalJobs.slice(0, -1), { ...originalJobs.at(-1), steps: [{ name: 'Install dependencies', status: 'completed', conclusion: 'success' }] }]
         ]) {
             fixture.jobs.splice(0, fixture.jobs.length, ...jobs);
@@ -3381,38 +3362,45 @@ test('publication CI proof rejects summary-only, missing, partial, skipped, forg
         }
         fixture.jobs.splice(0, fixture.jobs.length, ...originalJobs);
         assert.throws(() => verify(endpoint => endpoint.includes('/jobs')
-            ? [{ total_count: originalJobs.length + 1, jobs: originalJobs }] : fixture.fetch(endpoint)), /history is incomplete/u);
+            ? [{ total_count: originalJobs.length + 1, jobs: originalJobs }] : publicationCiFetch(fixture)(endpoint)), /history is incomplete/u);
         assert.throws(() => verify(() => { throw new Error('Authenticated Actions evidence unavailable (offline control).'); }), /evidence unavailable/u);
     } finally {
         fs.rmSync(fixture.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
 });
 
-test('publication CI transport rejects missing or malformed evidence while pinning host and paginated jobs', t => {
+test('publication CI transport retries transient failures, then fails closed, while pinning host and paginated reads', t => {
     const fixture = createCandidateReadinessFixture();
     try {
         t.mock.timers.enable({ apis: ['Date'], now: CANDIDATE_TEST_NOW });
         const calls: Array<{ command: unknown; args: string[]; options: childProcess.SpawnSyncOptions }> = [];
+        const fetch = publicationCiFetch(fixture);
         const transport = t.mock.method(require('node:child_process'), 'spawnSync',
             (command: unknown, args: string[], options: childProcess.SpawnSyncOptions) => {
                 calls.push({ command, args, options });
-                return { status: 0, stdout: JSON.stringify(fixture.fetch(args[3])), stderr: '' };
+                return { status: 0, stdout: JSON.stringify(fetch(args[3])), stderr: '' };
             });
-        assert.equal(publicationCi.verifyCiRun('41', fixture.request.commit, fixture.request.repository).verified_jobs, 23);
+        const verify = () => publicationCi.verifyCiRun('41', fixture.request.commit, fixture.request.repository,
+            { root: fixture.root, retryDelaysMs: [0, 0] });
+        assert.equal(verify().verified_jobs, 25);
         assert.equal(calls.length, 2);
         for (const call of calls) {
             assert.equal(call.command, 'gh');
             assert.deepEqual(call.args.slice(0, 3), ['api', '--hostname', 'github.com']);
+            assert.deepEqual(call.args.slice(4), ['--paginate', '--slurp']);
             assert.equal(call.options.maxBuffer, 16 * 1024 * 1024);
             assert.equal(call.options.shell, undefined);
             assert.equal(call.options.windowsHide, true);
         }
-        assert.deepEqual(calls[1].args.slice(4), ['--paginate', '--slurp']);
+        let failures = 2;
+        transport.mock.mockImplementation((_command: unknown, args: string[]) => failures-- > 0
+            ? { status: 1, stdout: '', stderr: 'HTTP 502' }
+            : { status: 0, stdout: JSON.stringify(fetch(args[3])), stderr: '' });
+        assert.equal(verify().verified_jobs, 25);
         transport.mock.mockImplementation(() => ({ status: 1, stdout: '', stderr: 'not copied into release evidence' }));
-        assert.throws(() => publicationCi.verifyCiRun('41', fixture.request.commit, fixture.request.repository),
-            /Authenticated GitHub CI evidence is unavailable/u);
+        assert.throws(verify, /Authenticated GitHub CI evidence is unavailable/u);
         transport.mock.mockImplementation(() => ({ status: 0, stdout: 'not JSON', stderr: '' }));
-        assert.throws(() => publicationCi.verifyCiRun('41', fixture.request.commit, fixture.request.repository));
+        assert.throws(verify);
     } finally {
         fs.rmSync(fixture.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
@@ -3472,7 +3460,7 @@ test('candidate readiness rejects reversed or overlapping retained attempts desp
         const first = { ...fixture.ci, conclusion: 'failure' };
         const second = { ...fixture.ci, run_attempt: 2, conclusion: 'failure',
             run_started_at: '2026-09-26T09:35:00Z', updated_at: '2026-09-26T09:45:00Z' };
-        const windows = fixture.jobs.find(job => job.name === 'Smoke / windows-latest / Node 22.13.0')!;
+        const windows = fixture.jobs.find(job => job.name === 'Smoke / windows-latest / Node 26')!;
         const macos = fixture.jobs.find(job => job.name === 'Smoke / macos-latest / Node 24')!;
         fixture.jobs.push({ ...windows, id: 900, run_attempt: 2,
             started_at: second.run_started_at, completed_at: second.updated_at });

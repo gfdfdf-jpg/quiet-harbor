@@ -2,14 +2,16 @@ import { it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { FIXTURE_TASK_TEST_COMMAND } from '../../task-test-selection-fixtures';
 import {
     buildFullSuiteValidationEvidence,
+    readCurrentCompileGateEvidence,
     getReviewContextFullSuiteValidationViolations
 } from '../../../../src/gates/review-context/review-context-validation-evidence';
 import { resolveNextStep } from '../../../../src/gates/next-step';
 import { buildDefaultWorkflowConfig } from '../../../../src/core/workflow-config';
 import {
-    TASK_ID, ALL_REVIEW_FLAGS, makeTempRepo, reviewsRoot, writeJson, fileSha256,
+    TASK_ID, ALL_REVIEW_FLAGS, makeTempRepo, reviewsRoot, eventsRoot, writeJson, fileSha256,
     seedStartedTask, writePreflight, seedCompilePass,
     buildReviewContextScopeFixture, seedFullSuiteValidation
 } from '../next-step/next-step-full-suite-fixtures';
@@ -26,7 +28,7 @@ function makeFixture(scopeCategory = 'docs-only') {
     writeJson(configPath, {
         ...config,
         full_suite_validation: { ...config.full_suite_validation, enabled: true,
-            command: 'npm test', placement: 'after_compile_before_reviews' },
+            command: FIXTURE_TASK_TEST_COMMAND, placement: 'after_compile_before_reviews' },
         project_memory_maintenance: { ...config.project_memory_maintenance, enabled: false }
     });
     seedStartedTask(repoRoot, TASK_ID);
@@ -111,7 +113,7 @@ it('keeps obsolete and malformed executable suite evidence blocking', () => {
         else fs.writeFileSync(suitePath, '{');
         assert.equal(buildFullSuiteValidationEvidence(options)?.required_for_review, true);
         assert.match(getReviewContextFullSuiteValidationViolations({ ...options, reviewContext: null })[0] || '',
-            /current full-suite (?:enabled flag|command|placement|artifact is missing or unreadable)/u);
+            /current task test (?:enabled flag|command|placement|artifact is missing or unreadable)/u);
         assert.equal(resolveNextStep({ repoRoot: options.repoRoot, taskId: TASK_ID }).next_gate,
             'full-suite-validation');
     }
@@ -131,7 +133,7 @@ it('rejects changed docs-only preflight bytes under an old digest', () => {
     replacePreflight(options, { notes: 'Changed after capture' });
     assert.equal(buildFullSuiteValidationEvidence(options)?.required_for_review, true);
     assert.match(getReviewContextFullSuiteValidationViolations({ ...options, reviewContext: null })[0] || '',
-        /current full-suite artifact is missing/u);
+        /current task test artifact is missing/u);
 });
 
 it('rejects foreign preflight task identity despite a matching new digest and compile', () => {
@@ -151,6 +153,20 @@ it('rejects missing compile evidence instead of inferring docs-only readiness', 
     const { options } = makeFixture();
     fs.unlinkSync(path.join(reviewsRoot(options.repoRoot), `${TASK_ID}-compile-gate.json`));
     assert.equal(buildFullSuiteValidationEvidence(options)?.required_for_review, true);
+});
+
+it('retains the task test event after compile report loss only while the timeline authenticates it', () => {
+    const { options: { repoRoot } } = makeFixture('code');
+    seedFullSuiteValidation(repoRoot, TASK_ID, 'PASSED');
+    fs.unlinkSync(path.join(reviewsRoot(repoRoot), `${TASK_ID}-compile-gate.json`));
+    const before = readCurrentCompileGateEvidence(repoRoot, TASK_ID);
+    assert.equal(before.status, null);
+    assert.equal(before.full_suite_event?.event_type, 'FULL_SUITE_VALIDATION_PASSED');
+    const timeline = path.join(eventsRoot(repoRoot), `${TASK_ID}.jsonl`);
+    const lines = fs.readFileSync(timeline, 'utf8').trimEnd().split('\n');
+    lines[0] = JSON.stringify({ ...JSON.parse(lines[0]), summary: 'changed after signing' });
+    fs.writeFileSync(timeline, lines.join('\n') + '\n');
+    assert.equal(readCurrentCompileGateEvidence(repoRoot, TASK_ID).full_suite_event, undefined);
 });
 
 it('rejects missing and malformed docs-only preflight artifacts', () => {
@@ -226,6 +242,29 @@ it('retains configuration binding for a docs-only review context', () => {
     assert.match(getReviewContextFullSuiteValidationViolations({ ...options,
         reviewContext: { full_suite_validation: { ...evidence, command: 'skip everything' } } })[0] || '',
     /command/u);
+});
+
+it('builds the test review context after task tests are turned off mid-task', () => {
+    const { options, configPath } = makeFixture('code');
+    seedFullSuiteValidation(options.repoRoot, TASK_ID, 'PASSED');
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+    const suite = config.full_suite_validation as Record<string, unknown>;
+    writeJson(configPath, { ...config, full_suite_validation: { ...suite, enabled: false } });
+    const testReview = { ...options, reviewType: 'test' };
+    const rebuilt = buildFullSuiteValidationEvidence(testReview);
+    // The old run artifact still says enabled=true; the rebuilt context copies it.
+    assert.equal(rebuilt?.required_for_review, false);
+    assert.equal(rebuilt?.enabled, true);
+    assert.deepEqual(getReviewContextFullSuiteValidationViolations({ ...testReview,
+        reviewContext: { full_suite_validation: rebuilt } }), []);
+    // A context built while tests were required still goes stale.
+    const requiredContext = { ...rebuilt, required_for_review: true };
+    assert.match(getReviewContextFullSuiteValidationViolations({ ...testReview,
+        reviewContext: { full_suite_validation: requiredContext } })[0] || '', /is stale/u);
+    // Turning tests back on (false -> true) still refuses the context built while they were off.
+    writeJson(configPath, config);
+    assert.match(getReviewContextFullSuiteValidationViolations({ ...testReview,
+        reviewContext: { full_suite_validation: rebuilt } })[0] || '', /not required before this review/u);
 });
 
 it('preserves placement rules for executable test review and completion', () => {

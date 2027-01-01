@@ -40,7 +40,7 @@ function assertNativeStatus(fixture: AuthenticatedHistoryFixture) {
     return navigation;
 }
 
-test('Q5 real active required-review and completed audits preserve complete status and eager blockers without audit history scans',
+test('the navigation audit gives the same status and blockers as the full audit without scanning the task history',
     { concurrency: false }, async t => {
         const fixture = await createAuthenticatedNextStepHistoryFixture(2, 1, active => { assertNativeStatus(active); });
         t.after(() => fs.rmSync(fixture.repoRoot, { recursive: true, force: true }));

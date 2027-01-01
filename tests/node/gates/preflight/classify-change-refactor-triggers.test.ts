@@ -1,10 +1,47 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 
 import { classifyChange } from '../../../../src/gates/preflight/classify-change';
+import { DEFAULT_REFACTOR_PATH_REGEXES, DEFAULT_TEST_REFACTOR_STRUCTURAL_PATH_REGEXES } from '../../../../src/policy/default-path-regexes';
 import { defaultCapabilities, makeConfig } from './classify-change-test-support';
 
 describe('gates/classify-change refactor triggers', () => {
+    it('ignores a contracts directory in prose and keeps source and explicit path triggers', () => {
+        const doc = 'docs/contracts/orders.md';
+        const paths = (normalizedFiles: string[], extra: string[] = [], file_roles = {}) => classifyChange({
+            normalizedFiles, taskIntent: 'Describe orders', changedLinesTotal: 2, additionsTotal: 2,
+            deletionsTotal: 0, renameCount: 0, detectionSource: 'git_auto',
+            classificationConfig: makeConfig({ file_roles, refactor_trigger_regexes: [...DEFAULT_REFACTOR_PATH_REGEXES, ...extra] }),
+            reviewCapabilities: defaultCapabilities
+        }).triggers.refactor_path_changed_files;
+        assert.deepEqual(paths([doc]), []);
+        assert.deepEqual(paths(['docs/contracts/orders.rst', 'docs/contracts/orders.adoc']), []);
+        assert.deepEqual(paths(['docs/contracts/orders.mdx']), []);
+        // MDX under a source root is executable.
+        assert.deepEqual(paths(['src/contracts/orders.mdx']), ['src/contracts/orders.mdx']);
+        const source = 'src/contracts/prompt.md';
+        assert.deepEqual(paths([source], [], { [source]: 'source' }), [source]);
+        assert.deepEqual(paths([doc, 'src/contracts/orders.ts']), ['src/contracts/orders.ts']);
+        assert.deepEqual(paths([doc], ['orders[.]md$']), [doc]);
+        assert.deepEqual(paths(['docs/contracts/api.yaml']), ['docs/contracts/api.yaml']);
+    });
+    it('requires no refactor review for a documentation-only change in a contracts directory', () => {
+        for (const file of ['docs/contracts/order-guide.md', 'docs/contracts/order-guide.mdx']) {
+            const result = classifyChange({
+                normalizedFiles: [file], taskIntent: 'Describe the order contract', changedLinesTotal: 12,
+                additionsTotal: 12, deletionsTotal: 0, renameCount: 0, detectionSource: 'git_auto',
+                classificationConfig: makeConfig({ refactor_trigger_regexes: [...DEFAULT_REFACTOR_PATH_REGEXES] }),
+                reviewCapabilities: defaultCapabilities
+            });
+            assert.equal(result.triggers.runtime_code_changed, false, file);
+            assert.equal(result.triggers.refactor_path, false, file);
+            assert.equal(result.required_reviews.refactor, false, file);
+        }
+    });
+
     it('triggers refactor review from task intent', () => {
         const result = classifyChange({
             normalizedFiles: ['src/utils.ts'],
@@ -40,6 +77,29 @@ describe('gates/classify-change refactor triggers', () => {
         assert.equal(result.triggers.refactor_path, true);
         assert.deepEqual(result.triggers.refactor_path_changed_files, ['src/special.ts']);
         assert.equal(result.required_reviews.refactor, true);
+    });
+
+    it('applies the default name list to existing files only', () => {
+        const classify = (normalizedFiles: string[], newFiles: string[], taskIntent = 'Limit run length', extra: string[] = []) => classifyChange({
+            normalizedFiles, newFiles: new Set(newFiles), taskIntent, changedLinesTotal: 40,
+            additionsTotal: 40, deletionsTotal: 0, renameCount: 0, detectionSource: 'git_auto',
+            classificationConfig: makeConfig({ refactor_trigger_regexes: [...DEFAULT_REFACTOR_PATH_REGEXES, ...extra] }),
+            reviewCapabilities: defaultCapabilities
+        });
+        for (const file of ['src/AppConfig.ts', 'src/build-contract.ps1', 'config/config.exs', 'web/tsconfig.json']) {
+            assert.equal(classify([file], []).required_reviews.refactor, true, file);
+            const added = classify([file], [file]);
+            assert.deepEqual(added.triggers.refactor_path_changed_files, [], file);
+            assert.equal(added.required_reviews.refactor, false, file);
+        }
+        // The task title and the project's own patterns still ask for the review of a new file.
+        const added = 'src/AppConfig.ts';
+        assert.equal(classify([added], [added], 'Refactor run limits').required_reviews.refactor, true);
+        assert.equal(classify([added], [added], 'Limit run length', ['AppConfig[.]ts$']).required_reviews.refactor, true);
+        // A new file does not hide an existing one that changed with it.
+        const mixed = classify(['src/AppConfig.ts', 'src/LimitSettings.ts'], ['src/LimitSettings.ts']);
+        assert.deepEqual(mixed.triggers.refactor_path_changed_files, ['src/AppConfig.ts']);
+        assert.equal(mixed.required_reviews.refactor, true);
     });
 
     it('rejects refactor intent for docs-only scope', () => {
@@ -148,6 +208,96 @@ describe('gates/classify-change refactor triggers', () => {
         assert.equal(result.triggers.refactor_intent, false);
         assert.equal(result.triggers.refactor, false);
         assert.equal(result.required_reviews.refactor, false);
+    });
+
+    it('requires refactor review for test refactors only when the change includes code', () => {
+        const fixture = 'packages/orders/tests/fixtures/orders.csv';
+        for (const [files, expected] of [
+            [[fixture], false],
+            [['tests/helpers/orders.ts'], true],
+            [[fixture, 'tests/helpers/orders.ts'], true],
+            [['packages/orders/tests/fixtures/orders.json', 'tests/helpers/orders.ts'], true],
+            [[fixture, 'src/orders.ts'], true],
+            // Runner XML is not data; declared test data is exempt anywhere in test scope.
+            [['samples/orders.XML'], true],
+            [['samples/orders.tsv'], false],
+            [['tests/fixtures/orders.py'], true]
+        ] as const) {
+            const result = classifyChange({
+                normalizedFiles: [...files],
+                declaredTestPaths: ['samples/orders.tsv'],
+                taskIntent: 'Refactor the order tests',
+                classificationConfig: makeConfig({ file_roles: { 'samples/orders.XML': 'test' } }),
+                reviewCapabilities: defaultCapabilities
+            });
+            assert.equal(result.required_reviews.refactor, expected, files.join(', '));
+        }
+        // Declared test files: plain fixtures are exempt, harness configuration keeps the refactor review.
+        for (const [file, expected] of [
+            ['tests/fixtures/order.json', false], ['tests/data/users.csv', false], ['src/test/resources/sample.yaml', false],
+            ['tests/expected/x.json', false], ['tests/test_data/x.csv', false],
+            ...['tests/test-config.json', 'tests/jestconfig.json', 'tests/myconfig.yaml', 'tests/karma.conf.json',
+                'tests/wdio.conf.json', 'src/test/resources/test-config.yml', 'tests/testng.xml', 'tests/phpunit.xml',
+                'tests/e2e/cypress.json', 'tests/fixtures/jest.config.json'].map(entry => [entry, true] as const)
+        ] as const) {
+            const result = classifyChange({ normalizedFiles: [file], declaredTestPaths: [file],
+                taskIntent: 'Refactor the order tests', classificationConfig: makeConfig(),
+                reviewCapabilities: defaultCapabilities });
+            assert.equal(result.required_reviews.refactor, expected, file);
+        }
+    });
+
+    it('keeps refactor review for fixture data matched by a project structural test pattern', () => {
+        const file = 'tests/fixtures/shared/orders.json';
+        const classify = (structural: string[]) => classifyChange({
+            normalizedFiles: [file],
+            declaredTestPaths: [file],
+            taskIntent: 'Refactor the order tests',
+            classificationConfig: makeConfig({ test_refactor_structural_trigger_regexes: structural }),
+            reviewCapabilities: defaultCapabilities
+        }).required_reviews.refactor;
+        assert.equal(classify([...DEFAULT_TEST_REFACTOR_STRUCTURAL_PATH_REGEXES]), false);
+        assert.equal(classify([...DEFAULT_TEST_REFACTOR_STRUCTURAL_PATH_REGEXES, '(^|/)tests/fixtures/shared/']), true);
+    });
+
+    it('keeps refactor review for data a project refactor pattern names and for renames into data', () => {
+        const classify = (file: string, options: { refactor?: string[]; renameCount?: number } = {}) => classifyChange({
+            normalizedFiles: [file],
+            declaredTestPaths: [file],
+            taskIntent: 'Refactor the order tests',
+            renameCount: options.renameCount,
+            classificationConfig: makeConfig({ refactor_trigger_regexes: options.refactor ?? [...DEFAULT_REFACTOR_PATH_REGEXES] }),
+            reviewCapabilities: defaultCapabilities
+        }).required_reviews.refactor;
+        // A project's own refactor pattern wins over the test data exemption; the default patterns do not.
+        for (const [file, pattern] of [['tests/fixtures/contracts/order.json', '(^|/)tests/fixtures/contracts/'],
+            ['samples/orders.tsv', '(^|/)samples/']] as const) {
+            assert.equal(classify(file), false, file);
+            assert.equal(classify(file, { refactor: [...DEFAULT_REFACTOR_PATH_REGEXES, pattern] }), true, file);
+        }
+        // Changed files list only the new side of a rename: code renamed into a data path keeps the review.
+        assert.equal(classify('tests/fixtures/orders.txt'), false);
+        assert.equal(classify('tests/fixtures/orders.txt', { renameCount: 1 }), true);
+        // Data renamed into code is judged by its code side.
+        assert.equal(classify('tests/helpers/orders.py', { renameCount: 1 }), true);
+    });
+
+    it('keeps script content reviewable under a fixture data extension', () => {
+        const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-refactor-fixture-'));
+        try {
+            const file = 'tests/fixtures/example.txt';
+            fs.mkdirSync(path.join(repoRoot, 'tests/fixtures'), { recursive: true });
+            const classify = (content: string) => {
+                fs.writeFileSync(path.join(repoRoot, file), content);
+                return classifyChange({ repoRoot, normalizedFiles: [file], taskIntent: 'Refactor the order tests',
+                    classificationConfig: makeConfig({ file_roles: { [file]: 'test' } }),
+                    reviewCapabilities: defaultCapabilities }).required_reviews.refactor;
+            };
+            assert.equal(classify('example data\n'), false);
+            assert.equal(classify('#!/bin/sh\nexit 0\n'), true);
+        } finally {
+            fs.rmSync(repoRoot, { recursive: true, force: true });
+        }
     });
 
     it('does not trigger refactor review for split data into scenarios wording', () => {

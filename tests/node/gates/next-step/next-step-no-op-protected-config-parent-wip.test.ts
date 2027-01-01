@@ -4,19 +4,20 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
+import { startProjectPeer } from './project-workspace-peer';
 import { splitCommandLine } from '../../../../src/core/command-line';
 import { handleGate } from '../../../../src/cli/commands/gate-command';
 import { runClassifyChangeCommand, runLoadRulePackCommand, runRecordNoOpCommand } from '../../../../src/cli/commands/gates';
-import { appendTaskEvent, inspectTaskEventFile } from '../../../../src/gate-runtime/task-events';
+import { acquireFilesystemLock, appendTaskEvent, inspectTaskEventFile, readTaskTimelineJsonlEntries, releaseFilesystemLock } from '../../../../src/gate-runtime/task-events';
 import { getCurrentNoOpEventSha256, getNoOpEvidence } from '../../../../src/gates/task-mode/no-op';
 import { handleWorkflow } from '../../../../src/cli/commands/workflow-command';
 import { readWorkflowConfigState } from '../../../../src/cli/commands/workflow/workflow-command-state';
 import { writeWorkflowConfig } from '../../../../src/cli/commands/workflow/workflow-command-mutation';
 import { getCurrentWorkflowConfigFileHashes } from '../../../../src/gates/workflow-config/workflow-config-work';
 import { resolveProtectedControlPlaneManifestPath } from '../../../../src/gates/shared/helpers';
-import { readPreflightWorkspaceReadiness } from '../../../../src/gates/next-step/next-step-preflight-workspace-readiness';
+import { findCoherentConfigAuditStart, readPreflightWorkspaceReadiness } from '../../../../src/gates/next-step/next-step-preflight-workspace-readiness';
 import { getWorkspaceSnapshot, resolveNextStep } from './next-step-test-support';
-import { initGitRepo } from '../git-fixtures';
+import { initGitRepo, runGitFixtureCommand } from '../git-fixtures';
 import { buildOperatorConfirmationArgs } from '../../cli/commands/operator-confirmation-test-helpers';
 import { runHandshakeForTask, runShellSmokeForTask } from '../../cli/commands/gate-test-helpers';
 import {
@@ -57,6 +58,8 @@ function interruptCommittedPolicyMutation(repoRoot: string, enabled: boolean): v
 
 function makeChild(options: {
     recordNoOp?: boolean;
+    compileChange?: boolean;
+    localCommitChange?: boolean;
     policyChange?: boolean;
     policyRestore?: boolean;
     twoCommands?: boolean;
@@ -84,7 +87,8 @@ function makeChild(options: {
     }
     const originalConfigBytes = fs.readFileSync(configPath);
     fs.writeFileSync(path.join(repoRoot, PARENT_FILE), 'export const parent = 1;\n');
-    initGitRepo(repoRoot, { gitignoreContent: `TASK.md\ngarda-agent-orchestrator/runtime/\n${WORKFLOW_CONFIG_FILE}\n` });
+    initGitRepo(repoRoot, { gitignoreContent: `TASK.md\ngarda-agent-orchestrator/runtime/\n${WORKFLOW_CONFIG_FILE}\n`
+        + (options.localCommitChange ? 'garda-agent-orchestrator/live/config/local-commit-enablement-receipt.json\n' : '') });
     fs.appendFileSync(path.join(repoRoot, PARENT_FILE), 'export const pendingParent = 2;\n');
     const parentHash = fileSha256(path.join(repoRoot, PARENT_FILE));
     const baseline = getWorkspaceSnapshot(repoRoot, 'git_auto', true, []);
@@ -117,7 +121,11 @@ function makeChild(options: {
     if (options.twoCommands) {
         setWorkflow(repoRoot, ['--full-suite-command', 'node --test tests/first.test.js']);
     }
-    setWorkflow(repoRoot, ['--full-suite-command', 'node --test tests/affected.test.js']);
+    if (options.compileChange || options.localCommitChange) {
+        fs.appendFileSync(path.join(repoRoot, CHILD_FILE), 'export const added = 1;\n');
+        if (options.compileChange) setWorkflow(repoRoot, ['--compile-gate-command', 'node --check src/app.ts']);
+        if (options.localCommitChange) setWorkflow(repoRoot, ['--local-commit-enabled', 'true']);
+    } else setWorkflow(repoRoot, ['--full-suite-command', 'node --test tests/affected.test.js']);
     const auditRecords = fs.readFileSync(path.join(bundleRoot, 'runtime/workflow-config-audit.jsonl'), 'utf8')
         .trim().split(/\r?\n/u).map((line) => JSON.parse(line) as Record<string, unknown>);
     if (!options.initialFormatting) {
@@ -151,6 +159,10 @@ function makeChild(options: {
     });
     const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
     assert.equal(preflight.task_id, TASK_ID, classified.outputText);
+    if (options.compileChange || options.localCommitChange) {
+        assert.ok((preflight.changed_files as string[]).includes(CHILD_FILE));
+        return { repoRoot, preflightPath, preflight, taskModePath, baseline, parentHash };
+    }
     assert.deepEqual(preflight.changed_files, []);
     const rules = runLoadRulePackCommand({
         repoRoot, taskId: TASK_ID, stage: 'POST_PREFLIGHT', preflightPath,
@@ -184,10 +196,6 @@ async function runNavigatorGate(fixture: ChildFixture, command: string): Promise
     const rootIndex = argv.indexOf('--repo-root');
     assert.ok(rootIndex >= 0, command);
     argv[rootIndex + 1] = fixture.repoRoot;
-    const reasonIndex = argv.indexOf('--reason');
-    if (reasonIndex >= 0) {
-        argv[reasonIndex + 1] = 'The committed child remains unchanged beside preserved parent work.';
-    }
     await handleGate(argv);
 }
 
@@ -254,6 +262,56 @@ describe('authenticated zero-diff closeout beside protected parent WIP', () => {
         assert.equal(result.ready, false, result.reason);
     });
 
+    it('carries the audit anchor only across a sealed same-scope coherent restart', () => {
+        const fixture = makeChild({ compileChange: true });
+        const bundle = path.join(fixture.repoRoot, 'garda-agent-orchestrator');
+        const timeline = path.join(bundle, 'runtime/task-events', `${TASK_ID}.jsonl`);
+        const mode = fixture.taskModePath;
+        const restartPath = path.join(reviewsRoot(fixture.repoRoot), `${TASK_ID}-coherent-cycle-restart.json`);
+        const metadata = {
+            artifact_path: mode,
+            profile_policy_snapshot_hash: '1'.repeat(64),
+            dirty_workspace_baseline_sha256: '2'.repeat(64),
+            planned_source_visibility_sha256: '3'.repeat(64)
+        };
+        appendTaskEvent(bundle, TASK_ID, 'TASK_MODE_ENTERED', 'PASS', 'Entry before an audited change.', metadata, { actor: 'gate', passThru: false });
+        const initialIndex = readTaskTimelineJsonlEntries(timeline).length - 1;
+        appendTaskEvent(bundle, TASK_ID, 'TASK_MODE_ENTERED', 'PASS', 'Coherent re-entry.', metadata, { actor: 'gate', passThru: false });
+        const reentryIndex = readTaskTimelineJsonlEntries(timeline).length - 1;
+        const start = () => findCoherentConfigAuditStart(fixture.repoRoot, readTaskTimelineJsonlEntries(timeline), reentryIndex);
+        assert.equal(start(), reentryIndex, 'a bare re-entry must not carry a previous audit');
+        const completion = {
+            task_mode_path: mode, task_mode_sha256: fileSha256(mode), restart_artifact_path: restartPath
+        };
+        writeJson(restartPath, completion);
+        appendTaskEvent(bundle, TASK_ID, 'COHERENT_CYCLE_RESTARTED', 'PASS', 'Coherent restart completed.', {
+            ...completion, restart_artifact_sha256: fileSha256(restartPath)
+        }, { actor: 'orchestrator', passThru: false });
+        assert.equal(start(), initialIndex);
+        fs.appendFileSync(restartPath, '\n');
+        assert.equal(start(), reentryIndex, 'changed restart evidence cannot carry an old audit');
+    });
+
+    it('keeps unchanged excluded work outside an authenticated local commit grant', () => {
+        const fixture = makeChild({ localCommitChange: true });
+        const result = readiness(fixture);
+        assert.equal(result.ready, true, result.reason);
+        const receipt = path.join(fixture.repoRoot, 'garda-agent-orchestrator/live/config/local-commit-enablement-receipt.json');
+        fs.unlinkSync(receipt);
+        assert.equal(readiness(fixture).ready, false, 'a configured flag without its grant is insufficient');
+    });
+
+    it('keeps excluded work outside an audited compile-only change, also when it changes later', () => {
+        const fixture = makeChild({ compileChange: true });
+        const result = readiness(fixture);
+        assert.equal(result.ready, true, result.reason);
+        fs.appendFileSync(path.join(fixture.repoRoot, PARENT_FILE), 'export const later = 1;\n');
+        const later = readiness(fixture);
+        assert.equal(later.ready, true, later.reason);
+        fs.appendFileSync(path.join(fixture.repoRoot, CHILD_FILE), 'export const later = 1;\n');
+        assert.equal(readiness(fixture).ready, false, 'the files of the task itself stay checked');
+    });
+
     for (const initialFormatting of ['compact', 'crlf', 'no-final-newline'] as const) {
         it(`accepts a command-only audit from a ${initialFormatting} configuration baseline`, () => {
             const fixture = makeChild({ initialFormatting });
@@ -301,18 +359,59 @@ describe('authenticated zero-diff closeout beside protected parent WIP', () => {
         await runNavigatorGate(fixture, ruleBinding.commands[0].command);
         const rebind = resolveNextStep({ repoRoot: fixture.repoRoot, taskId: TASK_ID });
         assert.equal(rebind.next_gate, 'record-no-op', rebind.reason);
+        assert.equal(rebind.status, 'READY', rebind.reason);
+        assert.ok(rebind.commands[0].command.includes(`--rebind-no-op "${staleNoOp.evidence_hash}"`));
+        assert.doesNotMatch(rebind.commands[0].command, /operator-approved|--reason/u);
         assert.match(rebind.commands[0].command, /--classification "AUDIT_ONLY"/u);
+        const command = rebind.commands[0].command;
+        await assert.rejects(runNavigatorGate(fixture, command + ' --reason "different decision"'), /Cannot rebind/u);
+        await assert.rejects(runNavigatorGate(fixture, command.replace(String(staleNoOp.evidence_hash), '0'.repeat(64))), /Cannot rebind/u);
+        fs.appendFileSync(path.join(fixture.repoRoot, PARENT_FILE), '// changed after next-step\n');
+        await assert.rejects(runNavigatorGate(fixture, command), /Cannot rebind|stale/u);
+        fs.writeFileSync(path.join(fixture.repoRoot, PARENT_FILE), parentBytes);
+        const queue = path.join(fixture.repoRoot, 'TASK.md');
+        const task = fs.readFileSync(queue, 'utf8');
+        fs.writeFileSync(queue, task.replace('Test queue entry.', 'Different acceptance criteria.'));
+        await assert.rejects(runNavigatorGate(fixture, command), /Cannot rebind/u);
+        fs.writeFileSync(queue, task);
+        const lock = acquireFilesystemLock(path.join(fixture.repoRoot, 'garda-agent-orchestrator/runtime/task-events',
+            '.' + TASK_ID + '.lock'), { projectRoot: fixture.repoRoot });
+        try {
+            const failed = runRecordNoOpCommand({
+                repoRoot: fixture.repoRoot, taskId: TASK_ID, classification: 'AUDIT_ONLY', preflightPath: fixture.preflightPath,
+                rebindNoOp: String(staleNoOp.evidence_hash), emitMetrics: false
+            });
+            assert.notEqual(failed.exitCode, 0);
+            assert.match(failed.outputLines.join('\n'), /NO_OP_RECORDING_BLOCKED/u);
+        } finally { releaseFilesystemLock(lock.handle); }
+        assert.equal(getNoOpEvidence(fixture.repoRoot, TASK_ID).evidence_hash, staleNoOp.evidence_hash);
         await runNavigatorGate(fixture, rebind.commands[0].command);
         const currentNoOp = getNoOpEvidence(fixture.repoRoot, TASK_ID, '', fixture.preflightPath);
         assert.equal(currentNoOp.classification, 'AUDIT_ONLY');
+        assert.equal(currentNoOp.reason, staleNoOp.reason);
         assert.equal(currentNoOp.evidence_status, 'PASS');
         assert.ok(getCurrentNoOpEventSha256(fixture.repoRoot, TASK_ID, currentNoOp));
         const after = resolveNextStep({ repoRoot: fixture.repoRoot, taskId: TASK_ID });
+        assert.notEqual(after.next_gate, 'record-no-op', after.reason);
         assert.notEqual(after.next_gate, 'classify-change', after.reason);
         assert.notEqual(after.next_gate, 'build-review-context', after.reason);
         assert.notEqual(after.next_gate, 'prepare-reviewer-launch', after.reason);
         assert.deepEqual(fs.readFileSync(path.join(fixture.repoRoot, PARENT_FILE)), parentBytes);
         assert.deepEqual(getWorkspaceSnapshot(fixture.repoRoot, 'git_auto', true, []).changed_files, [PARENT_FILE]);
+    });
+
+    it('does not reuse an earlier audit after a commit changes the reviewed code', async () => {
+        const fixture = makeChild();
+        const next = () => resolveNextStep({ repoRoot: fixture.repoRoot, taskId: TASK_ID });
+        await runNavigatorGate(fixture, next().commands[0].command);
+        await runNavigatorGate(fixture, next().commands[0].command);
+        const command = next().commands[0].command;
+        assert.match(command, /--rebind-no-op/u);
+        fs.appendFileSync(path.join(fixture.repoRoot, CHILD_FILE), '// changed after audit\n');
+        const commit = runGitFixtureCommand(fixture.repoRoot, ['commit', '-m', 'Change audited source', '--', CHILD_FILE]);
+        assert.equal(commit.status, 0, commit.stderr);
+        await assert.rejects(runNavigatorGate(fixture, command), /Cannot rebind/u);
+        assert.doesNotMatch(next().commands[0].command, /--rebind-no-op/u);
     });
 
     it('keeps profile reviews until a staged no-op is genuinely recorded', () => {
@@ -321,6 +420,34 @@ describe('authenticated zero-diff closeout beside protected parent WIP', () => {
         const required = preflight.required_reviews as Record<string, unknown>;
         assert.equal(required.code, true);
         assert.equal(required.test, true);
+    });
+
+    it('staged audit waits for a known peer without losing the unchanged parent baseline', () => {
+        const fixture = makeChild();
+        const { repoRoot } = fixture;
+        classifyStagedChild(fixture);
+        const next = () => resolveNextStep({ repoRoot, taskId: TASK_ID });
+        const before = next();
+        const file = startProjectPeer(repoRoot);
+        const wait = next();
+        assert.equal(wait.next_gate, 'await-project-workspace', wait.reason);
+        assert.deepEqual(wait.commands, []);
+        assert.match(wait.reason, /T-820.*separate\.ts/u);
+        const queue = path.join(repoRoot, 'TASK.md');
+        const active = fs.readFileSync(queue, 'utf8');
+        fs.writeFileSync(queue, active.replace('| T-820 | IN_PROGRESS |', '| T-820 | DECOMPOSED |'));
+        assert.notEqual(next().next_gate, 'await-project-workspace', 'never wait on a suspended parent');
+        fs.writeFileSync(queue, active);
+        const original = fs.readFileSync(path.join(repoRoot, PARENT_FILE));
+        fs.appendFileSync(path.join(repoRoot, PARENT_FILE), 'export const different = true;\n');
+        assert.notEqual(next().next_gate, 'await-project-workspace');
+        assert.equal(readiness(fixture).ready, false);
+        fs.writeFileSync(path.join(repoRoot, PARENT_FILE), original);
+        fs.unlinkSync(path.join(repoRoot, file));
+        fs.writeFileSync(queue, active.replace('| T-820 | IN_PROGRESS |', '| T-820 | DONE |'));
+        const resumed = next();
+        assert.equal(resumed.next_gate, 'record-no-op', resumed.reason);
+        assert.deepEqual(resumed.commands, before.commands);
     });
 
     it('refuses native no-op rebind when refreshed parent work changes', () => {
@@ -366,10 +493,6 @@ describe('authenticated zero-diff closeout beside protected parent WIP', () => {
             } else {
                 const file = extraChange === 'parent drift' ? PARENT_FILE : CHILD_FILE;
                 fs.appendFileSync(path.join(fixture.repoRoot, file), 'export const laterChange = true;\n');
-            }
-            if (extraChange === 'parent drift') {
-                assert.throws(() => classifyStagedChild(fixture), /Protected pre-existing workspace edits changed outside task scope/u);
-                return;
             }
             const preflight = classifyStagedChild(fixture);
             assert.equal((preflight.required_reviews as Record<string, unknown>).code, true);
@@ -450,11 +573,11 @@ describe('authenticated zero-diff closeout beside protected parent WIP', () => {
         assert.equal(result.ready, false, result.reason);
     });
 
-    it('rejects parent mutation after audited child no-op', () => {
+    it('leaves a parent mutation after an audited child no-op alone', () => {
         const fixture = makeChild();
         fs.appendFileSync(path.join(fixture.repoRoot, PARENT_FILE), 'export const drift = 3;\n');
         const result = readiness(fixture);
-        assert.equal(result.ready, false, result.reason);
+        assert.equal(result.ready, true, result.reason);
     });
 
     it('rejects an audited policy change hidden behind a later test-command-only audit', () => {
@@ -500,5 +623,42 @@ describe('authenticated zero-diff closeout beside protected parent WIP', () => {
         const fixture = makeChild({ policyChange: true, policyRestore: true });
         const result = readiness(fixture);
         assert.equal(result.ready, false, result.reason);
+    });
+
+    // A replaced older copy must not lend the zero-diff policy refresh its intent.
+    it('a zero-diff refresh over a replaced older preflight copy never takes the copy intent', () => {
+        const fixture = makeChild({ recordNoOp: false });
+        const olderBytes = fs.readFileSync(fixture.preflightPath);
+        const classifiedIntent = 'Audit the child with the later classified wording';
+        runClassifyChangeCommand({
+            repoRoot: fixture.repoRoot, taskId: TASK_ID, taskIntent: classifiedIntent,
+            changedFiles: [CHILD_FILE], outputPath: fixture.preflightPath, emitMetrics: false
+        });
+        const rules = runLoadRulePackCommand({
+            repoRoot: fixture.repoRoot, taskId: TASK_ID, stage: 'POST_PREFLIGHT', preflightPath: fixture.preflightPath,
+            loadedRuleFiles: ['00-core.md', '15-project-memory.md', '30-code-style.md',
+                '35-strict-coding-rules.md', '40-commands.md', '50-structure-and-docs.md',
+                '70-security.md', '80-task-workflow.md', '90-skill-catalog.md'],
+            emitMetrics: false
+        });
+        assert.equal(rules.exitCode, 0, rules.outputLines.join('\n'));
+        assert.equal(runRecordNoOpCommand({
+            repoRoot: fixture.repoRoot, taskId: TASK_ID, classification: 'ALREADY_DONE', preflightPath: fixture.preflightPath,
+            reason: 'The child source is already committed; the protected parent diff remains unchanged.', emitMetrics: false
+        }).exitCode, 0);
+        const intentOf = (command: string) => { const argv = splitCommandLine(command); return argv[argv.indexOf('--task-intent') + 1]; };
+        const current = resolveNextStep({ repoRoot: fixture.repoRoot, taskId: TASK_ID });
+        assert.equal(current.next_gate, 'classify-change', current.reason);
+        assert.ok(current.commands[0].command.includes('--use-staged'), current.commands[0].command);
+        assert.equal(intentOf(current.commands[0].command), classifiedIntent);
+
+        // A real earlier output of the product: a valid snapshot, the earlier wording, still zero-diff refresh-eligible.
+        fs.writeFileSync(fixture.preflightPath, olderBytes);
+        const replaced = resolveNextStep({ repoRoot: fixture.repoRoot, taskId: TASK_ID });
+        const offered = replaced.commands.filter(entry => / gate classify-change /u.test(entry.command));
+        assert.ok(offered.length, `${replaced.next_gate}: ${replaced.reason}`);
+        for (const entry of offered) assert.equal(intentOf(entry.command), classifiedIntent, `${replaced.title} ${replaced.reason} ${entry.command}`);
+        assert.ok(offered.every(entry => !entry.command.includes('--use-staged')),
+            'the classified bytes are restored before any zero-diff policy refresh');
     });
 });

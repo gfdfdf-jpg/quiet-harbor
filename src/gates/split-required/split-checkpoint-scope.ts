@@ -1,15 +1,21 @@
-import * as path from 'node:path';
-
 import { isTaskQueueDecomposedStatus } from '../../core/active-task-state';
 import { readTaskQueueEntries, type TaskQueueEntry } from '../../core/task-queue-read';
-import { DEFAULT_GIT_TIMEOUT_MS, spawnSyncWithTimeout } from '../../core/subprocess';
-import { parseNumstatZ, splitNulRecords } from '../../core/git-path-output';
 import { extractExplicitLinkedChildTaskIds } from '../next-step/next-step-task-queue';
+import { stringSha256 } from '../shared/helpers';
 import {
-    isPathRealpathInsideRoot,
-    normalizePath,
-    stringSha256
-} from '../shared/helpers';
+    assertCheckpointRange,
+    findFilesOutsideCheckpoint,
+    getCheckpointNumstat,
+    getCheckpointRawDiff,
+    getCheckpointWorktreeRawDiff,
+    getCommitParents,
+    getCommitSubject,
+    normalizeCheckpointPaths,
+    resolveCanonicalCommitObjectId,
+    type SplitCheckpointRange
+} from './split-checkpoint-git';
+
+export type { SplitCheckpointRange } from './split-checkpoint-git';
 
 const CHECKPOINT_DETECTION_SOURCE_PREFIX = 'git_split_checkpoint:';
 const CHECKPOINT_SHA_PATTERN = '(?:[0-9a-f]{40}|[0-9a-f]{64})';
@@ -28,12 +34,6 @@ const PARENT_CHECKPOINT_COMMIT_PATTERN = new RegExp(
     'i'
 );
 const CHECKPOINT_FILES_PATTERN = /\bcheckpoint files:\s*((?:`[^`]+`\s*,?\s*)+)/iu;
-const GIT_DIFF_HARDENING_ARGS = ['--no-ext-diff', '--no-textconv', '--no-color'];
-
-export interface SplitCheckpointRange {
-    base_commit: string;
-    checkpoint_commit: string;
-}
 
 export interface SplitCheckpointTaskScope extends SplitCheckpointRange {
     task_id: string;
@@ -45,6 +45,13 @@ export interface SplitCheckpointTaskScope extends SplitCheckpointRange {
 export interface SplitCheckpointScopeResolution {
     scope: SplitCheckpointTaskScope | null;
     violation: string | null;
+}
+
+interface DeclaredSplitCheckpoint {
+    parentTaskId: string;
+    checkpointCommit: string;
+    parentCheckpointCommit: string;
+    changedFiles: string[];
 }
 
 export interface SplitCheckpointWorkspaceSnapshot {
@@ -68,126 +75,6 @@ export interface SplitCheckpointWorkspaceSnapshot {
         checkpoint_commit: string;
         worktree_drift: boolean;
     };
-}
-
-function runGitText(repoRoot: string, args: string[], action: string): string {
-    const result = spawnSyncWithTimeout('git', ['-C', path.resolve(repoRoot), ...args], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        timeoutMs: DEFAULT_GIT_TIMEOUT_MS,
-        maxBuffer: 50 * 1024 * 1024
-    });
-    if (result.timedOut || result.error || result.status !== 0) {
-        const reason = result.timedOut
-            ? `timed out after ${DEFAULT_GIT_TIMEOUT_MS}ms`
-            : result.error
-                ? String(result.error)
-                : String(result.stderr || result.stdout || `exit status ${result.status}`).trim();
-        throw new Error(`${action}: git ${args.join(' ')} failed in '${normalizePath(repoRoot)}' (${reason}).`);
-    }
-    return String(result.stdout || '');
-}
-
-function runGitStatus(repoRoot: string, args: string[], action: string): number | null {
-    const result = spawnSyncWithTimeout('git', ['-C', path.resolve(repoRoot), ...args], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        timeoutMs: DEFAULT_GIT_TIMEOUT_MS,
-        maxBuffer: 50 * 1024 * 1024
-    });
-    if (result.timedOut || result.error) {
-        const reason = result.timedOut
-            ? `timed out after ${DEFAULT_GIT_TIMEOUT_MS}ms`
-            : String(result.error);
-        throw new Error(`${action}: git ${args.join(' ')} failed in '${normalizePath(repoRoot)}' (${reason}).`);
-    }
-    return result.status;
-}
-
-function resolveRepositoryObjectIdLength(repoRoot: string): number {
-    const objectFormat = runGitText(
-        repoRoot,
-        ['rev-parse', '--show-object-format'],
-        'Split checkpoint object-format validation'
-    ).trim().toLowerCase();
-    if (objectFormat === 'sha1') {
-        return 40;
-    }
-    if (objectFormat === 'sha256') {
-        return 64;
-    }
-    throw new Error(
-        'Split checkpoint validation does not support repository object format '
-        + (objectFormat || 'unknown') + '.'
-    );
-}
-
-function resolveCanonicalCommitObjectId(repoRoot: string, value: string, action: string): string {
-    const candidate = String(value || '').trim().toLowerCase();
-    const expectedLength = resolveRepositoryObjectIdLength(repoRoot);
-    const objectIdPattern = new RegExp('^[0-9a-f]{' + expectedLength + '}$', 'u');
-    if (!objectIdPattern.test(candidate)) {
-        throw new Error(
-            action + ': checkpoint commit must be a full ' + expectedLength + '-character '
-            + (expectedLength === 40 ? 'sha1' : 'sha256') + ' object id.'
-        );
-    }
-    const canonical = runGitText(
-        repoRoot,
-        ['rev-parse', '--verify', candidate + '^{commit}'],
-        action
-    ).trim().toLowerCase();
-    if (!objectIdPattern.test(canonical) || canonical !== candidate) {
-        throw new Error(
-            action + ': checkpoint commit ' + candidate
-            + ' did not resolve to the same canonical commit object id.'
-        );
-    }
-    return canonical;
-}
-
-function toLiteralGitPathspecs(changedFiles: string[]): string[] {
-    return changedFiles.map((changedFile) => `:(literal)${changedFile}`);
-}
-
-function normalizeCheckpointPath(repoRoot: string, value: unknown): string | null {
-    const rawPath = String(value || '').trim();
-    if (!rawPath || rawPath.includes('\0') || rawPath.includes('\\')) {
-        return null;
-    }
-    const portablePath = rawPath;
-    if (
-        path.isAbsolute(rawPath)
-        || path.win32.isAbsolute(rawPath)
-        || path.posix.isAbsolute(portablePath)
-        || /^[a-z]:/iu.test(portablePath)
-        || portablePath.split('/').some((segment) => !segment || segment === '.' || segment === '..')
-    ) {
-        return null;
-    }
-    const normalizedPath = normalizePath(portablePath);
-    if (!normalizedPath || normalizedPath === '.' || normalizedPath !== portablePath) {
-        return null;
-    }
-    const resolvedPath = path.resolve(repoRoot, normalizedPath);
-    const relativeFromRoot = path.relative(path.resolve(repoRoot), resolvedPath);
-    if (
-        !relativeFromRoot
-        || relativeFromRoot.startsWith('..')
-        || path.isAbsolute(relativeFromRoot)
-        || !isPathRealpathInsideRoot(resolvedPath, repoRoot, { allowMissing: true })
-    ) {
-        return null;
-    }
-    return normalizedPath;
-}
-
-function normalizeCheckpointPaths(repoRoot: string, values: readonly unknown[]): string[] {
-    const normalized = values.map((value) => normalizeCheckpointPath(repoRoot, value));
-    if (normalized.some((value) => value == null)) {
-        return [];
-    }
-    return [...new Set(normalized.filter((value): value is string => !!value))].sort();
 }
 
 function parseCheckpointFiles(notes: string): string[] | null {
@@ -216,151 +103,6 @@ function explicitlyLinksChild(notes: string, childTaskId: string): boolean {
 function parseCommitHash(notes: string, pattern: RegExp): string | null {
     const match = pattern.exec(notes);
     return match ? String(match[1] || '').trim().toLowerCase() || null : null;
-}
-
-function getCommitParents(repoRoot: string, checkpointCommit: string): string[] {
-    const canonicalCheckpointCommit = resolveCanonicalCommitObjectId(
-        repoRoot,
-        checkpointCommit,
-        'Split checkpoint validation'
-    );
-    const output = runGitText(
-        repoRoot,
-        ['rev-list', '--parents', '-n', '1', canonicalCheckpointCommit],
-        'Split checkpoint validation'
-    );
-    const parts = output.trim().split(/\s+/u).filter(Boolean);
-    if (String(parts[0] || '').toLowerCase() !== canonicalCheckpointCommit) {
-        throw new Error(
-            'Split checkpoint validation: canonical checkpoint commit '
-            + canonicalCheckpointCommit + ' was not returned by git rev-list.'
-        );
-    }
-    return parts.slice(1).map((entry) => entry.toLowerCase());
-}
-
-function assertCheckpointRange(repoRoot: string, range: SplitCheckpointRange): void {
-    const canonicalBaseCommit = resolveCanonicalCommitObjectId(
-        repoRoot,
-        range.base_commit,
-        'Split checkpoint validation'
-    );
-    const canonicalCheckpointCommit = resolveCanonicalCommitObjectId(
-        repoRoot,
-        range.checkpoint_commit,
-        'Split checkpoint validation'
-    );
-    const parents = getCommitParents(repoRoot, canonicalCheckpointCommit);
-    if (parents.length !== 1 || parents[0] !== canonicalBaseCommit) {
-        throw new Error(
-            `Split checkpoint '${range.checkpoint_commit}' must have exactly one direct parent '${range.base_commit}'.`
-        );
-    }
-    const ancestorStatus = runGitStatus(
-        repoRoot,
-        ['merge-base', '--is-ancestor', range.checkpoint_commit, 'HEAD'],
-        'Split checkpoint validation'
-    );
-    if (ancestorStatus !== 0) {
-        throw new Error(
-            `Split checkpoint '${range.checkpoint_commit}' is not reachable from current HEAD; restore the recorded checkpoint branch before child execution.`
-        );
-    }
-}
-
-function getCheckpointChangedFiles(repoRoot: string, range: SplitCheckpointRange): string[] {
-    const output = runGitText(
-        repoRoot,
-        [
-            'diff',
-            ...GIT_DIFF_HARDENING_ARGS,
-            '--name-only',
-            '-z',
-            '--no-renames',
-            '--diff-filter=ACDMRTUXB',
-            range.base_commit,
-            range.checkpoint_commit,
-            '--'
-        ],
-        'Split checkpoint validation'
-    );
-    return [...new Set(
-        splitNulRecords(output)
-            .map((entry) => normalizeCheckpointPath(repoRoot, entry))
-            .filter((entry): entry is string => !!entry)
-    )].sort();
-}
-
-function getCheckpointRawDiff(repoRoot: string, range: SplitCheckpointRange, changedFiles: string[]): string {
-    return runGitText(
-        repoRoot,
-        [
-            'diff',
-            ...GIT_DIFF_HARDENING_ARGS,
-            '--raw',
-            '--no-renames',
-            '--diff-filter=ACDMRTUXB',
-            range.base_commit,
-            range.checkpoint_commit,
-            '--',
-            ...toLiteralGitPathspecs(changedFiles)
-        ],
-        'Split checkpoint snapshot'
-    );
-}
-
-function getCheckpointWorktreeRawDiff(repoRoot: string, range: SplitCheckpointRange, changedFiles: string[]): string {
-    return runGitText(
-        repoRoot,
-        [
-            'diff',
-            ...GIT_DIFF_HARDENING_ARGS,
-            '--raw',
-            '--no-renames',
-            range.checkpoint_commit,
-            '--',
-            ...toLiteralGitPathspecs(changedFiles)
-        ],
-        'Split checkpoint worktree validation'
-    );
-}
-
-function getCheckpointNumstat(
-    repoRoot: string,
-    range: SplitCheckpointRange,
-    changedFiles: string[]
-): Record<string, { additions: number; deletions: number; changed_lines: number }> {
-    const output = runGitText(
-        repoRoot,
-        [
-            'diff',
-            ...GIT_DIFF_HARDENING_ARGS,
-            '--numstat',
-            '-z',
-            '--no-renames',
-            '--diff-filter=ACDMRTUXB',
-            range.base_commit,
-            range.checkpoint_commit,
-            '--',
-            ...toLiteralGitPathspecs(changedFiles)
-        ],
-        'Split checkpoint snapshot'
-    );
-    const stats: Record<string, { additions: number; deletions: number; changed_lines: number }> = {};
-    for (const entry of parseNumstatZ(output)) {
-        const changedFile = normalizeCheckpointPath(repoRoot, entry.path);
-        if (!changedFile || !changedFiles.includes(changedFile)) {
-            continue;
-        }
-        const additions = entry.additions ?? 0;
-        const deletions = entry.deletions ?? 0;
-        stats[changedFile] = {
-            additions,
-            deletions,
-            changed_lines: additions + deletions
-        };
-    }
-    return stats;
 }
 
 function buildScopeFingerprint(
@@ -408,8 +150,7 @@ export function getSplitCheckpointWorkspaceSnapshot(
         throw new Error('Split checkpoint scope must name at least one safe repository-relative file.');
     }
     assertCheckpointRange(repoRoot, range);
-    const checkpointChangedFiles = new Set(getCheckpointChangedFiles(repoRoot, range));
-    const outsideCheckpoint = normalizedChangedFiles.filter((changedFile) => !checkpointChangedFiles.has(changedFile));
+    const outsideCheckpoint = findFilesOutsideCheckpoint(repoRoot, range, normalizedChangedFiles);
     if (outsideCheckpoint.length > 0) {
         throw new Error(
             `Split checkpoint scope names files outside checkpoint '${range.checkpoint_commit}': ${outsideCheckpoint.join(', ')}.`
@@ -456,12 +197,11 @@ export function getSplitCheckpointWorkspaceSnapshot(
     };
 }
 
-export function resolveSplitCheckpointTaskScope(
+function readDeclaredSplitCheckpoint(
     repoRoot: string,
     taskId: string,
-    taskQueueEntries?: ReadonlyMap<string, TaskQueueEntry>
-): SplitCheckpointScopeResolution {
-    const taskEntries = taskQueueEntries || readTaskQueueEntries(repoRoot);
+    taskEntries: ReadonlyMap<string, TaskQueueEntry>
+): { checkpoint: DeclaredSplitCheckpoint | null; violation: string | null } {
     const childTask = taskEntries.get(taskId);
     const notes = String(childTask?.notes || '');
     const checkpointCommit = parseCommitHash(notes, CHECKPOINT_COMMIT_PATTERN);
@@ -469,11 +209,11 @@ export function resolveSplitCheckpointTaskScope(
     const hasCheckpointCommitMetadata = /\bcheckpoint(?:\s*:|\s+slice\b)/iu.test(notes);
     const hasCheckpointFilesMetadata = /\bcheckpoint files\s*:/iu.test(notes);
     if (!hasCheckpointCommitMetadata && !hasCheckpointFilesMetadata) {
-        return { scope: null, violation: null };
+        return { checkpoint: null, violation: null };
     }
     if (!checkpointCommit || checkpointFiles === null) {
         return {
-            scope: null,
+            checkpoint: null,
             violation: `Task '${taskId}' must declare both \`Checkpoint: <sha>\` and \`Checkpoint files: \`path\`\` metadata before it can review a split checkpoint.`
         };
     }
@@ -481,123 +221,158 @@ export function resolveSplitCheckpointTaskScope(
     const parentTask = parentTaskId ? taskEntries.get(parentTaskId) : null;
     if (!parentTaskId || !parentTask || !isTaskQueueDecomposedStatus(parentTask.status)) {
         return {
-            scope: null,
+            checkpoint: null,
             violation: `Task '${taskId}' can use split checkpoint evidence only as a linked child of a DECOMPOSED parent task.`
         };
     }
     if (!explicitlyLinksChild(String(parentTask.notes || ''), taskId)) {
         return {
-            scope: null,
+            checkpoint: null,
             violation: `Parent task '${parentTaskId}' does not explicitly link split-checkpoint child '${taskId}'.`
         };
     }
     const parentCheckpointCommit = parseCommitHash(String(parentTask.notes || ''), PARENT_CHECKPOINT_COMMIT_PATTERN);
     if (!parentCheckpointCommit) {
         return {
-            scope: null,
+            checkpoint: null,
             violation: `Split checkpoint '${checkpointCommit}' for task '${taskId}' is not bound to parent task '${parentTaskId}'.`
         };
     }
     const changedFiles = normalizeCheckpointPaths(repoRoot, checkpointFiles);
     if (changedFiles.length !== checkpointFiles.length) {
         return {
-            scope: null,
+            checkpoint: null,
             violation: `Task '${taskId}' contains unsafe split-checkpoint file metadata.`
         };
     }
-    try {
-        const canonicalCheckpointCommit = resolveCanonicalCommitObjectId(
-            repoRoot,
-            checkpointCommit,
-            'Split checkpoint validation'
+    return { checkpoint: { parentTaskId, checkpointCommit, parentCheckpointCommit, changedFiles }, violation: null };
+}
+
+function formatCheckpointSubject(ownerTaskId: string): string {
+    return `checkpoint(split): preserve ${ownerTaskId} dirty diff before decomposition`;
+}
+
+/** Walks up from the parent while each ancestor is linked and bound to the same checkpoint. */
+function resolveExpectedCheckpointSubject(
+    repoRoot: string,
+    parentTaskId: string,
+    checkpoint: { commit: string; subject: string },
+    taskEntries: ReadonlyMap<string, TaskQueueEntry>
+): string {
+    let checkpointOwnerTaskId = parentTaskId;
+    while (checkpoint.subject !== formatCheckpointSubject(checkpointOwnerTaskId)) {
+        const ancestorTaskId = deriveParentTaskId(checkpointOwnerTaskId);
+        const ancestorTask = ancestorTaskId ? taskEntries.get(ancestorTaskId) : null;
+        if (
+            !ancestorTaskId
+            || !ancestorTask
+            || !isTaskQueueDecomposedStatus(ancestorTask.status)
+            || !explicitlyLinksChild(String(ancestorTask.notes || ''), checkpointOwnerTaskId)
+        ) {
+            break;
+        }
+        const ancestorCheckpointCommit = parseCommitHash(
+            String(ancestorTask.notes || ''),
+            PARENT_CHECKPOINT_COMMIT_PATTERN
         );
-        const canonicalParentCheckpointCommit = resolveCanonicalCommitObjectId(
+        if (!ancestorCheckpointCommit || resolveCanonicalCommitObjectId(
             repoRoot,
-            parentCheckpointCommit,
+            ancestorCheckpointCommit,
             'Split checkpoint validation'
-        );
-        if (canonicalParentCheckpointCommit !== canonicalCheckpointCommit) {
-            return {
-                scope: null,
-                violation: 'Split checkpoint ' + canonicalCheckpointCommit + ' for task ' + taskId
-                    + ' is not bound to parent task ' + parentTaskId + '.'
-            };
+        ) !== checkpoint.commit) {
+            break;
         }
-        const parents = getCommitParents(repoRoot, canonicalCheckpointCommit);
-        if (parents.length !== 1) {
-            return {
-                scope: null,
-                violation: `Split checkpoint '${checkpointCommit}' must have exactly one parent.`
-            };
-        }
-        const subject = runGitText(
-            repoRoot,
-            ['show', '-s', '--format=%s', canonicalCheckpointCommit],
-            'Split checkpoint validation'
-        ).trim();
-        let checkpointOwnerTaskId = parentTaskId;
-        let expectedSubject = `checkpoint(split): preserve ${checkpointOwnerTaskId} dirty diff before decomposition`;
-        while (subject !== expectedSubject) {
-            const ancestorTaskId = deriveParentTaskId(checkpointOwnerTaskId);
-            const ancestorTask = ancestorTaskId ? taskEntries.get(ancestorTaskId) : null;
-            if (
-                !ancestorTaskId
-                || !ancestorTask
-                || !isTaskQueueDecomposedStatus(ancestorTask.status)
-                || !explicitlyLinksChild(String(ancestorTask.notes || ''), checkpointOwnerTaskId)
-            ) {
-                break;
-            }
-            const ancestorCheckpointCommit = parseCommitHash(
-                String(ancestorTask.notes || ''),
-                PARENT_CHECKPOINT_COMMIT_PATTERN
-            );
-            if (!ancestorCheckpointCommit || resolveCanonicalCommitObjectId(
-                repoRoot,
-                ancestorCheckpointCommit,
-                'Split checkpoint validation'
-            ) !== canonicalCheckpointCommit) {
-                break;
-            }
-            checkpointOwnerTaskId = ancestorTaskId;
-            expectedSubject = `checkpoint(split): preserve ${checkpointOwnerTaskId} dirty diff before decomposition`;
-        }
-        if (subject !== expectedSubject) {
-            return {
-                scope: null,
-                violation: `Split checkpoint '${checkpointCommit}' subject must be '${expectedSubject}'.`
-            };
-        }
-        const range = {
-            base_commit: parents[0],
-            checkpoint_commit: canonicalCheckpointCommit
-        };
-        assertCheckpointRange(repoRoot, range);
-        const checkpointChangedFiles = new Set(getCheckpointChangedFiles(repoRoot, range));
-        const outsideCheckpoint = changedFiles.filter((changedFile) => !checkpointChangedFiles.has(changedFile));
-        if (outsideCheckpoint.length > 0) {
-            return {
-                scope: null,
-                violation: `Task '${taskId}' assigns files outside split checkpoint '${checkpointCommit}': ${outsideCheckpoint.join(', ')}.`
-            };
-        }
-        if (getCheckpointWorktreeRawDiff(repoRoot, range, changedFiles).trim()) {
-            return {
-                scope: null,
-                violation: `Split checkpoint files for task '${taskId}' differ from checkpoint '${checkpointCommit}'. Reclassify the current remediation diff instead of reusing checkpoint scope.`
-            };
-        }
+        checkpointOwnerTaskId = ancestorTaskId;
+    }
+    return formatCheckpointSubject(checkpointOwnerTaskId);
+}
+
+function authenticateDeclaredSplitCheckpoint(
+    repoRoot: string,
+    taskId: string,
+    { parentTaskId, checkpointCommit, parentCheckpointCommit, changedFiles }: DeclaredSplitCheckpoint,
+    taskEntries: ReadonlyMap<string, TaskQueueEntry>
+): SplitCheckpointScopeResolution {
+    const canonicalCheckpointCommit = resolveCanonicalCommitObjectId(
+        repoRoot,
+        checkpointCommit,
+        'Split checkpoint validation'
+    );
+    const canonicalParentCheckpointCommit = resolveCanonicalCommitObjectId(
+        repoRoot,
+        parentCheckpointCommit,
+        'Split checkpoint validation'
+    );
+    if (canonicalParentCheckpointCommit !== canonicalCheckpointCommit) {
         return {
-            scope: {
-                task_id: taskId,
-                parent_task_id: parentTaskId,
-                base_commit: range.base_commit,
-                checkpoint_commit: canonicalCheckpointCommit,
-                changed_files: changedFiles,
-                detection_source: buildSplitCheckpointDetectionSource(range)
-            },
-            violation: null
+            scope: null,
+            violation: 'Split checkpoint ' + canonicalCheckpointCommit + ' for task ' + taskId
+                + ' is not bound to parent task ' + parentTaskId + '.'
         };
+    }
+    const parents = getCommitParents(repoRoot, canonicalCheckpointCommit);
+    if (parents.length !== 1) {
+        return {
+            scope: null,
+            violation: `Split checkpoint '${checkpointCommit}' must have exactly one parent.`
+        };
+    }
+    const subject = getCommitSubject(repoRoot, canonicalCheckpointCommit);
+    const expectedSubject = resolveExpectedCheckpointSubject(
+        repoRoot,
+        parentTaskId,
+        { commit: canonicalCheckpointCommit, subject },
+        taskEntries
+    );
+    if (subject !== expectedSubject) {
+        return {
+            scope: null,
+            violation: `Split checkpoint '${checkpointCommit}' subject must be '${expectedSubject}'.`
+        };
+    }
+    const range = {
+        base_commit: parents[0],
+        checkpoint_commit: canonicalCheckpointCommit
+    };
+    assertCheckpointRange(repoRoot, range);
+    const outsideCheckpoint = findFilesOutsideCheckpoint(repoRoot, range, changedFiles);
+    if (outsideCheckpoint.length > 0) {
+        return {
+            scope: null,
+            violation: `Task '${taskId}' assigns files outside split checkpoint '${checkpointCommit}': ${outsideCheckpoint.join(', ')}.`
+        };
+    }
+    if (getCheckpointWorktreeRawDiff(repoRoot, range, changedFiles).trim()) {
+        return {
+            scope: null,
+            violation: `Split checkpoint files for task '${taskId}' differ from checkpoint '${checkpointCommit}'. Reclassify the current remediation diff instead of reusing checkpoint scope.`
+        };
+    }
+    return {
+        scope: {
+            task_id: taskId,
+            parent_task_id: parentTaskId,
+            base_commit: range.base_commit,
+            checkpoint_commit: canonicalCheckpointCommit,
+            changed_files: changedFiles,
+            detection_source: buildSplitCheckpointDetectionSource(range)
+        },
+        violation: null
+    };
+}
+
+export function resolveSplitCheckpointTaskScope(
+    repoRoot: string,
+    taskId: string,
+    taskQueueEntries?: ReadonlyMap<string, TaskQueueEntry>
+): SplitCheckpointScopeResolution {
+    const taskEntries = taskQueueEntries || readTaskQueueEntries(repoRoot);
+    const { checkpoint, violation } = readDeclaredSplitCheckpoint(repoRoot, taskId, taskEntries);
+    if (!checkpoint) {
+        return { scope: null, violation };
+    }
+    try {
+        return authenticateDeclaredSplitCheckpoint(repoRoot, taskId, checkpoint, taskEntries);
     } catch (error: unknown) {
         return {
             scope: null,

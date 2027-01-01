@@ -214,6 +214,26 @@ describe('gates/classify-change performance triggers', () => {
         }
     });
 
+    it('asks for performance by size for request handling, not for data shapes', () => {
+        const classify = (normalizedFiles: string[], taskIntent = 'Compare label names') => classifyChange({
+            normalizedFiles, taskIntent, changedLinesTotal: 200, additionsTotal: 200, deletionsTotal: 0, renameCount: 0,
+            detectionSource: 'git_auto', classificationConfig: makeConfig(), reviewCapabilities: defaultCapabilities
+        });
+        for (const file of ['src/label_contract.ts', 'src/order_request.ts', 'src/OrderDto.java', 'src/OrderSchema.ts']) {
+            const result = classify([file]);
+            assert.equal(result.required_reviews.api, true, file);
+            assert.equal(result.triggers.performance_heuristic, false, file);
+            assert.equal(result.required_reviews.performance, false, file);
+        }
+        for (const files of [
+            ['src/controllers/orders.ts'], ['src/OrderHandler.java'], ['api/openapi.yaml', 'src/orders.ts'],
+            ['src/OrderDto.java', 'src/OrderController.java'], ['db/V2__orders.sql', 'src/OrderRequest.ts']
+        ]) {
+            assert.equal(classify(files).required_reviews.performance, true, files.join(', '));
+        }
+        assert.equal(classify(['src/label_contract.ts'], 'Reduce latency').required_reviews.performance, true);
+    });
+
     it('keeps performance review triggers for benchmark and profiling surfaces', () => {
         const profilingFilenameResult = classifyChange({
             normalizedFiles: ['src/runtime/RequestProfiling.ts'],

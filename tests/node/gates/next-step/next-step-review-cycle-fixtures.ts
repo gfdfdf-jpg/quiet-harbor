@@ -42,6 +42,7 @@ import {
     readSplitRequiredLatchEvidence,
     resolveSplitRequiredArtifactPath
 } from '../../../../src/gates/next-step/next-step-split-required-latch';
+import { readRulePackStageSha256 } from '../rule-pack/rule-pack-stage-digest';
 
 export {
     buildDefaultWorkflowConfig,
@@ -52,7 +53,7 @@ export {
 };
 
 export const TASK_ID = 'T-NEXT-1';
-export const EXPECTED_LOOP_LINE = 'Loop: run the Navigator first, rerun it after every suggested command, and follow only the single Commands entry it prints.';
+export const EXPECTED_LOOP_LINE = 'Loop: run the Navigator first and whenever the preceding output gives no current next action. Follow a stated next action directly. Choose exactly one when the output offers alternatives.';
 export const requireFromTest = createRequire(__filename);
 export const NEXT_STEP_FULL_SUITE_TEST_CONFIG: FullSuiteValidationConfig = Object.freeze({
     enabled: true,
@@ -126,6 +127,9 @@ export function makeTempRepo(): string {
         ''
     ].join('\n'), 'utf8');
     fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const value = 1;\n', 'utf8');
+    fs.mkdirSync(path.join(repoRoot, 'tests'), { recursive: true });
+    fs.writeFileSync(path.join(repoRoot, 'tests/fixture-task-validation.test.cjs'),
+        "require('node:test').test('fixture regression input', () => {});\n");
     fs.writeFileSync(
         path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'skills', 'code-review', 'SKILL.md'),
         '# code-review fixture\n',
@@ -179,48 +183,8 @@ export function makeTempRepo(): string {
         },
         user_profiles: {}
     });
-    fs.writeFileSync(
-        path.join(repoRoot, 'template', 'docs', 'prompts', 'review-cycle-auto-split.md'),
-        [
-            '# Review Cycle Auto-Split Prompt for {{TASK_ID}}',
-            '',
-            'GuardReason: {{GUARD_REASON}}',
-            'Counts: total_non_test_reviews={{TOTAL_NON_TEST_REVIEWS}}; failed_non_test_reviews={{FAILED_NON_TEST_REVIEWS}}; excluded_review_types={{EXCLUDED_REVIEW_TYPES}}',
-            'LatestFailedReview: {{LATEST_FAILED_REVIEW}}',
-            'SuggestedChildTaskIds: {{SUGGESTED_CHILD_TASK_IDS}}',
-            'SuggestedReviewerFollowUpTaskId: {{SUGGESTED_FOLLOWUP_TASK_ID}}',
-            'LatchArtifact: {{LATCH_ARTIFACT}}',
-            'WipCapture: {{WIP_CAPTURE}}',
-            'CurrentState: {{CURRENT_STATE}}',
-            'WorkPackageContractPath: {{WORK_PACKAGE_CONTRACT_PATH}}',
-            'NextAction: {{NEXT_ACTION}}',
-            'NextActionCommand: {{NEXT_ACTION_COMMAND}}',
-            '',
-            '## State Routes',
-            'StateRoute[no_diff]: next_action=run_validation_lane; command={{VALIDATION_LANE_COMMAND}}',
-            'StateRoute[suspended_manifest]: next_action=preview_restore; command={{RESTORE_PREVIEW_COMMAND}}',
-            'StateRoute[checkpoint]: next_action=inspect_checkpoint_scope; command={{CHECKPOINT_INSPECTION_COMMAND}}',
-            'StateRoute[restore]: next_action=restore_selected_work_package; command={{RESTORE_APPLY_COMMAND}}',
-            'StateRoute[validation_lane]: next_action=run_validation_lane; command={{VALIDATION_LANE_COMMAND}}',
-            'StateRoute[child_creation]: next_action=route_decomposed_parent; command={{CHILD_CREATION_COMMAND}}',
-            '',
-            '## Instructions',
-            'The parent implementation is suspended in the manifest and the captured paths were removed from the worktree.',
-            '1. Treat the parent as SPLIT_REQUIRED, create linked parent-derived suffix task IDs, then rerun next-step so the gate moves it to DECOMPOSED.',
-            '2. Allocate child ids from {{SUGGESTED_CHILD_TASK_IDS}}.',
-            '3. Enter each ordinary child task and refresh preflight, then record its task-scoped test selection.',
-            '4. Keep current-child tests covered and exclude suspended sibling tests; operator confirmation is required only when `task_test_selection.require_operator_confirmation` is enabled.',
-            '5. The validation lane runs that configured command directly; do not wrap it in `run-intermediate-command`.',
-            '',
-            '## Constraints',
-            '- Do not mark the parent DONE merely because child tasks were created.',
-            '- Do not hand-edit the parent status to bypass SPLIT_REQUIRED.',
-            '- Do not auto-edit workflow config, broaden a focused child test command to all project tests, skip operator approval for protected config changes.',
-            '- Reviewer follow-ups use {{SUGGESTED_FOLLOWUP_TASK_ID}} style ids.',
-            ''
-        ].join('\n'),
-        'utf8'
-    );
+    const splitPrompt = 'template/docs/prompts/review-cycle-auto-split.md';
+    fs.copyFileSync(path.resolve(splitPrompt), path.join(repoRoot, splitPrompt));
     return repoRoot;
 }
 
@@ -411,7 +375,7 @@ export function writeReviewCycleContinuation(
     });
 }
 
-export function seedStartedTask(repoRoot: string, taskId: string): void {
+export function seedStartedTask(repoRoot: string, taskId: string, rulePackPath?: string, plannedChangedFiles?: string[]): void {
     activateStartedFixtureTask(repoRoot, taskId);
     writeJson(path.join(reviewsRoot(repoRoot), `${taskId}-task-mode.json`), buildTaskModeArtifact({
         taskId,
@@ -419,6 +383,7 @@ export function seedStartedTask(repoRoot: string, taskId: string): void {
         requestedDepth: 2,
         effectiveDepth: 2,
         taskSummary: 'Seeded next-step task',
+        plannedChangedFiles,
         startBanner: 'Garda captures my mind',
         provider: 'Codex',
         canonicalSourceOfTruth: 'Codex',
@@ -428,7 +393,7 @@ export function seedStartedTask(repoRoot: string, taskId: string): void {
     writeJson(path.join(reviewsRoot(repoRoot), `${taskId}-handshake.json`), { task_id: taskId, status: 'PASS' });
     writeJson(path.join(reviewsRoot(repoRoot), `${taskId}-shell-smoke.json`), { task_id: taskId, status: 'PASS' });
     appendEvent(repoRoot, taskId, 'TASK_MODE_ENTERED');
-    seedRulePack(repoRoot, taskId, 'TASK_ENTRY');
+    seedRulePack(repoRoot, taskId, 'TASK_ENTRY', '', rulePackPath);
     appendEvent(repoRoot, taskId, 'HANDSHAKE_DIAGNOSTICS_RECORDED');
     appendEvent(repoRoot, taskId, 'SHELL_SMOKE_PREFLIGHT_RECORDED');
 }
@@ -474,13 +439,14 @@ export function seedTaskModeOnly(repoRoot: string, taskId: string): void {
     appendEvent(repoRoot, taskId, 'TASK_MODE_ENTERED');
 }
 
-export function seedRulePack(repoRoot: string, taskId: string, stage: 'TASK_ENTRY' | 'POST_PREFLIGHT', taskModePath = ''): void {
-    const rulePackPath = path.join(reviewsRoot(repoRoot), `${taskId}-rule-pack.json`);
+export function seedRulePack(repoRoot: string, taskId: string, stage: 'TASK_ENTRY' | 'POST_PREFLIGHT', taskModePath = '',
+    rulePackPath = path.join(reviewsRoot(repoRoot), `${taskId}-rule-pack.json`)): void {
     const artifact = buildRulePackArtifact({
         repoRoot,
         taskId,
         stage,
         taskModePath,
+        artifactPath: rulePackPath,
         loadedRuleFiles: [
             '00-core.md',
             '15-project-memory.md',
@@ -492,6 +458,7 @@ export function seedRulePack(repoRoot: string, taskId: string, stage: 'TASK_ENTR
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage,
+        stage_sha256: readRulePackStageSha256(rulePackPath, stage),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
 }
@@ -506,14 +473,15 @@ export function seedShellSmoke(repoRoot: string, taskId: string): void {
     appendEvent(repoRoot, taskId, 'SHELL_SMOKE_PREFLIGHT_RECORDED');
 }
 
-export function seedPostPreflightRulePack(repoRoot: string, taskId: string, preflightPath: string, taskModePath = ''): void {
-    const rulePackPath = path.join(reviewsRoot(repoRoot), `${taskId}-rule-pack.json`);
+export function seedPostPreflightRulePack(repoRoot: string, taskId: string, preflightPath: string, taskModePath = '',
+    rulePackPath = path.join(reviewsRoot(repoRoot), `${taskId}-rule-pack.json`)): void {
     const artifact = buildRulePackArtifact({
         repoRoot,
         taskId,
         stage: 'POST_PREFLIGHT',
         preflightPath,
         taskModePath,
+        artifactPath: rulePackPath,
         loadedRuleFiles: [
             '00-core.md',
             '15-project-memory.md',
@@ -529,6 +497,7 @@ export function seedPostPreflightRulePack(repoRoot: string, taskId: string, pref
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage: 'POST_PREFLIGHT',
+        stage_sha256: readRulePackStageSha256(rulePackPath, 'POST_PREFLIGHT'),
         preflight_path: normalizeForTimeline(preflightPath),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
@@ -1176,7 +1145,6 @@ export function writeStrictIndependentCodeReviewEvidence(repoRoot: string, taskI
         review_checks: {
             code: {
                 required: true,
-                skipped_by_override: false,
                 receipt_valid: true,
                 reviewer_execution_mode: 'delegated_subagent',
                 reviewer_identity: reviewerIdentity,

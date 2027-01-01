@@ -102,7 +102,7 @@ function toRepoPath(repoRoot: string, absolutePath: string): string {
     return path.relative(repoRoot, absolutePath).split(path.sep).join('/');
 }
 
-function classifyLayer(repoRoot: string, absolutePath: string): DependencyLayerName | null {
+export function classifyLayer(repoRoot: string, absolutePath: string): DependencyLayerName | null {
     const repoPath = toRepoPath(repoRoot, absolutePath);
     for (const layerName of DEPENDENCY_LAYER_NAMES) {
         const layerRoot = LAYER_ROOTS[layerName];
@@ -129,7 +129,7 @@ function listTypeScriptFiles(directoryPath: string): string[] {
     return files.sort((left, right) => left.localeCompare(right));
 }
 
-function importDeclarationKind(node: ts.ImportDeclaration): DependencyImportKind {
+export function importDeclarationKind(node: ts.ImportDeclaration): DependencyImportKind {
     const clause = node.importClause;
     if (!clause) {
         return 'runtime';
@@ -146,7 +146,7 @@ function importDeclarationKind(node: ts.ImportDeclaration): DependencyImportKind
     return 'runtime';
 }
 
-function exportDeclarationKind(node: ts.ExportDeclaration): DependencyImportKind {
+export function exportDeclarationKind(node: ts.ExportDeclaration): DependencyImportKind {
     if (node.isTypeOnly) {
         return 'type-only';
     }

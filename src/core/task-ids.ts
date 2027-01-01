@@ -19,6 +19,7 @@ export const RESERVED_TASK_EVENT_TIMELINE_NAMES = new Set<string>([
 // Known artifact type suffixes used to split task-id from artifact-type.
 // Ordered longest-first so greedy suffix matching selects the right boundary.
 export const KNOWN_REVIEW_ARTIFACT_SUFFIXES: readonly string[] = Object.freeze([
+    '-composite-recommendation-stop.json',
     '-quality-checklist-answers.json',
     '-coherent-cycle-restart.json',
     '-review-cycle-restart.json',
@@ -30,6 +31,7 @@ export const KNOWN_REVIEW_ARTIFACT_SUFFIXES: readonly string[] = Object.freeze([
     '-review-remediation-cycle.json',
     '-review-cycle-auto-split-prompt.md',
     '-strict-decomposition-decision.json',
+    '-decomposition-children.json',
     '-optional-skill-selection.json',
     '-dependency-review-context.json',
     '-performance-review-context.json',
@@ -219,15 +221,6 @@ export function parseKnownReviewArtifactTaskId(
         }
     }
     return null;
-}
-
-export function parseConventionalReviewArtifactTaskId(fileName: string): string | null {
-    const match = /^(T-\d+(?:-\d+)*)-.+$/iu.exec(fileName);
-    if (!match) {
-        return null;
-    }
-    const taskId = match[1];
-    return isCanonicalTaskId(taskId) ? taskId : null;
 }
 
 export function parseStructuredTaskArtifactTaskId(fileName: string): string | null {

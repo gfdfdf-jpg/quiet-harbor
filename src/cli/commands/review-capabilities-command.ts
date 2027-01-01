@@ -1,6 +1,8 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { resolveBundleName } from '../../core/constants';
+import { quoteCommandValue } from '../../core/command-quoting';
+import { bindContainedDestination } from '../../core/contained-filesystem';
+import { PRIMARY_CLI_NAME, resolveBundleName } from '../../core/constants';
 import {
     getDefaultReviewCapabilities,
     getOptionalReviewCapabilityDefinitions,
@@ -12,7 +14,8 @@ import {
     type OptionalReviewCapabilityKey,
     type ReviewCapabilitiesConfigMap
 } from '../../core/review-capabilities';
-import { BASELINE_SKILL_DIRECTORIES } from '../../runtime/skill-manifest';
+import { listSkillPacks } from '../../runtime/skill-activation';
+import { BASELINE_SKILL_DIRECTORIES, isRetiredBaselineSkillDirectory } from '../../runtime/skill-manifest';
 import { validateReviewCapabilitiesConfig } from '../../schemas/config-artifacts';
 import {
     buildGuardedCommandHelpText,
@@ -116,6 +119,7 @@ function listLiveSkillDirectories(bundleRoot: string): string[] {
     return fs.readdirSync(liveSkillsRoot, { withFileTypes: true })
         .filter((entry) => entry.isDirectory())
         .map((entry) => entry.name)
+        .filter((skillId) => !isRetiredBaselineSkillDirectory(skillId))
         .sort();
 }
 
@@ -332,6 +336,48 @@ function handleShow(options: ParsedOptionsRecord): ReviewCapabilityShowResult {
     return result;
 }
 
+function quoteInstallPath(value: string): string {
+    return quoteCommandValue(value.split(path.sep).join('/'));
+}
+
+function isSkillDestinationFree(bundleRoot: string, skillId: string): boolean {
+    try {
+        const destination = path.join(getLiveSkillsRoot(bundleRoot), skillId);
+        return bindContainedDestination(bundleRoot, destination).missingAt !== null;
+    } catch {
+        return false;
+    }
+}
+
+function formatSkillPackHints(roots: ReviewCapabilityRoots, candidateSkillIds: string[]): string {
+    let listing;
+    try {
+        listing = listSkillPacks(roots.bundleRoot, { refreshHeadlines: false });
+    } catch {
+        // An unreadable optional pack catalog must not replace the original refusal.
+        return '';
+    }
+
+    const packs = listing.builtinPacks.filter((pack) =>
+        !pack.installed && /^[a-z0-9][a-z0-9._-]*$/i.test(pack.id)
+        && pack.readySkillDirectories.some((id) => candidateSkillIds.includes(id))
+        && pack.skillDirectories.every((id) => isSkillDestinationFree(roots.bundleRoot, id))
+    );
+    if (!packs.length) {
+        return '';
+    }
+
+    const launcher = process.argv[1];
+    const cli = launcher && path.basename(launcher) === 'garda.js'
+        ? `node ${quoteInstallPath(launcher)}`
+        : PRIMARY_CLI_NAME;
+    const destination = roots.bundleRoot === path.join(roots.targetRoot, resolveBundleName())
+        ? `--target-root ${quoteInstallPath(roots.targetRoot)}`
+        : `--bundle-root ${quoteInstallPath(roots.bundleRoot)}`;
+    const commands = packs.map((pack) => `${cli} skills add ${pack.id} ${destination}`);
+    return `\nInstall one of these skill packs:\n${commands.join('\n')}`;
+}
+
 function handleMutation(
     action: 'enable' | 'disable',
     options: ParsedOptionsRecord,
@@ -355,6 +401,7 @@ function handleMutation(
                     + `Expected one of: ${expectedSkills}. `
                     + 'A bare directory without SKILL.md or skill.json does not count. '
                     + 'Bridge presence is reported separately because root-entrypoint providers execute the live skill directly.'
+                    + formatSkillPackHints(roots, status?.candidate_skill_ids ?? [])
                 );
             }
         }

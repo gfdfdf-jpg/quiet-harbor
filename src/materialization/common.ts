@@ -1,16 +1,19 @@
-import { TASK_QUEUE_FILENAME } from '../core/orchestration-constants';
+import { TASK_ARCHIVE_FILENAME, TASK_QUEUE_FILENAME } from '../core/orchestration-constants';
 import { resolveBundleName, ALL_AGENT_ENTRYPOINT_FILES, SOURCE_TO_ENTRYPOINT_MAP } from '../core/constants';
 import {
     getDirectoryScopedProviderEntrypointFiles,
     getProviderAliasMap,
     getProviderBridgeEntries,
+    getProviderEntries,
     getProviderIds,
+    getRequiredReviewSkillBridgeHostEntry,
     normalizeProviderId
 } from '../core/provider-registry';
 
 type SourceOfTruthValue = keyof typeof SOURCE_TO_ENTRYPOINT_MAP;
 
 export const SHARED_START_TASK_WORKFLOW_RELATIVE_PATH = '.agents/workflows/start-task.md';
+const CLAUDE_LOCAL_SETTINGS_PATH = '.claude/settings.local.json';
 
 const ACTIVE_AGENT_FILE_ALIAS_MAP: Record<string, string> = getProviderAliasMap() as Record<string, string>;
 
@@ -71,7 +74,9 @@ export function getActiveAgentEntrypointFiles(value: unknown, sourceOfTruthValue
 
     if (sourceOfTruthValue && String(sourceOfTruthValue).trim()) {
         selected.add(getCanonicalEntrypointFile(String(sourceOfTruthValue)));
+        if (normalizeProviderId(String(sourceOfTruthValue)) === 'Claude') selected.add('CLAUDE.md');
     }
+    if (selected.has('CLAUDE.md')) selected.add('AGENTS.md');
 
     const ordered: string[] = [];
     for (const allowed of ALL_AGENT_ENTRYPOINT_FILES) {
@@ -117,7 +122,6 @@ export function getProviderOrchestratorProfileDefinitions() {
         gitignoreEntries: [...entry.bridge!.gitignoreEntries],
         entrypointCoveredByDirectoryIgnore: entry.bridge!.entrypointCoveredByDirectoryIgnore,
         profileVariant: entry.bridge!.profileVariant,
-        reviewSkillBridgeHost: entry.bridge!.reviewSkillBridgeHost,
         selfReferenceRequirement: entry.bridge!.selfReferenceRequirement
     }));
 }
@@ -141,6 +145,7 @@ export function getManagedGitignoreEntries(
         resolveBundleName() + '/',
         '.agentignore',
         TASK_QUEUE_FILENAME,
+        TASK_ARCHIVE_FILENAME,
         '.qwen/',
         SHARED_START_TASK_WORKFLOW_RELATIVE_PATH
     ]);
@@ -180,7 +185,15 @@ export function getManagedGitignoreEntries(
     }
 
     if (enableClaudeOrchestratorFullAccess) {
-        selected.add('.claude/');
+        selected.add(CLAUDE_LOCAL_SETTINGS_PATH);
+    }
+    if (!activeEntryFiles || activeEntryFiles.includes(getRequiredReviewSkillBridgeHostEntry().entrypointFile)) {
+        selected.add('.github/agents/');
+    }
+    for (const entry of getProviderEntries()) {
+        if (entry.entrypointIgnoreDirectory && (!activeEntryFiles || activeEntryFiles.includes(entry.entrypointFile))) {
+            selected.add(entry.entrypointIgnoreDirectory);
+        }
     }
 
     return [...selected].sort();
@@ -191,6 +204,8 @@ export function getManagedGitignoreCleanupEntries(
     activeEntryFiles?: readonly string[]
 ): string[] {
     const selected = new Set<string>(getManagedGitignoreEntries(enableClaudeOrchestratorFullAccess, activeEntryFiles));
+    selected.add('.claude/');
+    selected.add(CLAUDE_LOCAL_SETTINGS_PATH);
     for (const legacyEntry of getLegacyManagedGitignoreEntries()) {
         selected.add(legacyEntry);
     }
@@ -202,7 +217,7 @@ export function getGitHubSkillBridgeProfileDefinitions() {
         {
             relativePath: '.github/agents/reviewer.md',
             profileTitle: 'Reviewer Bridge',
-            skillPath: resolveBundleName() + '/live/skills/orchestration/SKILL.md',
+            skillPath: `${resolveBundleName()}/live/skills/<required-review-skill>/SKILL.md (the review skill named by the generated launch input; lane map in ${resolveBundleName()}/live/docs/agent-rules/90-skill-catalog.md)`,
             reviewRequirement: 'Use preflight `required_reviews.*` flags from orchestrator.',
             capabilityFlag: 'always-on'
         },
@@ -258,7 +273,7 @@ export function getGitHubSkillBridgeProfileDefinitions() {
         {
             relativePath: '.github/agents/infra-review.md',
             profileTitle: 'Infra Review Bridge',
-            skillPath: `${resolveBundleName()}/live/skills/devops-k8s/SKILL.md (or custom ${resolveBundleName()}/live/skills/infra-review/SKILL.md when present)`,
+            skillPath: `${resolveBundleName()}/live/skills/infra-review/SKILL.md (legacy fallback ${resolveBundleName()}/live/skills/devops-k8s/SKILL.md)`,
             reviewRequirement: 'required_reviews.infra=true',
             capabilityFlag: 'review-capabilities.infra=true'
         },

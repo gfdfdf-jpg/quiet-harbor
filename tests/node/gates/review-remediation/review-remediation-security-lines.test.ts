@@ -66,3 +66,13 @@ test('multiline secret redaction reaches security only when a transformed line c
     const literal = buildReviewRemediationReadableDiffEvidence([{ path: 'src/app.ts', lines: [context, changed] }]);
     assert.throws(() => collectReviewRemediationChangedLineEvidence(literal), /source hash/u);
 });
+
+test('a changed line hidden whole reaches security, and a literal placeholder with its own hash does not', () => {
+    const original = 'const apiKey = "first\n';
+    const hidden = redactSecretText(original, { preserveLineCount: true });
+    assert.equal(hidden, '[REDACTED LINE]\n');
+    const changed = collectReviewRemediationChangedLineEvidence(evidence(hidden, original));
+    assert.deepEqual(changed.lines, [hidden]);
+    assert.equal(changed.redactedChangedLine, true);
+    assert.equal(collectReviewRemediationChangedLineEvidence(evidence(hidden)).redactedChangedLine, false);
+});

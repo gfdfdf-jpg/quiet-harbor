@@ -394,16 +394,21 @@ function systemDiagnosticActionsHtml(payload) {
   }
   return '<section class="system-diagnostic-actions"><h3>' + safe(t('runtimeDiagnosticsTitle')) + '</h3><p class="empty">' + safe(t('actionsPreviewHelp')) + '</p><div class="action-buttons">' + buttons + '</div></section>';
 }
-function renderSystemState(report) {
+let currentSystemState = null;
+function renderSystemState() {
   const node = document.getElementById('system-state-panel');
-  if (!node || !report) {
+  if (!node) {
     return;
   }
-  const state = report.system_state;
-  if (!state) {
-    node.innerHTML = '';
-    return;
+  const state = currentSystemState;
+  node.innerHTML = state
+    ? systemStateResultHtml(state)
+    : gardaSwitchMarkup(currentActionsPayload) + systemDiagnosticActionsHtml(currentActionsPayload);
+  if (currentActionsPayload && currentActionsPayload.enabled) {
+    wireActionButtons(node, currentActionsPayload.actions || []);
   }
+}
+function systemStateResultHtml(state) {
   const primarySignals = [
     state.garda,
     enrichUiActionsSignal(state.ui_actions),
@@ -420,8 +425,8 @@ function renderSystemState(report) {
   const renderedOverallStatus = systemWorstHealth(allSignals.filter(isPrimarySystemHealthSignal));
   const renderedOverallLabel = systemHealthLabel(renderedOverallStatus, state.overall.label);
   const renderedOverallSummary = systemOverallSummary(renderedOverallStatus, state.overall.summary, state, allSignals.filter(isPrimarySystemHealthSignal));
-  const generatedAt = state.overall.generated_at_utc || report.generated_at_utc || '';
-  node.innerHTML = gardaSwitchMarkup(currentActionsPayload)
+  const generatedAt = state.overall.generated_at_utc || (currentReport && currentReport.generated_at_utc) || '';
+  return gardaSwitchMarkup(currentActionsPayload)
     + '<section class="system-health-summary">'
     + '<div><h3>' + safe(t('actionsTab')) + '</h3><p>' + safe(renderedOverallSummary || '-') + '</p><p class="empty">' + safe(formatUiTimestamp(generatedAt)) + '</p></div>'
     + '<span class="badge ' + safe(systemHealthClass(renderedOverallStatus)) + '">' + safe(renderedOverallLabel) + '</span>'
@@ -429,16 +434,11 @@ function renderSystemState(report) {
     + systemDiagnosticActionsHtml(currentActionsPayload)
     + '<section class="system-signal-grid">' + signals.map(renderSystemSignal).join('') + '</section>'
     + renderSystemConfigurationFiles(state.configuration_files || []);
-  if (currentActionsPayload && currentActionsPayload.enabled) {
-    wireActionButtons(node, currentActionsPayload.actions || []);
-  }
 }
 function renderActions(payload) {
   currentActionsPayload = payload;
   renderGardaSwitch(payload);
-  if (currentReport) {
-    renderSystemState(currentReport);
-  }
+  renderSystemState();
   if (currentSettingsPayload) {
     renderSettingsEditor(currentSettingsPayload);
   }

@@ -38,7 +38,3 @@ export function buildWorkflowSettingTextCatalog(): Readonly<Record<string, Local
 
     return Object.freeze(catalog);
 }
-
-export function listWorkflowSettingTextCatalogIds(catalog: Readonly<Record<string, LocalUiLocalizedText>>): string[] {
-    return Object.keys(catalog).sort();
-}

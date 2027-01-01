@@ -16,13 +16,13 @@ metadata:
   role: specialist
   scope: review-and-advisory
   output-format: findings-and-checklist
-  related-skills: orchestration, code-review, architecture-review
+  related-skills: code-review, architecture-review
 ---
 
 # Testing Strategy
 
 ## Generated Findings-Only Handoff
-When orchestration supplies generated role-prompt, prompt-template, reviewer-prompt, output-template, and evidence-manifest artifacts, those artifacts are the sole instruction and output-format authority. Use this skill only as the assigned review lens/checklist. Never modify source files, control artifacts, or task state, and never launch another agent; the only permitted write is the exact `ReviewOutputPath`. Return exactly one findings-only JSON object, complete the entire assigned scope and every coverage-ledger obligation, and do not add verdict, pass/fail, status, downstream disposition, or remediation fields.
+When orchestration supplies generated role-prompt, prompt-template, reviewer-prompt, output-template, and evidence-manifest artifacts, those artifacts are the sole instruction and output-format authority. Use this skill only as the assigned review lens/checklist. Never modify source files, control artifacts, or task state, and never launch another agent. Garda alone writes the report to `ReviewOutputPath`. Return exactly one findings-only JSON object, complete the entire assigned scope and every coverage-ledger obligation, and do not add verdict, pass/fail, status, downstream disposition, or remediation fields.
 
 Do not independently load task-lifecycle rules, task state, commands or token-economy configuration. The checklist is a review lens, not permission to edit tests, run Garda, or launch CI. Use the supplied evidence and execute only exact safe checks explicitly permitted by the generated handoff.
 
@@ -59,7 +59,8 @@ Do not independently load task-lifecycle rules, task state, commands or token-ec
 - Deduplicate findings that share one root cause. Include stable finding identifiers, severity, concrete file/line evidence, and impact in the fields supplied by the generated form; never invent or pad findings to reach a count.
 - On remediation reviews, re-sweep the complete current assigned scope instead of checking only previously reported findings.
 - Complete every coverage-ledger obligation exactly once with concrete assigned-scope evidence and the generated finding/no-finding result.
-- Do not widen the assigned scope. This is a process-completeness requirement, not a guarantee that every latent defect will be discovered.
+- Ledger evidence records the inspection; it is not a sample. Read every changed hunk of every in-scope file before returning, and check each new or changed validation, parsing, normalization, schema or mapping rule both ways: it must reject invalid input and must not reject, rewrite or drop valid input.
+- Do not widen the assigned scope. Within it, report in this pass every defect the current scope already shows; do not leave any for a later review round.
 
 ## Constraints
 
@@ -72,7 +73,7 @@ Do not independently load task-lifecycle rules, task state, commands or token-ec
 
 ## Validation Boundary
 - Missing prior focused execution evidence alone is not a finding or residual risk. Review actual test assertions and supplied evidence; do not claim an unrun local or hosted check passed.
-- When the generated handoff permits a safe focused check, use exactly one relevant authenticated repository target. Otherwise report reserved F-000 only with the exact evidence-only marker and target required by the generated handoff, when its narrow conditions actually apply.
+- Follow the generated focused-self-validation contract for relevant authenticated repository targets, their commands and unavailable-attempt markers. That contract owns the target mapping and evidence rules.
 - A concrete incorrect assertion, untested changed failure contract, or lost critical regression signal can be a finding; demand neither a new test nor another layer without that evidence.
 
 ## Standalone Advice

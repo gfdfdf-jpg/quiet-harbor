@@ -14,8 +14,6 @@ import { NODE_ENGINE_RANGE } from '../../../src/core/constants';
 import { buildFakeDoctorResult, createDoctorWorkspace } from './doctor-workspace-builder';
 import { buildEventIntegrityHash } from '../../../src/gate-runtime/task-events';
 
-// formatDoctorResult: verify + manifest output
-
 test('formatDoctorResult includes verify and manifest output', () => {
     const fakeResult = buildFakeDoctorResult();
     const output = formatDoctorResult(fakeResult);
@@ -383,13 +381,13 @@ test('formatDoctorResult summarizes runtime compatibility failures before detail
         runtimeMismatchEvidence: {
             passed: false,
             current_node_version: 'v18.0.0',
-            required_range: '^22.13.0 || >=24.0.0',
-            violations: ['Unable to parse engine range: ^22.13.0 || >=24.0.0']
+            required_range: '>=24.0.0',
+            violations: ['Unable to parse engine range: >=24.0.0']
         }
     });
 
     const output = formatDoctorResult(fakeResult);
-    assert.ok(output.includes('Runtime compatibility check failed for Node v18.0.0 against ^22.13.0 || >=24.0.0.'));
+    assert.ok(output.includes('Runtime compatibility check failed for Node v18.0.0 against >=24.0.0.'));
     assert.ok(output.includes('Inspect runtime compatibility diagnostics, then rerun doctor.'));
     assert.ok(output.indexOf('Runtime compatibility check failed for Node v18.0.0') < output.indexOf('Runtime Compatibility'));
 });
@@ -399,9 +397,9 @@ test('formatDoctorResult shows unsupported Node versions as runtime warnings', (
         runtimeMismatchEvidence: {
             passed: true,
             current_node_version: 'v23.0.0',
-            required_range: '^22.13.0 || >=24.0.0',
+            required_range: '>=24.0.0',
             violations: [],
-            warnings: ['Node.js v23.0.0 is outside the tested support matrix ^22.13.0 || >=24.0.0. Execution is allowed, but this runtime is not covered by CI or release validation.']
+            warnings: ['Node.js v23.0.0 is outside the tested support matrix >=24.0.0. Execution is allowed, but this runtime is not covered by CI or release validation.']
         }
     });
 
@@ -409,7 +407,7 @@ test('formatDoctorResult shows unsupported Node versions as runtime warnings', (
     assert.ok(output.includes('Doctor: PASSED'));
     assert.ok(output.includes('Runtime Compatibility'));
     assert.ok(output.includes('Status: WARN'));
-    assert.ok(output.includes('Warning: Node.js v23.0.0 is outside the tested support matrix ^22.13.0 || >=24.0.0.'));
+    assert.ok(output.includes('Warning: Node.js v23.0.0 is outside the tested support matrix >=24.0.0.'));
     assert.equal(output.includes('Doctor Failure Summary'), false);
 });
 
@@ -440,7 +438,7 @@ test('formatDoctorResult orders multiple top blockers deterministically', () => 
         runtimeMismatchEvidence: {
             passed: false,
             current_node_version: 'v18.0.0',
-            required_range: '^22.13.0 || >=24.0.0',
+            required_range: '>=24.0.0',
             violations: []
         }
     });
@@ -664,8 +662,8 @@ test('formatDoctorResult includes runtime compatibility section', () => {
         runtimeMismatchEvidence: {
             passed: false,
             current_node_version: 'v18.0.0',
-            required_range: '^22.13.0 || >=24.0.0',
-            violations: ['Unable to parse engine range: ^22.13.0 || >=24.0.0']
+            required_range: '>=24.0.0',
+            violations: ['Unable to parse engine range: >=24.0.0']
         },
         permissionEvidence: { passed: true, checks: [] },
         partialStateEvidence: {
@@ -902,6 +900,22 @@ test('formatDoctorResultCompact emits single line on success', () => {
     assert.ok(output.includes('manifest=PASSED'));
     assert.ok(!output.includes('verify=PASS |'), 'compact output must not rely on PASS as a prefix of PASSED');
     assert.ok(!output.includes('manifest=PASS |'), 'compact output must not rely on PASS as a prefix of PASSED');
+});
+
+test('doctor output shows task reset state and keeps a missing grant advisory', () => {
+    const effective = buildFakeDoctorResult({
+        taskResetEvidence: { configured: 'enabled', effective: 'enabled', reason: null, warning: null }
+    });
+    assert.match(formatDoctorResult(effective), /Task Reset\n {2}Configured: enabled\n {2}Effective: enabled\n/u);
+    assert.ok(!formatDoctorResultCompact(effective).includes('\n'), 'an effective grant adds no compact line');
+
+    const output = formatDoctorResultCompact(buildFakeDoctorResult({
+        taskResetEvidence: {
+            configured: 'enabled', effective: 'disabled', reason: 'grant missing', warning: 'Task reset is not effective.'
+        }
+    }));
+    assert.match(output, /^Doctor: PASSED/u);
+    assert.match(output, /\nWarning: Task reset is not effective\.$/u);
 });
 
 test('documented doctor compact success output matches formatter contract', () => {

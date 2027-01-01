@@ -1,6 +1,6 @@
 import type * as childProcess from 'node:child_process';
 
-export interface GitCommandTrace<T> {
+interface GitCommandTrace<T> {
     commands: string[][];
     value: T;
 }

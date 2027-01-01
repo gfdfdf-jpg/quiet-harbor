@@ -1,4 +1,4 @@
-import { spawn, spawnSync, execFileSync } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -35,11 +35,9 @@ import { initGitRepo as initGitFixtureRepo } from '../git-fixtures';
 
 export {
     spawn,
-    spawnSync,
     execFileSync,
     fs,
     path,
-    os,
     createHash,
     buildTaskAuditSummary,
     formatTaskAuditSummaryText,
@@ -52,11 +50,7 @@ export {
     scanCompletionGateFinalizationLocks,
     withCompletionGateFinalizationLockAsync,
     ensureSkillsHeadlinesCurrent,
-    buildEventIntegrityHash,
-    PROJECT_MEMORY_IMPACT_ASSESSED_EVENT,
-    assessProjectMemoryImpact,
-    buildDefaultWorkflowConfig,
-    PROJECT_MEMORY_REQUIRED_FILE_NAMES
+    PROJECT_MEMORY_IMPACT_ASSESSED_EVENT
 };
 export type { TaskAuditSummaryResult };
 
@@ -318,7 +312,6 @@ export function writePassedLifecycle(eventsDir: string, taskId: string): void {
 export function makeIndependentReviewGateCheck(passToken: string, reviewerIdentity: string): Record<string, unknown> {
     return {
         required: true,
-        skipped_by_override: false,
         verdict: passToken,
         pass_token: passToken,
         receipt_valid: true,
@@ -335,7 +328,7 @@ export function makeIndependentReviewGateCheck(passToken: string, reviewerIdenti
     };
 }
 
-export function makeReviewerInvocationProvenance(
+function makeReviewerInvocationProvenance(
     taskId: string,
     reviewType: string,
     reviewerIdentity: string,
@@ -376,24 +369,6 @@ export function makeDelegatedRouting(reviewerIdentity = 'agent:code-reviewer', o
     };
 }
 
-export function writeRequiredCodeScenario(
-    tmpDir: string,
-    eventsDir: string,
-    reviewsDir: string,
-    taskId: string,
-    changedLinesTotal = 20
-): string {
-    writeWorkflowConfig(tmpDir, false);
-    writePassedLifecycle(eventsDir, taskId);
-    writePreflight(reviewsDir, taskId, {
-        mode: 'FULL_PATH',
-        changed_files: ['src/gates/task-audit-summary.ts'],
-        metrics: { changed_lines_total: changedLinesTotal },
-        required_reviews: { code: true }
-    });
-    return computeFileSha256(path.join(reviewsDir, `${taskId}-preflight.json`));
-}
-
 export function buildCurrentTaskAuditSummary(
     taskId: string,
     tmpDir: string,
@@ -408,7 +383,7 @@ export function buildCurrentTaskAuditSummary(
     });
 }
 
-export type ReviewIntegrityAttestation = NonNullable<TaskAuditSummaryResult['final_closeout']['review_integrity_attestation']>;
+type ReviewIntegrityAttestation = NonNullable<TaskAuditSummaryResult['final_closeout']['review_integrity_attestation']>;
 
 export function assertReviewIntegrity(
     result: TaskAuditSummaryResult,
@@ -540,7 +515,6 @@ export function writeCurrentIndependentReviewFixture(options: {
             status: 'PASSED',
             required_review_types: [reviewType],
             attested_review_types: [reviewType],
-            skipped_review_types: [],
             attestations: { [reviewType]: true },
             false_review_types: [],
             missing_review_types: [],

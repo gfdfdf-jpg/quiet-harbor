@@ -196,6 +196,27 @@ test('buildTaskStats separates fresh review attempts from reused review diagnost
     }
 });
 
+test('buildTaskStats counts reuse records beside the fresh attempts of the same review type', () => {
+    const tmpDir = makeTmpDir();
+    try {
+        const { eventsRoot, reviewsRoot } = scaffold(tmpDir);
+        for (const [timestamp, verdict, reused] of [
+            ['2026-04-05T10:00:00Z', 'REVIEW FAILED', false],
+            ['2026-04-05T10:01:00Z', 'REVIEW PASSED', false],
+            ['2026-04-05T10:02:00Z', 'REVIEW PASSED', true]
+        ] as const) {
+            writeEvent(eventsRoot, 'T-reuse-count', { event_type: 'REVIEW_RECORDED', outcome: 'PASS', timestamp_utc: timestamp,
+                details: writeReviewAttemptSnapshot(reviewsRoot, 'T-reuse-count', 'code', verdict, reused) });
+        }
+        const summary = buildTaskStats('T-reuse-count', tmpDir, eventsRoot, reviewsRoot).review_attempt_summary;
+        assert.deepEqual(summary?.fresh_reused_by_review_type, { code: { fresh: 2, reused: 1 } });
+        assert.equal(summary?.visible_summary_line,
+            'Review attempts: total=2; code(pass=1, fail=1, reused=1, missing/invalid=0)');
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
 test('buildTaskStats exposes FULL, DELTA, legacy, and reused execution-mode telemetry separately', () => {
     const tmpDir = makeTmpDir();
     try {

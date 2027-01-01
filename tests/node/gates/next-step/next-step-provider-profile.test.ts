@@ -6,7 +6,6 @@ import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 
 import { formatNextStepText, resolveNextStep } from './next-step-test-support';
-import { usesPowerShellEnvironmentSyntax } from '../../../../src/gates/next-step/next-step-lifecycle-command-builders';
 import { getProviderRuntimeEnvironmentKeys } from './next-step-test-support';
 import {
     buildForcedSourceCheckoutRuntimeBuildCommand
@@ -18,6 +17,7 @@ import { buildEventIntegrityHash } from './next-step-test-support';
 import { buildDefaultWorkflowConfig } from './next-step-test-support';
 import { writeBalancedTestProfilesConfig } from './next-step-test-support';
 import { buildDomainScopeFingerprints } from './next-step-test-support';
+import { readRulePackStageSha256 } from '../rule-pack/rule-pack-stage-digest';
 
 const TASK_ID = 'T-NEXT-1';
 const EXPECTED_SOURCE_RUNTIME_REBUILD_COMMAND = buildForcedSourceCheckoutRuntimeBuildCommand();
@@ -265,6 +265,7 @@ function seedRulePack(repoRoot: string, taskId: string, stage: 'TASK_ENTRY' | 'P
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage,
+        stage_sha256: readRulePackStageSha256(rulePackPath, stage),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
 }
@@ -302,6 +303,7 @@ function seedPostPreflightRulePack(repoRoot: string, taskId: string, preflightPa
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage: 'POST_PREFLIGHT',
+        stage_sha256: readRulePackStageSha256(rulePackPath, 'POST_PREFLIGHT'),
         preflight_path: normalizeForTimeline(preflightPath),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
@@ -427,69 +429,24 @@ afterEach(() => {
 });
 
 describe('gates/next-step provider and profile output', () => {
-    it('uses execution provider environment instead of source-of-truth metadata', () => {
-        const repoRoot = makeTempRepo();
-        writeJson(path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'init-answers.json'), {
-            SourceOfTruth: 'Claude'
+    for (const [source, env] of [
+        ['Qwen', { QWEN_CODE: '1', CODEX_HOME: '/tmp/codex-home' }],
+        ['Codex', { QWEN_CODE: '1' }],
+        ['Codex', {}],
+        ['Codex', { CLAUDECODE: '1', CODEX_HOME: '/tmp/codex-home' }],
+        ['Codex', { CLAUDECODE: '1', CODEX_THREAD_ID: 'thread-1' }]
+    ] as const) {
+        it(`requests the session name independently of ${source} and ${Object.keys(env).join(', ')}`, () => {
+            const repoRoot = makeTempRepo();
+            writeJson(path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'init-answers.json'), {
+                SourceOfTruth: source
+            });
+            const result = withProviderEnv(env, () => resolveNextStep({ taskId: TASK_ID, repoRoot }));
+            assert.equal(result.next_gate, 'enter-task-mode');
+            assert.ok(result.commands[0].command.includes('--provider "<provider>"'), result.commands[0].command);
+            assert.ok(result.reason.includes('own'), result.reason);
         });
-
-        const result = withProviderEnv({ GARDA_EXECUTION_PROVIDER: 'Codex' }, () => (
-            resolveNextStep({ taskId: TASK_ID, repoRoot })
-        ));
-
-        assert.equal(result.next_gate, 'enter-task-mode');
-        assert.ok(result.commands[0].command.includes('--provider "Codex"'));
-        assert.ok(!result.commands[0].command.includes('<'));
-        assert.ok(!result.commands[0].command.includes('--provider "Claude"'));
-    });
-
-    it('detects Qwen shell marker before Codex home fallback', () => {
-        const repoRoot = makeTempRepo();
-        writeJson(path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'init-answers.json'), {
-            SourceOfTruth: 'Qwen'
-        });
-
-        const result = withProviderEnv({ QWEN_CODE: '1', CODEX_HOME: '/tmp/codex-home' }, () => (
-            resolveNextStep({ taskId: TASK_ID, repoRoot })
-        ));
-
-        assert.equal(result.next_gate, 'enter-task-mode');
-        assert.ok(result.commands[0].command.includes('--provider "Qwen"'));
-        assert.ok(!result.commands[0].command.includes('--provider "Codex"'));
-    });
-
-    it('keeps explicit GARDA_EXECUTION_PROVIDER authoritative over provider markers', () => {
-        const repoRoot = makeTempRepo();
-
-        const result = withProviderEnv({ GARDA_EXECUTION_PROVIDER: 'Codex', QWEN_CODE: '1' }, () => (
-            resolveNextStep({ taskId: TASK_ID, repoRoot })
-        ));
-
-        assert.equal(result.next_gate, 'enter-task-mode');
-        assert.ok(result.commands[0].command.includes('--provider "Codex"'));
-        assert.ok(!result.commands[0].command.includes('--provider "Qwen"'));
-    });
-
-    it('does not fabricate a provider when execution provider is unavailable', () => {
-        const repoRoot = makeTempRepo();
-        const result = withProviderEnv({}, () => resolveNextStep({ taskId: TASK_ID, repoRoot }));
-        const expectedProviderReference = usesPowerShellEnvironmentSyntax()
-            ? '--provider "$env:GARDA_EXECUTION_PROVIDER"'
-            : '--provider "$GARDA_EXECUTION_PROVIDER"';
-
-        assert.equal(result.next_gate, 'enter-task-mode');
-        assert.ok(result.reason.includes('GARDA_EXECUTION_PROVIDER'));
-        assert.ok(result.commands[0].command.includes(expectedProviderReference));
-        assert.ok(!result.commands[0].command.includes('--provider "Codex"'));
-        assert.ok(!result.commands[0].command.includes('<'));
-    });
-
-    it('prints provider environment syntax for the shell that will run the command', () => {
-        assert.equal(usesPowerShellEnvironmentSyntax({}, 'win32'), true);
-        assert.equal(usesPowerShellEnvironmentSyntax({ MSYSTEM: 'MINGW64' }, 'win32'), false);
-        assert.equal(usesPowerShellEnvironmentSyntax({ TERM: 'cygwin' }, 'win32'), false);
-        assert.equal(usesPowerShellEnvironmentSyntax({}, 'linux'), false);
-    });
+    }
 
     it('reports stale source runtime as a first-class remediation before classify-change', () => {
         const repoRoot = makeTempRepo();
@@ -502,7 +459,7 @@ describe('gates/next-step provider and profile output', () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
         const text = formatNextStepText(result);
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'source-runtime-remediation');
         assert.equal(result.commands[0].command, EXPECTED_SOURCE_RUNTIME_REBUILD_COMMAND);
         assert.ok(result.reason.includes("intended gate 'classify-change'"));
@@ -510,7 +467,8 @@ describe('gates/next-step provider and profile output', () => {
         assert.ok(result.reason.includes('build-script and publish-runtime reuse cannot leave stale runtime evidence in place'));
         assert.ok(result.reason.includes('Generated runtime file is older than source: src/app.ts newer than dist/src/app.js'));
         assert.ok(text.includes('NextGate: source-runtime-remediation'));
-        assert.ok(text.includes(`Rebuild source-checkout runtime: ${EXPECTED_SOURCE_RUNTIME_REBUILD_COMMAND}`));
+        assert.ok(text.includes(`  Command: ${EXPECTED_SOURCE_RUNTIME_REBUILD_COMMAND}\n`));
+        assert.ok(text.includes('  Rebuild source-checkout runtime: the Command under Next action above'));
     });
 
     it('does not report source runtime remediation before classify-change when generated runtime is clean', () => {
@@ -538,7 +496,7 @@ describe('gates/next-step provider and profile output', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'source-runtime-remediation');
         assert.equal(result.commands[0].command, EXPECTED_SOURCE_RUNTIME_REBUILD_COMMAND);
         assert.ok(result.reason.includes("intended gate 'load-rule-pack'"));
@@ -554,7 +512,7 @@ describe('gates/next-step provider and profile output', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'source-runtime-remediation');
         assert.equal(result.commands[0].command, EXPECTED_SOURCE_RUNTIME_REBUILD_COMMAND);
         assert.ok(result.reason.includes("intended gate 'build-review-context'"));
@@ -573,7 +531,7 @@ describe('gates/next-step provider and profile output', () => {
             ''
         ].join('\n'), 'utf8');
 
-        const result = withProviderEnv({ GARDA_EXECUTION_PROVIDER: 'Codex' }, () => (
+        const result = withProviderEnv({}, () => (
             resolveNextStep({ taskId: TASK_ID, repoRoot })
         ));
 

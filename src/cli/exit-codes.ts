@@ -31,6 +31,7 @@ const LOCK_CONTENTION_PATTERNS: ReadonlyArray<string | RegExp> = [
 ];
 
 const PRECONDITION_PATTERNS: ReadonlyArray<string | RegExp> = [
+    'No write permission for this folder:',
     'Deployed bundle not found:',
     'Garda runtime build output not found',
     'Source Parity Violation:',
@@ -76,29 +77,4 @@ export function classifyErrorExitCode(error: unknown): number {
     if (matchesAny(message, VALIDATION_PATTERNS))       return EXIT_VALIDATION_FAILURE;
 
     return EXIT_GENERAL_FAILURE;
-}
-
-export function exitCodeLabel(code: number): string {
-    switch (code) {
-        case EXIT_SUCCESS:
-            return 'SUCCESS';
-        case EXIT_GENERAL_FAILURE:
-            return 'GENERAL_FAILURE';
-        case EXIT_USAGE_ERROR:
-            return 'USAGE_ERROR';
-        case EXIT_GATE_FAILURE:
-            return 'GATE_FAILURE';
-        case EXIT_VALIDATION_FAILURE:
-            return 'VALIDATION_FAILURE';
-        case EXIT_LOCK_CONTENTION:
-            return 'LOCK_CONTENTION';
-        case EXIT_PRECONDITION_FAILURE:
-            return 'PRECONDITION_FAILURE';
-        case EXIT_OFFLINE_BLOCKED:
-            return 'OFFLINE_BLOCKED';
-        case EXIT_SIGNAL_INTERRUPT:
-            return 'SIGNAL_INTERRUPT';
-        default:
-            return `EXIT_${code}`;
-    }
 }

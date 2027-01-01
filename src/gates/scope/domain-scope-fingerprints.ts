@@ -1,3 +1,5 @@
+import { hasGitWorktreeMetadata } from '../../core/git-helpers';
+import { readHeadSha } from '../workspace/workspace-git-head';
 import { declaredFileRole, isTestScopePath } from '../../core/file-role-bindings';
 import {
     readStagedBlobFingerprints,
@@ -78,6 +80,15 @@ function classifyDomainFile(
     return 'implementation';
 }
 
+/** A document that is itself the subject of review must keep its live binding. */
+export function supportingDocuments(repoRoot: string, snapshot: DomainScopeFingerprints | null): string[] {
+    const domains = snapshot?.domains;
+    if (!domains?.docs.changed_files.length || !domains.docs.scope_sha256
+        || ![domains.implementation, domains.config, domains.test].some(d => d.changed_files.length && d.scope_sha256)) return [];
+    const config = getClassificationConfig(repoRoot);
+    return domains.docs.changed_files.filter(file => classifyDomainFile(file, config) === 'docs');
+}
+
 function buildScopeFingerprintEntry(
     repoRoot: string,
     detectionSource: string,
@@ -123,9 +134,6 @@ export function buildDomainScopeFingerprints(options: {
     const includeUntracked = options.includeUntracked === true;
     const useStaged = ['git_staged_only', 'git_staged_plus_untracked'].includes(detectionSource);
     const changedFiles = canonicalPathList(options.changedFiles.map((entry) => normalizePath(entry)).filter(Boolean));
-    const stagedBlobFingerprints = useStaged
-        ? readStagedBlobFingerprints(options.repoRoot, changedFiles)
-        : undefined;
     const classificationConfig = options.classificationConfig || getClassificationConfig(options.repoRoot);
     const byDomain = new Map<DomainScopeName, string[]>(
         DOMAIN_SCOPE_NAMES.map((domain) => [domain, []])
@@ -133,6 +141,11 @@ export function buildDomainScopeFingerprints(options: {
     for (const changedFile of changedFiles) {
         byDomain.get(classifyDomainFile(changedFile, classificationConfig))?.push(changedFile);
     }
+    let docsBase: string | null = null;
+    if (byDomain.get('docs')?.length && hasGitWorktreeMetadata(options.repoRoot)) {
+        try { docsBase = readHeadSha(options.repoRoot) ?? null; } catch { /* No stable base. */ }
+    }
+    const stagedBlobFingerprints = useStaged ? readStagedBlobFingerprints(options.repoRoot, changedFiles) : undefined;
     const domains = Object.fromEntries(
         DOMAIN_SCOPE_NAMES.map((domain) => [
             domain,
@@ -158,6 +171,10 @@ export function buildDomainScopeFingerprints(options: {
             code_review_scope_sha256: null
         }
     };
+    if (docsBase) {
+        try { if (readHeadSha(options.repoRoot) === docsBase) fingerprints.docs_base_head = docsBase; }
+        catch { /* Without a base, a missing document cannot be treated as reverted. */ }
+    }
     const legacyPreflight = {
         detection_source: detectionSource,
         include_untracked: includeUntracked,
@@ -215,6 +232,8 @@ export function normalizeDomainScopeFingerprints(value: unknown): DomainScopeFin
         detection_source: String(value.detection_source || '').trim().toLowerCase() || 'git_auto',
         include_untracked: value.include_untracked === true,
         use_staged: value.use_staged === true,
+        ...(typeof value.docs_base_head === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(value.docs_base_head)
+            ? { docs_base_head: value.docs_base_head } : {}),
         domains: Object.fromEntries(
             DOMAIN_SCOPE_NAMES.map((domain) => [domain, normalizeDomainScopeFingerprintEntry(domainsRecord[domain])])
         ) as Record<DomainScopeName, DomainScopeFingerprintEntry>,
@@ -298,6 +317,27 @@ export function reviewContextLaneScopeMatchesCurrentPreflight(
         contextDomainScopeFingerprints,
         currentDomainScopeFingerprints
     ]);
+}
+
+/** The content of every changed file that is not a test, documents and settings included; null when none was recorded. */
+export function getNonTestScopeContentSha256(fingerprints: unknown): string | null {
+    const nonTestDomains = DOMAIN_SCOPE_NAMES.filter((domain) => domain !== 'test');
+    const normalized = normalizeDomainScopeFingerprints(fingerprints);
+    if (!normalized || nonTestDomains.some((domain) => !normalized.domains[domain].scope_content_sha256)) {
+        return null;
+    }
+    return getCombinedDomainScopeFingerprint(normalized, nonTestDomains)?.scope_content_sha256 ?? null;
+}
+
+/** Whether a reused review receipt shows that task files changed after the review it reuses. Closeout files do not count. */
+export function taskFilesChangedSinceReusedReview(receipt: Record<string, unknown>): boolean {
+    const reviewed = normalizeDomainScopeFingerprints(receipt.reused_from_domain_scope_fingerprints);
+    const current = normalizeDomainScopeFingerprints(receipt.domain_scope_fingerprints);
+    if (receipt.reused_existing_review !== true || !reviewed || !current) return false;
+    return DOMAIN_SCOPE_NAMES.some((domain) => {
+        const [before, after] = [reviewed.domains[domain].scope_content_sha256, current.domains[domain].scope_content_sha256];
+        return domain !== 'closeout' && !!before && !!after && before !== after;
+    });
 }
 
 export function getCombinedDomainScopeFingerprint(

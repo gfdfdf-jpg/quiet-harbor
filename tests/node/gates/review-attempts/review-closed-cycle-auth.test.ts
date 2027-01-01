@@ -9,7 +9,7 @@ import { resolveClosedReviewAuthentication, encodeClosedReviewEnvelope, decodeCl
     from '../../../../src/gates/review-attempts/review-closed-cycle-auth';
 
 for (const throughAlias of [false, true]) {
-    test(`native producer and observed reader retain the same worktree authentication${throughAlias ? ' through a real directory alias' : ''}`, t => {
+    test(`the publisher and the reader use the same worktree signature${throughAlias ? ' through a directory link' : ''}`, t => {
         const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-closed-auth-'));
         t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
         const root = path.join(parent, 'repository');

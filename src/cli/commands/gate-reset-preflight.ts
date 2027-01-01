@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { isPathRealpathInsideRoot, joinOrchestratorPath } from '../../core/orchestrator-paths';
 import { isCanonicalTaskId } from '../../core/task-ids';
-import { inspectTaskEventFile } from '../../gate-runtime/task-events';
+import { inspectTaskEventFile, isAuthenticatedTaskHistoryStatus } from '../../gate-runtime/task-events';
 import { parseOptions } from './cli-parsing';
 
 type OptionDefinitions = Parameters<typeof parseOptions>[1];
@@ -56,7 +56,8 @@ function resetStillExplainsMissingPreflight(repoRoot: string, taskId: string): b
     });
     // Missing is the normal state immediately after reset. Do not infer anything from
     // an unreadable, legacy, or otherwise unauthenticated timeline.
-    return inspection.status === 'MISSING' || (inspection.status === 'PASS' && !superseded);
+    // onIntegrityEvent visits signed events only, so a legacy-prefixed history is a genuine PASS here.
+    return inspection.status === 'MISSING' || (isAuthenticatedTaskHistoryStatus(inspection.status) && !superseded);
 }
 
 /** Claim a reset only when its report and the current task history support it. */

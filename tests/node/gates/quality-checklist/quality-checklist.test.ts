@@ -1,6 +1,12 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import {
+    buildDefaultOptionalQualityChecksConfig,
+    buildOptionalQualityChecksRuleSetDiagnostics,
+    formatOptionalQualityChecksRuleSetDiagnostics
+} from '../../../../src/core/optional-quality-checks';
 import { createHash } from 'node:crypto';
+import { appendTaskEvent } from '../../../../src/gate-runtime/task-events';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -15,6 +21,7 @@ import {
     buildQualityChecklistArtifact,
     buildQualityChecklistAnswersTemplate,
     buildQualityChecklistCadenceSkipArtifact,
+    formatQualityChecklistResult,
     materializeQualityChecklistAnswersTemplate
 } from '../../../../src/gates/quality-checklist';
 import {
@@ -27,6 +34,8 @@ import {
     createGateFixture,
     writeGateFixturePreflight
 } from '../../gate-fixtures';
+import { runIntermediateCommandCommand } from '../../../../src/cli/commands/gate-flows/command-run/command-run-flow';
+import { resolveNextStep } from '../next-step/next-step-test-support';
 import { handleWorkflow } from '../../../../src/cli/commands/workflow-command';
 import { runClassifyChangeCommand } from '../../../../src/cli/commands/gates';
 import { executeValidationRecipe } from '../../../../src/gates/project-validation/execution';
@@ -34,6 +43,7 @@ import { evaluateValidationAttempt } from '../../../../src/gates/project-validat
 import { createTempRepo, initializeGitRepo, loadTaskEntryRulePack, runEnterTaskMode, runHandshakeForTask, runShellSmokeForTask, seedInitAnswers, seedTaskQueue }
     from '../../cli/commands/gates/preflight/gates-preflight-fixtures';
 import { removeTempRepoWithRetry } from '../../cli/commands/gate-test-repo-bootstrap';
+import { loadPostPreflightRulePack } from '../../cli/commands/gate-test-seed-helpers';
 
 function declaredQualityFixture(mode = 'passed', targetlessMode?: string, optionalChecksEnabled = true) {
     const root = createTempRepo(), orchestratorRoot = path.join(root, 'garda-agent-orchestrator');
@@ -45,7 +55,8 @@ function declaredQualityFixture(mode = 'passed', targetlessMode?: string, option
     fs.mkdirSync(path.dirname(configPath), { recursive: true }); fs.writeFileSync(configPath, JSON.stringify(config));
     fs.mkdirSync(path.join(root, 'src/security'), { recursive: true });
     fs.writeFileSync(path.join(root, 'src/security/evidence.ts'), 'export const boundary = 1;\n');
-    fs.writeFileSync(path.join(root, 'RootSuite'), 'declared source with unknown syntax');
+    // Keep the intended bound control while exercising recipe evidence with unknown syntax.
+    fs.writeFileSync(path.join(root, 'RootSuite'), 'declared source with unknown syntax: opaque-1\n');
     fs.writeFileSync(path.join(root, 'driver'), 'process.stdout.write(process.argv[2]==="opaque"?"unknown success":"TAP version 13\\n"+(process.argv[2]==="failed"?"not ok":"ok")+" 1 - declared case\\n1..1\\n");process.exitCode=process.argv[2]==="failed"?7:0;');
     const recipe = { id: 'neutral', purpose: 'test', executable: process.execPath,
         argv: ['driver', mode, { target: 'opaque-1' }], cwd: '.', environment: {},
@@ -221,6 +232,40 @@ function buildPassAnswersForRuleIds(ruleIds: readonly string[]): Array<Record<st
     }));
 }
 
+/** A task whose change holds code, its test and a document, classified by the real gate. */
+function changedTestFixture(taskId: string) {
+    const repoRoot = createTempRepo();
+    const write = (file: string, text: string) => {
+        fs.mkdirSync(path.dirname(path.join(repoRoot, file)), { recursive: true });
+        fs.writeFileSync(path.join(repoRoot, file), text);
+    };
+    const configPath = path.join(repoRoot, 'garda-agent-orchestrator/live/config/workflow-config.json');
+    const config = buildDefaultWorkflowConfig();
+    config.optional_quality_checks.enabled = true;
+    fs.mkdirSync(path.dirname(configPath), { recursive: true });
+    fs.writeFileSync(configPath, JSON.stringify(config));
+    const changedFiles = ['src/gates/review-context/total.ts', 'tests/total.test.ts', 'docs/total.md'];
+    for (const file of changedFiles) write(file, 'before\n');
+    fs.appendFileSync(path.join(repoRoot, '.gitignore'), '\nTASK.md\ngarda-agent-orchestrator/\n');
+    seedInitAnswers(repoRoot);
+    seedTaskQueue(repoRoot, taskId);
+    initializeGitRepo(repoRoot);
+    runEnterTaskMode({ repoRoot, taskId, taskSummary: 'Round the total', provider: 'Codex' });
+    loadTaskEntryRulePack(repoRoot, taskId);
+    runHandshakeForTask(repoRoot, taskId);
+    runShellSmokeForTask(repoRoot, taskId);
+    for (const file of changedFiles) write(file, 'after\n');
+    const preflightPath = path.join(repoRoot, `garda-agent-orchestrator/runtime/reviews/${taskId}-preflight.json`);
+    const answersPath = path.join(repoRoot, `garda-agent-orchestrator/runtime/tmp/${taskId}-quality-checklist-answers.json`);
+    const refresh = () => {
+        runClassifyChangeCommand({ repoRoot, taskId, taskIntent: 'Round the total', outputPath: preflightPath, changedFiles, emitMetrics: false });
+        return materializeQualityChecklistAnswersTemplate({ repoRoot, taskId, preflightPath, answersPath }).template;
+    };
+    const save = (template: ReturnType<typeof refresh>) => fs.writeFileSync(answersPath, JSON.stringify(template, null, 2) + '\n');
+    const open = (template: ReturnType<typeof refresh>) => template.answers.filter(answer => !answer.status).map(answer => answer.rule_id).sort();
+    return { repoRoot, taskId, write, refresh, save, open, answersPath, preflightPath };
+}
+
 function buildTrustBoundaryAnswer(): Record<string, unknown> {
     const scenario = 'rejects stale trust-boundary evidence';
     return {
@@ -351,6 +396,39 @@ describe('quality-checklist gate', () => {
         }
         assert.deepEqual(states, [['PENDING', 'OBSERVED'], ['PENDING', 'REJECTED']]);
     });
+
+    it('explains what is ready and what Garda awaits without presenting review readiness as a final PASS', async () => {
+        const awaitsReview = /^ValidationAwaits: the independent review must still confirm what each selected case proves\. .*semantic=PENDING_INDEPENDENT_REVIEW and status PENDING_VALIDATION, also after the review, so it is not a final PASS\. .*goes stale: rerun next-step and record the checklist again\.$/u;
+        const assertPendingValidationOutput = (lines: string[], execution: string, meaning: RegExp) => {
+            assert.equal(lines[0], 'QUALITY_CHECKLIST_STRUCTURAL_READY_VALIDATION_PENDING');
+            assert.ok(lines.includes('Status: PENDING_VALIDATION'));
+            assert.ok(lines.includes('Outcome: INFO'));
+            assert.ok(!lines.some(line => line === 'QUALITY_CHECKLIST_PASSED' || line === 'Status: PASS' || line === 'Outcome: PASS'));
+            assert.ok(lines.includes(`ValidationPhases: structural=BOUND; execution=${execution}; semantic=PENDING_INDEPENDENT_REVIEW`));
+            assert.ok(lines.includes('ValidationReady: the source/case references of the trust-boundary matrix are bound to the current preflight.'));
+            assert.match(lines.find(line => line.startsWith('ValidationExecution: ')) ?? '', meaning);
+            assert.match(lines.find(line => line.startsWith('ValidationAwaits: ')) ?? '', awaitsReview);
+        };
+        const f = declaredQualityFixture();
+        try {
+            assertPendingValidationOutput(formatQualityChecklistResult(f.artifact()), 'PENDING',
+                /no run of the selected cases is recorded for the current preflight yet\. Garda waits for that run through gate run-intermediate-command; after it, rerun next-step: this record then goes stale/u);
+            await f.execute();
+            assertPendingValidationOutput(formatQualityChecklistResult(f.artifact()), 'OBSERVED',
+                /the selected cases ran on the current preflight and their output is retained\. This proves execution only, not what each case checks\.$/u);
+            fs.appendFileSync(path.join(f.repoRoot, 'RootSuite'), '\nchanged after validation\n');
+            const stale = formatQualityChecklistResult(f.artifact());
+            assert.equal(stale[0], 'QUALITY_CHECKLIST_CONFIG_ERROR');
+            assert.ok(stale.some(line => line.includes('Project validation quality rejected:')));
+            assert.ok(!stale.some(line => line.startsWith('Validation')), 'stale evidence must not report ready phases');
+        } finally { f.cleanup(); }
+        const failed = declaredQualityFixture('failed');
+        try {
+            await failed.execute();
+            assertPendingValidationOutput(formatQualityChecklistResult(failed.artifact()), 'REJECTED',
+                /the recorded run does not count\. Garda waits for a genuine fresh run of the selected cases/u);
+        } finally { failed.cleanup(); }
+    });
     it('ships enabled universal baseline prompts and excludes project-local rule classes', () => {
         const rulesById = new Map(DEFAULT_OPTIONAL_QUALITY_CHECK_RULES.map((rule) => [rule.id, rule]));
 
@@ -441,6 +519,27 @@ describe('quality-checklist gate', () => {
                     .sort(),
                 [...OPS_SHELL_QUALITY_RULE_IDS, TRUST_BOUNDARY_ANALYSIS_RULE_ID].sort()
             );
+        } finally {
+            fixture.cleanup();
+        }
+    });
+
+    it('names an empty workflow config once and without an internal error', () => {
+        const fixture = createGateFixture({ taskId: 'T-quality-null-config' });
+        try {
+            const workflowConfigPath = path.join(fixture.orchestratorRoot, 'live', 'config', 'workflow-config.json');
+            const preflightPath = writeGateFixturePreflight(fixture);
+            fs.writeFileSync(workflowConfigPath, 'null\n', 'utf8');
+            const artifact = buildQualityChecklistArtifact({
+                repoRoot: fixture.repoRoot,
+                taskId: fixture.taskId,
+                preflightPath,
+                answers: buildPassAnswers()
+            });
+            assert.equal(artifact.status, 'CONFIG_ERROR');
+            assert.equal(artifact.outcome, 'FAIL');
+            assert.deepEqual(artifact.violations,
+                [`Workflow config is not valid JSON object: ${workflowConfigPath.replace(/\\/gu, '/')}.`]);
         } finally {
             fixture.cleanup();
         }
@@ -937,6 +1036,17 @@ describe('quality-checklist gate', () => {
         }
     });
 
+    it('refuses an empty or unusable matrix, whatever the status of the answer', (t) => {
+        const fixture = declaredQualityFixture();
+        t.after(() => fixture.cleanup());
+        for (const status of ['PASS', 'WARN']) for (const matrix of [[], [null], [{}]]) {
+            const artifact = fixture.artifact(fixture.answers.map(answer => answer.rule_id === TRUST_BOUNDARY_ANALYSIS_RULE_ID
+                ? { ...answer, status, trust_boundary_matrix: matrix } : answer) as never);
+            assert.equal(artifact.status, 'CONFIG_ERROR');
+            assert.ok(artifact.violations.some(violation => violation.includes(TRUST_BOUNDARY_ANALYSIS_RULE_ID)), artifact.violations.join('\n'));
+        }
+    });
+
     it('records WARN output and returns gate success', () => {
         const fixture = createGateFixture({ taskId: 'T-quality-warn' });
         try {
@@ -1187,7 +1297,7 @@ describe('quality-checklist gate', () => {
         }
     });
 
-    it('preserves filled repair answers across repeated materialization and coherent preflight refresh', () => {
+    it('keeps filled repair drafts across a changed coherent preflight without retaining stale PASS', () => {
         const fixture = createGateFixture({ taskId: 'T-quality-repair-restart-preservation' });
         try {
             const preflightPath = writeGateFixturePreflight(fixture);
@@ -1236,7 +1346,7 @@ describe('quality-checklist gate', () => {
                 answersPath
             });
             assert.equal(rebound.status, 'repair_created');
-            assert.ok(rebound.template.answers.every((answer) => answer.status === 'PASS'));
+            assert.ok(rebound.template.answers.every((answer) => answer.status === ''));
             assert.ok(rebound.template.answers.every((answer) => answer.answer.startsWith('Repair answer for ')));
             const reboundBytes = fs.readFileSync(repairPath, 'utf8');
             const binding = JSON.parse(fs.readFileSync(`${repairPath}.binding.json`, 'utf8')) as {
@@ -1260,7 +1370,7 @@ describe('quality-checklist gate', () => {
                 answersPath: repairPath,
                 emitMetrics: false
             });
-            assert.equal(checklistResult.exitCode, 0);
+            assert.notEqual(checklistResult.exitCode, 0, 'draft answers require fresh confirmation for changed scope');
         } finally {
             fixture.cleanup();
         }
@@ -1594,7 +1704,7 @@ describe('quality-checklist gate', () => {
         }
     });
 
-    it('preserves materialized answers when refreshing a stale preflight binding with the same active rules', () => {
+    it('revalidates materialized answers for changed scope and preserves them for authenticated unchanged scope', () => {
         const fixture = createGateFixture({ taskId: 'T-quality-stale-answers-template' });
         try {
             const preflightPath = writeGateFixturePreflight(fixture);
@@ -1635,13 +1745,154 @@ describe('quality-checklist gate', () => {
             });
             assert.equal(refreshed.status, 'refreshed');
             assert.notEqual(refreshed.template.preflight_sha256, originalTemplate.preflight_sha256);
-            assert.ok(refreshed.template.answers.every((answer) => answer.status === 'PASS'));
+            assert.ok(refreshed.template.answers.every((answer) => answer.status === ''));
             assert.ok(refreshed.template.answers.every((answer) => answer.answer.startsWith('Preserved answer for ')));
-            assert.deepEqual(refreshed.template.answers[0].evidence_files, [
-                'tests/node/gates/quality-checklist/quality-checklist.test.ts'
-            ]);
+            assert.equal(refreshed.template.answers[0].evidence_files, undefined);
+
+            // A new preflight may change metadata without changing code, tests or task criteria.
+            const recordClassification = () => appendTaskEvent(fixture.orchestratorRoot, fixture.taskId,
+                'PREFLIGHT_CLASSIFIED', 'INFO', 'Authenticated classification for the unchanged scope.', {
+                    output_sha256: createHash('sha256').update(fs.readFileSync(preflightPath)).digest('hex'),
+                    scope_content_sha256: 'a'.repeat(64), task_criteria_sha256: 'b'.repeat(64)
+                }, { actor: 'gate', passThru: false });
+            recordClassification();
+            const validated = refreshed.template;
+            validated.answers = validated.answers.map(answer => ({ ...answer, status: 'PASS' }));
+            fs.writeFileSync(answersPath, JSON.stringify(validated, null, 2) + '\n');
+            preflight.timestamp_utc = new Date().toISOString();
+            fs.writeFileSync(preflightPath, JSON.stringify(preflight, null, 2) + '\n');
+            recordClassification();
+            const unchanged = materializeQualityChecklistAnswersTemplate({
+                repoRoot: fixture.repoRoot, taskId: fixture.taskId, preflightPath, answersPath
+            });
+            assert.equal(unchanged.status, 'refreshed');
+            assert.ok(unchanged.template.answers.every(answer => answer.status === 'PASS'));
         } finally {
             fixture.cleanup();
+        }
+    });
+
+    it('asks again only what a change reaches: two questions for tests, all for anything else, none without a change', () => {
+        const { repoRoot, taskId, write, refresh, save, open, answersPath, preflightPath } = changedTestFixture('T-quality-test-only-change');
+        try {
+            const answerAll = (template: ReturnType<typeof refresh>) => {
+                template.answers = template.answers.map(answer => answer.status ? answer : { rule_id: answer.rule_id, status: 'PASS',
+                    answer: `Checked ${answer.rule_id}.` });
+                save(template);
+                return template;
+            };
+            const allRules = open(refresh());
+            assert.ok(allRules.length > 2 && allRules.includes('test_verification_scope') && allRules.includes(TRUST_BOUNDARY_ANALYSIS_RULE_ID));
+            const first = answerAll(refresh());
+
+            // Nothing changed: every answer stays as it is.
+            const unchanged = refresh();
+            assert.deepEqual(unchanged.answers, first.answers);
+
+            for (const text of ['one more case\n', 'another case\n']) {
+                write('tests/total.test.ts', text);
+                const refreshed = refresh();
+                assert.deepEqual(open(refreshed), ['test_verification_scope', TRUST_BOUNDARY_ANALYSIS_RULE_ID].sort());
+                assert.ok(refreshed.answers.every(answer => answer.answer === `Checked ${answer.rule_id}.`));
+                const kept = refreshed.answers.filter(answer => answer.status);
+                assert.equal(kept.length, allRules.length - 2);
+                // A kept answer names the preflight it was given for, also after the second test change.
+                assert.ok(kept.every(answer => answer.taken_over_from?.preflight_sha256 === unchanged.preflight_sha256));
+                assert.ok(refreshed.answers.every(answer => Boolean(answer.status) === Boolean(answer.taken_over_from)));
+                loadPostPreflightRulePack(repoRoot, taskId, preflightPath);
+                const route = resolveNextStep({ repoRoot, taskId });
+                assert.equal(route.next_gate, 'quality-checklist', route.reason);
+                const asked = route.reason.split('Read-only active questions: ')[1].split('. Complete active-question reference')[0];
+                assert.deepEqual(asked.split(' | ').map(question => question.split(':')[0]).sort(), open(refreshed));
+                assert.match(route.reason, /Complete only the pending rules [^:]+: fill in their status and answer in/u);
+                answerAll(refreshed);
+            }
+
+            // The recorded checklist says which answers were taken over; a rewritten one is a new answer.
+            const template = JSON.parse(fs.readFileSync(answersPath, 'utf8')) as ReturnType<typeof refresh>;
+            const rewritten = template.answers.find(answer => answer.taken_over_from)!;
+            rewritten.answer = 'Checked again after the test change.';
+            const recorded = buildQualityChecklistArtifact({ repoRoot, taskId, preflightPath, answers: template.answers }).answers;
+            assert.deepEqual(recorded.filter(answer => !answer.taken_over_from).map(answer => answer.rule_id).sort(),
+                ['test_verification_scope', TRUST_BOUNDARY_ANALYSIS_RULE_ID, rewritten.rule_id].sort());
+
+            // A document is no test, so it reopens every question just like code.
+            for (const file of ['src/gates/review-context/total.ts', 'docs/total.md']) {
+                write(file, 'changed again\n');
+                const refreshed = refresh();
+                assert.deepEqual(open(refreshed), allRules, file);
+                assert.ok(refreshed.answers.every(answer => !answer.taken_over_from), file);
+                answerAll(refreshed);
+            }
+        } finally {
+            removeTempRepoWithRetry(repoRoot);
+        }
+    });
+
+    it('asks an answer that required an action again after a test-only change and lets the task go on', async () => {
+        const { repoRoot, taskId, write, refresh, save, open, answersPath, preflightPath } = changedTestFixture('T-quality-open-action-change');
+        try {
+            const imports = "import assert from 'node:assert/strict';\nimport { it } from 'node:test';\n";
+            const testCase = (name: string) => `it('${name}', () => { assert.throws(() => { throw new Error('stale'); }); });\n`;
+            const boundary = 'rejects stale trust-boundary evidence';
+            write('tests/total.test.ts', imports + testCase(boundary));
+            const trust = buildTrustBoundaryAnswer(), matrix = trust.trust_boundary_matrix as Array<Record<string, unknown>>;
+            trust.evidence_files = ['src/gates/review-context/total.ts'];
+            matrix[0].negative_paths = [{ kind: 'stale', scenario: boundary, expected_behavior: 'Reject the stale total.',
+                evidence_files: [`tests/total.test.ts#${boundary}`] }];
+            const answer = (template: ReturnType<typeof refresh>, exceptions: Record<string, object> = {}) => save({ ...template,
+                answers: template.answers.map(entry => entry.status ? entry : { rule_id: entry.rule_id, status: 'PASS',
+                    answer: `Checked ${entry.rule_id}.`, ...(entry.rule_id === TRUST_BOUNDARY_ANALYSIS_RULE_ID ? trust : {}), ...exceptions[entry.rule_id] }) });
+            const record = () => runQualityChecklistCommand({ repoRoot, taskId, preflightPath, answersPath, emitMetrics: false });
+
+            answer(refresh(), { size_growth: { status: 'WARN' }, code_simplification: { status: 'ACTION_REQUIRED',
+                answer: 'The rounding helper has no test.', actions_required: ['Add a rounding case to tests/total.test.ts.'] } });
+            loadPostPreflightRulePack(repoRoot, taskId, preflightPath);
+            assert.notEqual(record().exitCode, 0);
+
+            write('tests/total.test.ts', imports + testCase(boundary) + testCase('rejects a stale rounding total'));
+            const refreshed = refresh();
+            loadPostPreflightRulePack(repoRoot, taskId, preflightPath);
+            const expected = ['code_simplification', 'test_verification_scope', TRUST_BOUNDARY_ANALYSIS_RULE_ID].sort();
+            assert.deepEqual(open(refreshed), expected);
+            assert.equal(refreshed.answers.find(entry => entry.rule_id === 'size_growth')?.status, 'WARN');
+            const cleared = refreshed.answers.find(entry => entry.rule_id === 'code_simplification');
+            assert.equal(cleared?.answer, 'The rounding helper has no test.');
+            assert.equal(cleared?.actions_required, undefined);
+            const route = resolveNextStep({ repoRoot, taskId });
+            assert.equal(route.next_gate, 'quality-checklist', route.reason);
+            const named = /Complete only the pending rules ([^:]+): fill in their status and answer in/u.exec(route.reason)?.[1] ?? '';
+            assert.deepEqual((named.match(/[a-z_]+/gu) ?? []).sort(), expected, route.reason);
+
+            answer(refreshed);
+            const run = resolveNextStep({ repoRoot, taskId });
+            assert.equal(run.next_gate, 'run-intermediate-command', run.reason);
+            const testContext = process.env.NODE_TEST_CONTEXT;
+            delete process.env.NODE_TEST_CONTEXT;
+            try {
+                const focused = await runIntermediateCommandCommand({ repoRoot, taskId, preflightPath, commandSource: 'targeted-test',
+                    command: 'node --test tests/total.test.ts',
+                    selectedCases: [{ source: 'tests/total.test.ts', case_id: boundary, selector: 'tests/total.test.ts' }] });
+                assert.equal(focused.exitCode, 0, focused.outputLines.join('\n'));
+            } finally {
+                if (testContext !== undefined) process.env.NODE_TEST_CONTEXT = testContext;
+            }
+            const recording = resolveNextStep({ repoRoot, taskId });
+            assert.equal(recording.next_gate, 'quality-checklist', recording.reason);
+            assert.match(recording.commands[0].command, /gate quality-checklist /u);
+            const recorded = record();
+            assert.equal(recorded.exitCode, 0, recorded.outputLines.join('\n'));
+            const next = resolveNextStep({ repoRoot, taskId });
+            assert.equal(next.next_gate, 'compile-gate', next.reason);
+
+            // A passing verdict beside an open action is asked again too.
+            const template = JSON.parse(fs.readFileSync(answersPath, 'utf8')) as ReturnType<typeof refresh>;
+            template.answers.find(entry => entry.rule_id === 'size_growth')!.actions_required = ['Split the test file.'];
+            save(template);
+            write('tests/total.test.ts', imports + testCase(boundary));
+            assert.deepEqual(open(refresh()), ['size_growth', 'test_verification_scope', TRUST_BOUNDARY_ANALYSIS_RULE_ID].sort());
+        } finally {
+            removeTempRepoWithRetry(repoRoot);
         }
     });
 
@@ -2070,7 +2321,7 @@ describe('quality-checklist gate', () => {
                 answersPath
             });
             assert.equal(refreshed.status, 'refreshed');
-            assert.equal(refreshed.template.answers[0].status, 'PASS');
+            assert.equal(refreshed.template.answers[0].status, '');
             assert.equal(refreshed.template.answers[0].answer, 'This valid stale answer should survive rebinding.');
             assert.equal(refreshed.template.answers[1].status, '');
             assert.equal(refreshed.template.answers[1].answer, '');
@@ -2585,6 +2836,29 @@ describe('quality-checklist gate', () => {
         }
     });
 
+    it('keeps stale baseline metadata out of diagnostics when all enabled rule ids survive', () => {
+        const config = { ...buildDefaultOptionalQualityChecksConfig(), baseline_version: '2026-06-26.t843' };
+        const diagnostics = buildOptionalQualityChecksRuleSetDiagnostics(config);
+        assert.equal(diagnostics.staleBaselineVersion, true);
+        assert.deepEqual(diagnostics.droppedEnabledRuleIds, []);
+        assert.equal(formatOptionalQualityChecksRuleSetDiagnostics(config), null);
+    });
+
+    it('still diagnoses a raw rule set that lost a shipped enabled rule', () => {
+        const defaults = buildDefaultOptionalQualityChecksConfig();
+        const config = { ...defaults, rules: defaults.rules.filter((rule) => rule.id !== 'duplicated_logic_contracts') };
+        const diagnostics = buildOptionalQualityChecksRuleSetDiagnostics(config);
+        assert.deepEqual(diagnostics.droppedEnabledRuleIds, []);
+        assert.notEqual(diagnostics.rawEnabledRuleIds.length, diagnostics.canonicalEnabledRuleIds.length);
+        assert.match(formatOptionalQualityChecksRuleSetDiagnostics(config) || '', /Canonical enabled quality-check rule ids: .*duplicated_logic_contracts/u);
+    });
+
+    it('does not diagnose a config without a rule list, which uses the shipped defaults', () => {
+        for (const config of [undefined, {}, { enabled: true }]) {
+            assert.equal(formatOptionalQualityChecksRuleSetDiagnostics(config), null, JSON.stringify(config));
+        }
+    });
+
     it('explains stale materialized rule-set mismatch before unknown moved-rule answers', () => {
         const fixture = createGateFixture({ taskId: 'T-quality-stale-moved-rules' });
         try {
@@ -2615,7 +2889,7 @@ describe('quality-checklist gate', () => {
             const diagnostic = String(artifact.violations[0] || '');
 
             assert.equal(artifact.status, 'CONFIG_ERROR');
-            assert.match(diagnostic, /baseline_version '2026-06-26\.t843' differs from shipped '2026-07-21\.t969'/u);
+            assert.match(diagnostic, /baseline_version '2026-06-26\.t843' differs from shipped '2026-11-22\.t409'/u);
             assert.match(diagnostic, /classifier_intent_edge_cases/u);
             assert.match(diagnostic, /custom_garda_classifier_intent_edge_cases/u);
             assert.match(diagnostic, /Canonical enabled quality-check rule ids/u);

@@ -3,24 +3,6 @@ import type { PrepromptContinuation } from './preprompt-task-commands';
 import type { TaskContextSelection } from './preprompt-task-context-selection';
 import { isMandatoryOptionalSkillSelectionPolicyMode } from '../../../runtime/optional-skill-selection';
 
-export function buildPrepromptHelpText(): string {
-    return [
-        'Command: preprompt task',
-        'Build a read-only schema 3 task brief with the current validated navigator action. Revalidate before acting.',
-        '',
-        'Usage:',
-        '  garda preprompt task --task-id "<task-id>" --json --target-root "."',
-        '  garda preprompt task --task-id "<task-id>" --target-root "."',
-        '',
-        'Options:',
-        '  --task-id <task-id>        Required task id from TASK.md.',
-        '  --json                     Emit machine-readable JSON.',
-        '  --target-root <path>      Optional workspace root. Defaults to ".".',
-        '  --init-answers-path <p>   Optional init-answers artifact path override.',
-        '  -h, --help                Show this help and exit.'
-    ].join('\n');
-}
-
 export function formatTaskBriefText(result: Record<string, unknown>): string {
     const task = result.task as Record<string, unknown>;
     const projectMemory = result.project_memory as ProjectMemoryBrief | undefined;

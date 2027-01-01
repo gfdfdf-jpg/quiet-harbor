@@ -49,11 +49,11 @@ confirmation boundary.
 ## Reviewer boundary
 
 The generated role prompt, prompt template and output template are authoritative
-for each launch. A mandatory reviewer returns one findings-only JSON object,
-covering every assigned obligation. It writes only the exact ReviewOutputPath,
-never edits source or task state, runs Garda, launches another agent or invents
-a verdict/receipt. Only the narrow focused check explicitly permitted by the
-generated handoff may be executed. Standalone advice is not mandatory review
+for each launch. A mandatory reviewer submits one findings-only JSON object,
+covering every assigned obligation. Garda alone writes the report to `ReviewOutputPath`.
+The reviewer never edits source or task state, launches another agent or invents
+a verdict/receipt. Use only the submission command and focused validation
+permitted by the generated handoff. Standalone advice is not mandatory review
 evidence. Unsupported real delegation must be reported honestly.
 
 ## Output

@@ -1,16 +1,21 @@
-import { inspectTaskEventFile } from '../../gate-runtime/task-events';
+import { inspectTaskEventFile, isAuthenticatedTaskHistoryStatus } from '../../gate-runtime/task-events';
 import { countNextStepWork } from '../../core/next-step-measurement';
+import { isPlainRecord } from '../../core/records';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { joinOrchestratorPath, normalizePath, isPathRealpathInsideRoot } from '../../core/orchestrator-paths';
+import { joinOrchestratorPath, isPathRealpathInsideRoot } from '../../core/orchestrator-paths';
 import { readReviewArtifactFileSha256, withReviewArtifactLock, writeArtifactFileAtomically } from '../../gate-runtime/review-artifacts';
 import { readInvocationVerifiedTaskEventTimeline, readTaskTimelineRouteQuery } from '../../gate-runtime/timeline/task-events-integrity';
 import { routePreparedAfter } from '../../gate-runtime/timeline/task-route-query';
 import { isAuthenticatedReviewRestartBoundary, isAuthenticatedReviewRestartEvent } from '../../gate-runtime/review/review-restart-boundary';
 import { getCanonicalReviewContextPath } from '../review-context/review-context-paths';
-import { readRestartReviewClassification } from '../review-remediation/review-remediation-classification-evidence';
+import { canPreservePendingReview, readAuthenticatedRestartLane, taskEventSequence,
+    type RestartLaneRequest } from '../review-remediation/review-remediation-restart-lane';
+import { applyReviewContextEvent, createReviewContextPin, sameReviewContextPath, type ReviewContextRecoveryState } from './review-context-pins';
 import type { ReviewDependencyTimelineEvent } from './review-dependencies';
+
+export { sameReviewContextPath } from './review-context-pins';
 
 const reviewTimelineSources = new WeakMap<object, string>();
 
@@ -28,30 +33,53 @@ interface CompileReplay {
 function compileReplayKey(event: Readonly<Record<string, unknown>>, nativeEnvelope = true): string | null {
     const details = event.details && typeof event.details === 'object' && !Array.isArray(event.details)
         ? event.details as Record<string, unknown> : null;
+    const declaration = details?.compile_declaration && typeof details.compile_declaration === 'object'
+        ? details.compile_declaration as Record<string, unknown> : null;
+    const notApplicable = details?.compile_command_source === 'task_local' && declaration?.kind === 'not_applicable'
+        && typeof declaration.reason === 'string' && declaration.reason.trim().length >= 20;
     if (event.event_type !== 'COMPILE_GATE_PASSED'
         || ((nativeEnvelope || event.actor != null) && event.actor !== 'gate') || event.outcome !== 'PASS'
         || details?.status !== 'PASSED' || details.exit_code !== 0
         || typeof details.preflight_path !== 'string' || !details.preflight_path.trim()
-        || !Array.isArray(details.command_descriptors) || !details.command_descriptors.length
-        || !Array.isArray(details.compile_commands) || !details.compile_commands.length) return null;
+        || !Array.isArray(details.command_descriptors) || !notApplicable && !details.command_descriptors.length
+        || !Array.isArray(details.compile_commands) || !notApplicable && !details.compile_commands.length) return null;
     const hashes = ['preflight_hash_sha256', 'scope_changed_files_sha256', 'scope_sha256', 'scope_content_sha256']
         .map(key => details[key]);
     if (hashes.some(value => typeof value !== 'string' || !/^[0-9a-f]{64}$/u.test(value))) return null;
     return JSON.stringify([details.preflight_path, ...hashes, details.command_descriptors,
-        details.compile_commands, details.workflow_config_path, details.commands_path]);
+        details.compile_commands, details.workflow_config_path, details.commands_path,
+        ...(declaration ? [declaration] : [])]);
+}
+
+function preservesCompiledReview(event: Readonly<Record<string, unknown>>, scope: RestartLaneRequest): boolean {
+    const details = event.details;
+    if (!isAuthenticatedReviewRestartEvent(event, scope.taskId)
+        || isAuthenticatedReviewRestartBoundary(event, scope.taskId, scope.reviewType)
+        || !isPlainRecord(details) || details.detection_source !== 'review_evidence_only'
+        || details.detected_changed_files_count !== 0 || !Array.isArray(details.invalidated_review_types)
+        || !Array.isArray(details.preserved_review_types) || !details.preserved_review_types.includes(scope.reviewType)) return false;
+    const restart = readAuthenticatedRestartLane({ ...scope, event, index: taskEventSequence(event) - 1 });
+    return !!restart && canPreservePendingReview({
+        ...scope, preflightPath: typeof details.preflight_path === 'string' ? details.preflight_path : undefined
+    }, restart, details);
 }
 
 /**
  * Rebuilding task evidence for exactly the same reviewed tree/policy/commands does not start a review cycle.
- * No incomplete proof, failed compile, task entry/reset or explicit review restart can cross this boundary.
+ * Only a preserved review may cross an evidence-only restart after both compiles.
  * Called only after a changed evidence binding or a missing current routing match, never on ordinary navigation.
  */
-export function readAuthenticatedCompileReplay(timelinePath: string, taskId: string): CompileReplay | null {
+export function readAuthenticatedCompileReplay(timelinePath: string, taskId: string,
+    reviewType?: string): CompileReplay | null {
     let key: string | null = null;
+    let preflightSha256 = '';
     let passes: Array<{ sequence: number; timestamp: string }> = [];
     const inspection = inspectTaskEventFile(timelinePath, taskId, { onIntegrityEvent: event => {
         countNextStepWork('visit:compile_replay_verified_event');
         const type = String(event.event_type || '');
+        if (reviewType && passes.length > 1 && type === 'REVIEW_CYCLE_RESTARTED'
+            && preservesCompiledReview(event, { reviewType, preflightSha256, taskId,
+                reviewsRoot: path.resolve(path.dirname(timelinePath), '../reviews') })) return;
         if (/^(?:TASK_(?:RESET|MODE_)|PREFLIGHT_|COHERENT_CYCLE_RESTARTED|REVIEW_CYCLE_RESTARTED|COMPILE_GATE_FAILED)/u.test(type)
             || event.outcome === 'FAIL') {
             key = null;
@@ -69,9 +97,11 @@ export function readAuthenticatedCompileReplay(timelinePath: string, taskId: str
         }
         if (key !== nextKey) passes = [];
         key = nextKey;
+        preflightSha256 = String((event.details as Record<string, unknown>).preflight_hash_sha256);
         passes.push({ sequence, timestamp });
     } });
-    return inspection.status === 'PASS' && passes.length > 1 ? {
+    // onIntegrityEvent visits signed events only, so a legacy-prefixed history is a genuine PASS here.
+    return isAuthenticatedTaskHistoryStatus(inspection.status) && passes.length > 1 ? {
         firstSequence: passes[0].sequence,
         latestSequence: passes[passes.length - 1].sequence,
         timestamps: passes.map(pass => pass.timestamp)
@@ -80,7 +110,7 @@ export function readAuthenticatedCompileReplay(timelinePath: string, taskId: str
 
 /** CLI readers use ordinal sequences; map the verified replay boundary back to that same source array. */
 export function resolveReviewCompileFloorSequence(
-    events: readonly ReviewDependencyTimelineEvent[], latestSequence: number | null
+    events: readonly ReviewDependencyTimelineEvent[], latestSequence: number | null, reviewType?: string
 ): number | null {
     const source = reviewTimelineSources.get(events);
     if (!source || latestSequence == null) return latestSequence;
@@ -92,20 +122,21 @@ export function resolveReviewCompileFloorSequence(
     if (!key || key !== compileReplayKey(previous as unknown as Record<string, unknown>, false)) return latestSequence;
     const taskId = String(latest.task_id || latest.details?.task_id || '').trim();
     if (!taskId) return latestSequence;
-    const replay = readAuthenticatedCompileReplay(source, taskId);
+    const replay = readAuthenticatedCompileReplay(source, taskId, reviewType);
     return replay && replay.latestSequence === latest.integrity?.task_sequence
         ? compiles.find(event => event.integrity?.task_sequence === replay.firstSequence)?.sequence ?? latestSequence
         : latestSequence;
 }
 
-/** Missing launch-control authority cannot be reconstructed from an unauthenticated artifact. */
-export const LOST_LAUNCH_CONTROL_RECOVERY = 'Ask the operator to reset this task with task-reset and enter it again. '
+/** Missing launch-control authority cannot be reconstructed, so a review-evidence-only restart retires its attempt. */
+export const LOST_LAUNCH_CONTROL_RECOVERY = 'Run next-step: it repeats only this review with a fresh reviewer through '
+    + 'restart-review-cycle --review-evidence-only, and finished reviews of other lanes stay valid. '
     + 'Do not reconstruct missing or corrupt launch-control or lane-reservation evidence.';
 
 /**
  * A started launch can be failed using its authenticated control evidence even if its prompt was lost. The reviewer
  * already read its inputs, so this is lost evidence of this review only: next-step closes the attempt through the
- * failed-launch recovery and names its own operator handoff only if the launch-control evidence is lost as well.
+ * failed-launch recovery, or through a review-evidence-only restart if the launch-control evidence is lost as well.
  */
 export function reviewerPromptRecovery(gateName: string): string {
     if (gateName === 'complete-reviewer-launch') {
@@ -124,7 +155,7 @@ export function reviewerPromptRecovery(gateName: string): string {
 }
 
 export function reviewArtifactReadRecovery(label: string): string {
-    if (/^Reviewer launch (?:artifact|input artifact|lane reservation)$/u.test(label)) return LOST_LAUNCH_CONTROL_RECOVERY;
+    if (/^(?:Reviewer launch (?:artifact|input artifact|lane reservation)|ReviewerLaunchArtifactPath)$/u.test(label)) return LOST_LAUNCH_CONTROL_RECOVERY;
     if (label === 'Review context artifact') {
         return 'Run next-step to recover through fresh ordered reviews. Do not reconstruct authenticated review context by hand.';
     }
@@ -236,20 +267,6 @@ export function restoreReviewContextCopy(options: ContextCopyOptions, expectedSh
     }).result;
 }
 
-interface ReviewContextRecoveryState { reviewType: string; contextPath: string; }
-
-const CONTEXT_EVENTS = new Set([
-    'REVIEWER_LAUNCH_PREPARED', 'REVIEWER_LAUNCH_INPUT_PINNED', 'REVIEWER_DELEGATION_STARTED',
-    'REVIEWER_LAUNCH_COMPLETED', 'REVIEWER_INVOCATION_ATTESTED'
-]);
-
-/** Compare event paths using the filesystem's path case rules. */
-export function sameReviewContextPath(left: string, right: string, platform: NodeJS.Platform = process.platform): boolean {
-    const first = normalizePath(path.resolve(left));
-    const second = normalizePath(path.resolve(right));
-    return platform === 'win32' ? first.toLowerCase() === second.toLowerCase() : first === second;
-}
-
 /** A prepare retry may restore inputs only when the verified lane history proves no handoff has occurred. */
 export function canRestoreReviewerInputsBeforeHandoff(options: {
     repoRoot: string; taskId: string; reviewType: string; contextPath: string; contextSha256: string;
@@ -293,117 +310,26 @@ export function findReviewContextRecoveryCandidates(options: {
     // A lane that has never prepared a context is ordinary planned work, not evidence loss.
     const states = query ? options.states.filter(state => routePreparedAfter(query, state.reviewType, state.contextPath, 0)) : options.states;
     if (!states.length) return [];
-    const expected = new Map<string, string>();
-    const prepared = new Set<string>();
-    const launched = new Set<string>();
-    const handedOff = new Set<string>();
-    const postRunProof = new Map<string, string>();
-    const routing = new Map<string, string>();
-    const invalidated = new Set<string>();
-    const lanes = new Set(states.map(state => state.reviewType));
-    const accept = (event: Readonly<Record<string, unknown>>): void => {
-        const type = String(event.event_type || '');
-        const details = event.details && typeof event.details === 'object' && !Array.isArray(event.details)
-            ? event.details as Record<string, unknown> : {};
-        if (['TASK_MODE_ENTERED', 'TASK_RESET', 'TASK_DISCARDED'].includes(type)) {
-            expected.clear(); prepared.clear(); launched.clear(); handedOff.clear(); postRunProof.clear(); routing.clear(); invalidated.clear(); return;
-        }
-        if (type === 'COHERENT_CYCLE_RESTARTED' || type === 'REVIEW_CYCLE_RESTARTED') {
-            let legacyUnclassifiedScope = false;
-            if (type === 'REVIEW_CYCLE_RESTARTED' && isAuthenticatedReviewRestartEvent(event as Record<string, unknown>, options.taskId)) {
-                try {
-                    const classification = readRestartReviewClassification({ reviewsRoot: path.dirname(states[0].contextPath),
-                        taskId: options.taskId, details });
-                    const record = classification && typeof classification === 'object' && !Array.isArray(classification)
-                        ? classification as Record<string, unknown> : null;
-                    const delta = record?.delta && typeof record.delta === 'object' && !Array.isArray(record.delta)
-                        ? record.delta as Record<string, unknown> : null;
-                    const assessment = delta?.mode_policy_assessment && typeof delta.mode_policy_assessment === 'object'
-                        && !Array.isArray(delta.mode_policy_assessment) ? delta.mode_policy_assessment as Record<string, unknown> : null;
-                    legacyUnclassifiedScope = record?.source === 'delta' && !!assessment
-                        && assessment.scope_review_types === undefined && assessment.full_review_types === undefined;
-                } catch {
-                    // An unreadable classification does not establish a new pin or weaken the normal validation.
-                }
-            }
-            // Legacy unclassified scopes repeat every lane in FULL, even if their old invalidated list was narrower.
-            // This only discards older pins; the fresh context and its restart authority are still validated normally.
-            for (const lane of lanes) if (legacyUnclassifiedScope
-                || isAuthenticatedReviewRestartBoundary(event as Record<string, unknown>, options.taskId, lane)) {
-                expected.delete(lane); prepared.delete(lane); launched.delete(lane); handedOff.delete(lane);
-                postRunProof.delete(lane); routing.delete(lane); invalidated.add(lane);
-            }
-            return;
-        }
-        const lane = String(details.review_type || details.reviewType || '').trim().toLowerCase();
-        if (!lanes.has(lane)) return;
-        const state = states.find(entry => entry.reviewType === lane)!;
-        const digest = String(details.review_context_sha256 || details.reviewContextSha256 || '').trim().toLowerCase();
-        const validDigest = /^[a-f0-9]{64}$/u.test(digest);
-        if (prepared.has(lane) && (!validDigest || !expected.has(lane) || expected.get(lane) === digest)
-            && ['REVIEWER_DELEGATION_STARTED', 'REVIEWER_LAUNCH_COMPLETED',
-            'REVIEWER_INVOCATION_ATTESTED', 'REVIEW_RECORDED'].includes(type)) {
-            // Even malformed later telemetry is not evidence that the reviewer never received the context.
-            handedOff.add(lane);
-            postRunProof.delete(lane);
-        } else if (prepared.has(lane) && ['REVIEWER_LAUNCH_PREPARED', 'REVIEWER_LAUNCH_INPUT_PINNED',
-            'REVIEWER_LAUNCH_FAILED'].includes(type)) {
-            postRunProof.delete(lane);
-        }
-        if (type === 'REVIEW_PHASE_STARTED' && event.actor === 'gate' && event.outcome === 'INFO') {
-            const output = String(details.output_path || details.outputPath || '');
-            if (!sameReviewContextPath(path.resolve(options.repoRoot, output), state.contextPath)) {
-                expected.delete(lane); prepared.delete(lane); launched.delete(lane);
-                postRunProof.delete(lane); routing.delete(lane); return;
-            }
-            prepared.add(lane);
-            launched.delete(lane);
-            postRunProof.delete(lane);
-            routing.delete(lane);
-            if (validDigest) expected.set(lane, digest); else expected.delete(lane);
-        } else if (prepared.has(lane) && type === 'REVIEWER_DELEGATION_ROUTED') {
-            // A later route supersedes an earlier receipt or launch pin, even when that route cannot itself
-            // authenticate a replacement. Otherwise recovery could restore a previous reviewer's context
-            // over the context of a newer attempt.
-            expected.delete(lane); routing.delete(lane); launched.delete(lane); postRunProof.delete(lane);
-            if (event.actor !== 'orchestrator' || event.outcome !== 'INFO') return;
-            const integrity = event.integrity && typeof event.integrity === 'object' && !Array.isArray(event.integrity)
-                ? event.integrity as Record<string, unknown> : {};
-            const routingSha256 = String(integrity.event_sha256 || '').trim().toLowerCase();
-            if (/^[a-f0-9]{64}$/u.test(routingSha256)) routing.set(lane, routingSha256); else routing.delete(lane);
-            if (validDigest) expected.set(lane, digest); else expected.delete(lane);
-        } else if (prepared.has(lane) && CONTEXT_EVENTS.has(type)
-            && event.actor === 'orchestrator' && event.outcome === 'INFO' && validDigest
-            && String(details.task_id || '') === options.taskId && routing.has(lane)
-            && String(details.routing_event_sha256 || '').trim().toLowerCase() === routing.get(lane)) {
-            expected.set(lane, digest);
-            if (type === 'REVIEWER_LAUNCH_PREPARED') launched.add(lane);
-        } else if (prepared.has(lane) && type === 'REVIEW_RECORDED' && event.actor === 'gate'
-            && event.outcome === 'PASS' && validDigest && String(details.task_id || '') === options.taskId
-            && (!expected.has(lane) || expected.get(lane) === digest)
-            && sameReviewContextPath(path.resolve(options.repoRoot, String(details.review_context_path || '')), state.contextPath)) {
-            expected.set(lane, digest);
-            const proof = details.reviewer_input_proof && typeof details.reviewer_input_proof === 'object'
-                && !Array.isArray(details.reviewer_input_proof) ? details.reviewer_input_proof as Record<string, unknown> : null;
-            if (proof?.review_context_sha256 === digest && Array.isArray(proof.inputs)) postRunProof.set(lane, digest);
-            if (details.reused_existing_review !== true) invalidated.delete(lane);
-        }
-    };
+    const pins = new Map(states.map(state => [state.reviewType, createReviewContextPin()]));
+    const subject = { repoRoot: options.repoRoot, taskId: options.taskId, states };
+    const accept = (event: Readonly<Record<string, unknown>>): void => applyReviewContextEvent(pins, event, subject);
     const verified = readInvocationVerifiedTaskEventTimeline(timeline, options.taskId);
     if (verified) {
-        if (verified.result.status !== 'PASS') return [];
+        // Verified events and onIntegrityEvent are the signed chain only; an unsigned legacy prefix is never read.
+        if (!isAuthenticatedTaskHistoryStatus(verified.result.status)) return [];
         for (const entry of verified.events) accept(entry.event);
     } else {
         const inspection = inspectTaskEventFile(timeline, options.taskId, { onIntegrityEvent: accept });
-        if (inspection.status !== 'PASS') return [];
+        if (!isAuthenticatedTaskHistoryStatus(inspection.status)) return [];
     }
     const candidates = states.flatMap(state => {
-        const sha256 = expected.get(state.reviewType);
+        const pin = pins.get(state.reviewType)!;
+        const sha256 = pin.expectedSha256;
         if (!sha256) return [];
         const damaged = readReviewArtifactFileSha256(state.contextPath) !== sha256;
-        return damaged || invalidated.has(state.reviewType)
-            ? [{ state, sha256, damaged, launchPrepared: launched.has(state.reviewType),
-                restoreAllowed: !handedOff.has(state.reviewType) || postRunProof.get(state.reviewType) === sha256 }] : [];
+        return damaged || pin.invalidated
+            ? [{ state, sha256, damaged, launchPrepared: pin.launchPrepared,
+                restoreAllowed: !pin.handedOff || pin.postRunSha256 === sha256 }] : [];
     });
     if (!candidates.length || path.resolve(options.eventsRoot) !== path.resolve(joinOrchestratorPath(options.repoRoot, 'runtime/task-events'))) return [];
     return candidates.map(({ state, sha256, damaged, launchPrepared, restoreAllowed }) => ({ state, sha256, launchPrepared,

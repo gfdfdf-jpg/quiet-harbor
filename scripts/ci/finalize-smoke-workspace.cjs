@@ -3,7 +3,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { PROJECT_MEMORY_FILE_DEFINITIONS } = require('../../dist/src/core/project-memory.js');
+// The published runtime is one authenticated bundle; load its module through the fixed bootstrap.
+const runtimeRoot = path.resolve(__dirname, '../../dist/src');
+const { loadRuntimeBundle } = require(path.join(runtimeRoot, 'bin/garda/derivation-source-receipts.js'));
+const { PROJECT_MEMORY_FILE_DEFINITIONS } = loadRuntimeBundle(runtimeRoot, 'core/project-memory.js');
 
 const targetRoot = path.resolve(process.argv[2]);
 const memoryRoot = path.join(targetRoot, 'garda-agent-orchestrator', 'live', 'docs', 'project-memory');

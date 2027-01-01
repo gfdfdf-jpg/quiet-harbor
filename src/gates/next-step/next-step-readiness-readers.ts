@@ -1,7 +1,5 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { loadFullSuiteValidationConfig } from '../../core/full-suite-validation-config';
-import { inspectFullSuiteReports } from '../full-suite/full-suite-report-evidence';
 
 import {
     type GateOutcome,
@@ -32,7 +30,6 @@ export interface NextStepReadinessArtifactPaths {
     docImpactPath: string;
     fullSuiteValidationPath: string;
     completionGatePath: string;
-    semanticCycleRebindPath: string;
     finalCloseoutJsonPath: string;
     finalCloseoutMarkdownPath: string;
 }
@@ -51,12 +48,13 @@ export function readNextStepReadinessArtifacts(params: {
     taskId: string;
     taskModePath: string;
     preflightCommandPath: string;
+    rulePackPath?: string | null;
 }): NextStepReadinessArtifacts {
     const paths: NextStepReadinessArtifactPaths = {
         taskModePath: params.taskModePath,
         preflightPath: path.join(params.reviewsRoot, `${params.taskId}-preflight.json`),
         preflightCommandPath: params.preflightCommandPath,
-        rulePackPath: path.join(params.reviewsRoot, `${params.taskId}-rule-pack.json`),
+        rulePackPath: params.rulePackPath ?? path.join(params.reviewsRoot, `${params.taskId}-rule-pack.json`),
         handshakePath: path.join(params.reviewsRoot, `${params.taskId}-handshake.json`),
         shellSmokePath: path.join(params.reviewsRoot, `${params.taskId}-shell-smoke.json`),
         compileGatePath: path.join(params.reviewsRoot, `${params.taskId}-compile-gate.json`),
@@ -64,7 +62,6 @@ export function readNextStepReadinessArtifacts(params: {
         docImpactPath: path.join(params.reviewsRoot, `${params.taskId}-doc-impact.json`),
         fullSuiteValidationPath: path.join(params.reviewsRoot, `${params.taskId}-full-suite-validation.json`),
         completionGatePath: path.join(params.reviewsRoot, `${params.taskId}-completion-gate.json`),
-        semanticCycleRebindPath: path.join(params.reviewsRoot, `${params.taskId}-semantic-cycle-rebind.json`),
         finalCloseoutJsonPath: path.join(params.reviewsRoot, `${params.taskId}-final-closeout.json`),
         finalCloseoutMarkdownPath: path.join(params.reviewsRoot, `${params.taskId}-final-closeout.md`)
     };
@@ -129,12 +126,8 @@ export function fullSuiteArtifactMatchesCurrentCycle(
     if (!artifact) {
         return false;
     }
-    if (repoRoot && ['PASSED', 'WARNED'].includes(String(artifact.status))) {
-        try {
-            inspectFullSuiteReports({ repoRoot, taskId, reviewsRoot: path.dirname(preflightPath), artifact,
-                declarations: loadFullSuiteValidationConfig(repoRoot).report_files });
-        } catch { return false; }
-    }
+    // Report adapters never determine cycle identity; callers verify retained core bindings.
+    void repoRoot;
     const rawCycleBinding = artifact.cycle_binding;
     if (!rawCycleBinding || typeof rawCycleBinding !== 'object' || Array.isArray(rawCycleBinding)) {
         return false;

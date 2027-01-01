@@ -1,7 +1,7 @@
 import { countNextStepWork } from '../../core/next-step-measurement';
 import { createHash } from 'node:crypto';
 
-import { redactSensitiveData } from '../../core/redaction';
+import { REDACTED_LINE_PLACEHOLDER, redactSensitiveData } from '../../core/redaction';
 import type { ReviewRemediationDeltaBaseEntry } from './review-remediation-delta-contract';
 
 export const REVIEW_REMEDIATION_DELTA_MAX_DIFF_WORK_UNITS = 250000;
@@ -85,7 +85,8 @@ export function collectReviewRemediationChangedLineEvidence(evidence: ReviewReme
         previousSegment = line.segment_index;
     }
     if (previousSegment !== segmentCount) throw new Error('Changed-line segments are incomplete.');
-    const redactedFiles = new Set(lines.filter((line) => /<redacted(?:-token|-private-key)?>/u.test(line.text)
+    const redactedFiles = new Set(lines.filter((line) => (/<redacted(?:-token|-private-key)?>/u.test(line.text)
+        || line.text.startsWith(REDACTED_LINE_PLACEHOLDER))
         && sha256Text(line.text) !== line.hash).map((line) => line.path));
     const changedLines = lines.filter((line) => line.operation !== 'context');
     if (changedLines.some((line) => !redactedFiles.has(line.path) && sha256Text(line.text) !== line.hash)) {
