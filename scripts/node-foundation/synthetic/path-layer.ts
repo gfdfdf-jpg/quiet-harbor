@@ -31,7 +31,11 @@ export interface PathVariant {
     changedLines: number;
 }
 
-/** Variants per role: unit tests also probe the test-refactor threshold and a new test file. */
+/**
+ * Metadata-only probes: modified-51 supplies no source edit, assertions or comments.
+ * Without source proof it must retain the conservative above-threshold refactor rule.
+ * Real structural/assertion/comment deltas are covered by review-remediation-baseline.test.ts.
+ */
 export function pathVariants(role: FileRole): PathVariant[] {
     return role === 'UNIT_TEST'
         ? [{ operation: 'modified', changedLines: 50 }, { operation: 'modified', changedLines: 51 }, { operation: 'added', changedLines: 10 }]

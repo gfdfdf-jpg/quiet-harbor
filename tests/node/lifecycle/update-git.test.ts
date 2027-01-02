@@ -147,11 +147,11 @@ describe('Git update source boundary', () => {
     });
 
     it('rejects executable Git transports before cloning', () => {
-        assert.throws(() => assertGitUpdateTransport('ssh://example.com/repo', 'ssh source'),
+        assert.throws(() => assertGitUpdateTransport('ssh://example.com/repo'),
             /UPDATE_SOURCE_UNVERIFIED/);
-        assert.throws(() => assertGitUpdateTransport('ext::command', 'external helper'),
+        assert.throws(() => assertGitUpdateTransport('ext::command'),
             /UPDATE_SOURCE_UNVERIFIED/);
-        assert.throws(() => assertGitUpdateTransport('file:///tmp/repo', 'file source'),
+        assert.throws(() => assertGitUpdateTransport('file:///tmp/repo'),
             /UPDATE_SOURCE_UNVERIFIED/);
     });
 

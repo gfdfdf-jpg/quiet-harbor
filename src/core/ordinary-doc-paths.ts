@@ -1,3 +1,4 @@
+export const DOCUMENT_EXTENSION = /\.(?:md|mdx|markdown|rst|adoc|asciidoc|textile|pdf|docx?|odt|rtf)$/iu;
 export const ORDINARY_DOC_PATHS_CONFIG_KEY = 'ordinary_doc_paths';
 export const DEFAULT_ORDINARY_DOC_PATHS = Object.freeze(['CHANGELOG.md']);
 

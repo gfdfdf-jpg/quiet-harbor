@@ -18,6 +18,7 @@ import {
 } from '../../../../src/core/workflow-config';
 import {
     TRUST_BOUNDARY_ANALYSIS_RULE_ID,
+    assessBoundTrustBoundaryMatrix,
     assessTrustBoundaryAnalysisApplicability
 } from '../../../../src/core/trust-boundary-analysis';
 import {
@@ -46,7 +47,7 @@ import { readValidationReviewObligations } from '../../../../src/gates/review/va
 import { buildReviewContext, getRulePack } from '../../../../src/gates/review-context/build-review-context';
 import { getReviewContextContractViolations, buildReviewContextPreflightDiffExpectations } from '../../../../src/gates/review-context/review-context-contract';
 import { buildReviewCoverageContract } from '../../../../src/gates/review/review-coverage-ledger';
-import { buildAuthoritativeReviewCoverageContract, resolveAuthoritativeReviewValidationObligations } from '../../../../src/gates/review-context/review-context-coverage';
+import { buildAuthoritativeReviewCoverageContract, buildDeclaredReviewCoverageContract, resolveAuthoritativeReviewValidationObligations } from '../../../../src/gates/review-context/review-context-coverage';
 import { getReusedReviewCoverageContractViolations } from '../../../../src/gates/review-reuse/review-reuse-materialization';
 import { buildFocusedRecoveryCoverageContractSha256 } from '../../../../src/gates/next-step/next-step';
 import { buildReviewCoverageAuditSummary } from '../../../../src/gates/task-audit/task-audit-summary-review-coverage';
@@ -64,13 +65,19 @@ import { bindAuthoritativeRemediationDecisionToPreflight, buildAuthenticatedReme
 import { buildReviewFindingsDispositionArtifact } from '../../../../src/gates/review/review-findings-disposition-artifact';
 import { resolveLockedReviewFindingPolicyFromPreflight } from '../../../../src/gates/review/review-finding-disposition';
 import { resolveReviewRemediationModePolicyFromSnapshot } from '../../../../src/policy/review-remediation-mode-policy';
+import { REVIEW_FINDING_POLICY_PRESETS, type ReviewFindingPolicy } from '../../../../src/policy/profile-resolver';
+import { collectRemediationLaneHistory, readAuthenticatedRemediationLaneReceipt } from '../../../../src/gates/review-remediation/review-remediation-scope-review-types';
 import type { ReviewFindingsValidationArtifact } from '../../../../src/gates/review/review-findings-validation-artifact';
 import type { QualityValidationPhases } from '../../../../src/gates/quality-checklist/quality-checklist-validation-phases';
 import { createTempRepo, initializeGitRepo, loadTaskEntryRulePack, runEnterTaskMode, runHandshakeForTask,
     runShellSmokeForTask, seedInitAnswers, seedTaskQueue } from '../../cli/commands/gates/preflight/gates-preflight-fixtures';
 import { removeTempRepoWithRetry } from '../../cli/commands/gate-test-repo-bootstrap';
+import { assertElidedReviewContextReferencesResolve } from './review-context-elision-assertions';
 
-function declaredReviewFixture(scope = 'security', options: { declared?: boolean; preflightFilename?: string; unchangedTarget?: boolean; taskModeFilename?: string; extraTest?: boolean; passing?: boolean } = {}) {
+function declaredReviewFixture(scope = 'security', options: {
+    declared?: boolean; preflightFilename?: string; unchangedTarget?: boolean; taskModeFilename?: string;
+    extraTest?: boolean; passing?: boolean; reviewFindingPolicy?: ReviewFindingPolicy;
+} = {}) {
     const repoRoot = createTempRepo(), taskId = 'T-declared-review';
     const orchestratorRoot = path.join(repoRoot, 'garda-agent-orchestrator');
     const configPath = path.join(orchestratorRoot, 'live/config/workflow-config.json');
@@ -79,9 +86,16 @@ function declaredReviewFixture(scope = 'security', options: { declared?: boolean
     fs.writeFileSync(configPath, JSON.stringify(buildDefaultWorkflowConfig()));
     if (options.extraTest) for (const name of ['profiles.json', 'review-capabilities.json'])
         fs.copyFileSync(path.resolve('template/config', name), path.join(path.dirname(configPath), name));
+    if (options.reviewFindingPolicy) {
+        const profilesPath = path.join(path.dirname(configPath), 'profiles.json');
+        const profiles = JSON.parse(fs.readFileSync(profilesPath, 'utf8'));
+        profiles.built_in_profiles.balanced.review_finding_policy = options.reviewFindingPolicy;
+        fs.writeFileSync(profilesPath, JSON.stringify(profiles));
+    }
     fs.mkdirSync(path.dirname(path.join(repoRoot, source)), { recursive: true });
     fs.writeFileSync(path.join(repoRoot, source), 'export const evidence = 1;\n');
-    fs.writeFileSync(path.join(repoRoot, 'RootSuite'), 'unknown project syntax');
+    // Both IDs occur in the source so the matrix-only test still exercises the recipe-target check.
+    fs.writeFileSync(path.join(repoRoot, 'RootSuite'), 'unknown project syntax: opaque-1 matrix-only-2\n');
     fs.writeFileSync(path.join(repoRoot, 'driver'), `process.stdout.write(${JSON.stringify(options.passing
         ? 'TAP version 13\n1..1\nok 1 - declared case\n' : 'opaque observed output')});`);
     const extraTest = 'tests/delta.test.ts';
@@ -216,7 +230,7 @@ function writeCurrentArtifact(fixture: ReturnType<typeof createGateFixture>, pre
 }
 
 describe('review-context trust-boundary handoff', () => {
-    it('Q3 RED-only coverage stays lazy for an ineligible lane', async () => {
+    it('a missing RED is an error only for lanes that review the tests and is looked up once', async () => {
         const f = declaredReviewFixture('domain', { declared: false });
         try {
             seedTaskQueue(f.repoRoot, f.taskId, 'IN_PROGRESS', 'default', 'Test-first: expected-red.', 'Declared review evidence');
@@ -233,13 +247,13 @@ describe('review-context trust-boundary handoff', () => {
         } finally { await f.cleanup(); }
     });
 
-    it('Q3 shared coverage does not suppress live preflight contract synchronization', async () => {
+    it('a foreign entry added to the review contracts is removed even when coverage is already known', async () => {
         const f = declaredReviewFixture('domain', { passing: true });
         const originalContracts = REVIEW_CONTRACTS.map(([lane, verdict]): [string, string] => [lane, verdict]);
         try {
             assert.equal((await f.execute()).status, 'PASSED');
             assert.equal(f.publish().exitCode, 0);
-            const options = { ...f, preflight: JSON.parse(fs.readFileSync(f.preflightPath, 'utf8')), reviewType: 'code' };
+            const options = { ...f, preflight: JSON.parse(fs.readFileSync(f.preflightPath, 'utf8')), reviewType: 'test' };
             withInvocationReadObservation(() => {
                 const first = resolveAuthoritativeReviewValidationObligations(options);
                 assert.ok(first?.length);
@@ -253,7 +267,7 @@ describe('review-context trust-boundary handoff', () => {
         }
     });
 
-    it('Q3 quality graph retains workflow-migration key rotation and missing-key dependencies', async () => {
+    it('a changed or missing migration key is detected in checklist evidence', async () => {
         const f = declaredReviewFixture('domain', { passing: true });
         try {
             assert.equal((await f.execute()).status, 'PASSED');
@@ -290,7 +304,7 @@ describe('review-context trust-boundary handoff', () => {
         } finally { await f.cleanup(); }
     });
 
-    it('Q3 shares real quality evidence but keeps soft and strict verdicts separate in either order', async () => {
+    it('checklist evidence is read once while the soft and strict checks keep their own results', async () => {
         const f = declaredReviewFixture();
         try {
             assert.equal(f.publish().exitCode, 0);
@@ -318,7 +332,7 @@ describe('review-context trust-boundary handoff', () => {
         } finally { await f.cleanup(); }
     });
 
-    it('Q3 audit and obligation readers share the declared graph across real lane contracts', async () => {
+    it('audit and obligation readers read the declared evidence once for any set of lanes', async () => {
         const f = declaredReviewFixture('domain', { passing: true });
         try {
             assert.equal((await f.execute()).status, 'PASSED');
@@ -347,7 +361,7 @@ describe('review-context trust-boundary handoff', () => {
         } finally { await f.cleanup(); }
     });
 
-    it('Q3 final dependency check rejects changes after the last quality graph consumer', async () => {
+    it('a checklist, source or configuration change after the last read is refused', async () => {
         const f = declaredReviewFixture('domain', { passing: true });
         try {
             assert.equal((await f.execute()).status, 'PASSED');
@@ -368,7 +382,7 @@ describe('review-context trust-boundary handoff', () => {
         } finally { await f.cleanup(); }
     });
 
-    it('Q3 retains missing quality paths while leaving unused quality artifacts unread', async () => {
+    it('a checklist that appears during the call is refused, and an unused checklist is not read', async () => {
         const f = declaredReviewFixture('domain');
         try {
             assert.equal(f.publish().exitCode, 0);
@@ -389,7 +403,7 @@ describe('review-context trust-boundary handoff', () => {
         } finally { await unused.cleanup(); }
     });
 
-    it('Q3 retained completion inspection never authorizes active execution inspection', async () => {
+    it('reading a completed task never allows reading it as an active one', async () => {
         const f = declaredReviewFixture('domain', { passing: true });
         try {
             assert.equal((await f.execute()).status, 'PASSED');
@@ -431,6 +445,45 @@ describe('review-context trust-boundary handoff', () => {
         } finally { await f.cleanup(); }
     });
 
+    it('binds test edits and repeated execution only to the semantic lane while retaining trust-boundary evidence', async () => {
+        const f = declaredReviewFixture('security', { extraTest: true, passing: true });
+        const contracts = () => {
+            const preflight = JSON.parse(fs.readFileSync(f.preflightPath, 'utf8'));
+            return Object.fromEntries(['code', 'test', 'security', 'refactor'].map(reviewType => [reviewType,
+                buildDeclaredReviewCoverageContract({ ...f, reviewType, preflight })]));
+        };
+        try {
+            assert.equal((await f.execute()).status, 'PASSED');
+            assert.equal(f.publish().exitCode, 0);
+            const before = contracts(), boundary = f.read();
+            const boundaryBinding = assessBoundTrustBoundaryMatrix(boundary.matrix, { repoRoot: f.repoRoot }).source_bindings_sha256;
+            assert.equal(boundary.required, true);
+            assert.equal(before.code.validationObligations, undefined);
+            assert.ok(before.test.validationObligations?.length);
+            for (const edit of [false, true]) {
+                if (edit) {
+                    fs.appendFileSync(path.join(f.repoRoot, 'RootSuite'), '\nfocused boundary assertion');
+                    f.refresh();
+                    assert.notEqual(f.read().status, 'current', 'Changed trust-boundary evidence must be refreshed.');
+                    const preflight = JSON.parse(fs.readFileSync(f.preflightPath, 'utf8'));
+                    assert.equal(resolveAuthoritativeReviewValidationObligations({ ...f, preflight, reviewType: 'code' }), undefined);
+                    assert.throws(() => resolveAuthoritativeReviewValidationObligations({ ...f, preflight, reviewType: 'test' }));
+                }
+                assert.equal((await f.execute()).status, 'PASSED');
+                assert.equal(f.publish().exitCode, 0);
+                const after = contracts();
+                for (const lane of ['code', 'security', 'refactor']) {
+                    assert.equal(after[lane].validationObligations, undefined, lane);
+                    assert.equal(after[lane].contract.contract_sha256, before[lane].contract.contract_sha256, lane);
+                }
+                assert.notEqual(after.test.contract.contract_sha256, before.test.contract.contract_sha256);
+            }
+            assert.equal(f.read().status, 'current');
+            assert.notEqual(assessBoundTrustBoundaryMatrix(f.read().matrix, { repoRoot: f.repoRoot }).source_bindings_sha256,
+                boundaryBinding);
+        } finally { await f.cleanup(); }
+    });
+
     it('rejects skipped lanes open findings risks and changed sources after accepted terminal coverage', async () => {
         const f = declaredReviewFixture('domain', { unchangedTarget: true, extraTest: true, passing: true });
         try {
@@ -447,7 +500,7 @@ describe('review-context trust-boundary handoff', () => {
                     reviewExecution: buildReviewRemediationReviewContract({ taskId: f.taskId, reviewType,
                         preflightSha256: fileSha256(f.preflightPath)!, fullReviewScope: scope.changedFiles }),
                     coverageContract: buildReviewCoverageContract({ reviewType, changedFiles: scope.changedFiles,
-                        categoryIds: scope.categoryIds, validationObligations: targets }) });
+                        categoryIds: scope.categoryIds, validationObligations: reviewType === 'test' ? targets : undefined }) });
                 artifacts[reviewType] = { content: fs.readFileSync(pkg.artifactPath, 'utf8'), receipt: pkg.receipt };
             }
             const options = { ...f, preflight, requiredReviews, artifacts };
@@ -460,7 +513,9 @@ describe('review-context trust-boundary handoff', () => {
             assert.deepEqual(getValidationTerminalViolations({ ...options, artifacts: reused }), []);
             const audit = buildReviewCoverageAuditSummary({ reviewsRoot, taskId: f.taskId, requiredReviews });
             assert.equal(audit.status, 'COMPLETE', JSON.stringify(audit));
-            assert.ok(getValidationTerminalViolations({ ...options, skipReviews: ['code'] }).some(v => /cannot be omitted or skipped/u.test(v)));
+            // This validator owns case semantics; the required-review gate still requires code review itself.
+            assert.deepEqual(getValidationTerminalViolations({ ...options, requiredReviews: { ...requiredReviews, code: false } }), []);
+            assert.ok(getValidationTerminalViolations({ ...options, requiredReviews: { ...requiredReviews, test: false } }).some(v => /cannot be omitted or skipped/u.test(v)));
             const report = JSON.parse(artifacts.test.content);
             const target = report.coverage_ledger.entries.find((entry: { obligation_id: string }) => entry.obligation_id.startsWith('VALIDATION-'));
             target.finding_ids = ['F-001'];
@@ -483,9 +538,10 @@ describe('review-context trust-boundary handoff', () => {
             assert.equal(f.phases().obligations[0].result_status, 'UNRESOLVED');
             assert.ok(f.phases().obligations[0].case_execution);
             const missingSemantics = (messages: string[]) => {
-                for (const lane of ['code', 'test']) assert.ok(messages.some(message => message.includes(
-                    `Declared validation terminal ${lane}: independent semantic report is missing or unreadable.`
+                assert.ok(messages.some(message => message.includes(
+                    'Declared validation terminal test: independent semantic report is missing or unreadable.'
                 )), messages.join('\n'));
+                assert.ok(!messages.some(message => message.includes('Declared validation terminal code:')));
             };
             const preflight = JSON.parse(fs.readFileSync(f.preflightPath, 'utf8'));
             const reviewsRoot = path.join(f.orchestratorRoot, 'runtime/reviews');
@@ -504,14 +560,78 @@ describe('review-context trust-boundary handoff', () => {
                 { status: 'PASSED', outcome: 'PASS', preflight_path: f.preflightPath, violations: [] });
             const audit = buildReviewCoverageAuditSummary({ reviewsRoot, taskId: f.taskId, requiredReviews: required });
             assert.equal(audit.status, 'INCOMPLETE');
-            for (const lane of ['code', 'test']) assert.ok(audit.visible_summary_line.includes(
-                `Declared validation terminal ${lane}: independent semantic coverage is not accepted.`
+            assert.ok(audit.visible_summary_line.includes(
+                'Declared validation terminal test: independent semantic coverage is not accepted.'
             ));
         } finally { await f.cleanup(); }
     });
 
-    it('rejects omitted or altered declared obligations through authenticated DELTA audit', async () => {
+    // Each scenario signs compile events before or after the receipt is recorded and returns the lane status.
+    async function pendingGroupedFollowUpLaneStatus(signBeforeRecord: string[], signAfterRecord: string[],
+        localCompileJson = false): Promise<[boolean, boolean]> {
         const f = declaredReviewFixture('domain', { unchangedTarget: true, extraTest: true, passing: true });
+        const reviewType = 'test';
+        const reviewsRoot = path.join(f.orchestratorRoot, 'runtime/reviews');
+        const read = (p: string) => JSON.parse(fs.readFileSync(p, 'utf8'));
+        try {
+            await f.execute(); f.publish();
+            const preflight = read(f.preflightPath);
+            const preflightSha256 = fileSha256(f.preflightPath)!;
+            const base = writeSchema4ReviewPackage({ ...f, reviewsRoot, reviewType, preflight, withDispositionEvidence: true,
+                lowFindings: ['Fixture follow-up in the test target.'], evidenceFile: 'tests/delta.test.ts',
+                coverageContract: buildReviewCoverageContract({ reviewType, changedFiles: ['tests/delta.test.ts'] }),
+                reviewExecution: buildReviewRemediationReviewContract({ taskId: f.taskId, reviewType, preflightSha256,
+                    fullReviewScope: preflight.changed_files }) });
+            const receipt = base.receipt as unknown as Record<string, unknown>;
+            const dispositionReference = receipt.review_findings_disposition_artifact as Record<string, unknown>;
+            assert.ok(Number(dispositionReference.follow_up_pending_count) > 0, JSON.stringify(dispositionReference));
+            const policySnapshot = read(f.taskModePath).profile_policy_snapshot as Record<string, unknown>;
+            const grouped = { ...policySnapshot, review_follow_up_policy: { schema_version: 1, materialization_mode: 'grouped_by_parent' } };
+            const signCompile = (cycle: string) => appendMandatoryTaskEvent(f.orchestratorRoot, f.taskId, 'COMPILE_GATE_PASSED', 'PASS',
+                'Unit compile policy fixture.', { task_id: f.taskId, preflight_hash_sha256: cycle === 'own' ? preflightSha256 : 'f'.repeat(64),
+                    task_mode: { profile_policy_snapshot_status: 'PASS', profile_policy_snapshot: grouped } });
+            if (localCompileJson) {
+                fs.writeFileSync(path.join(reviewsRoot, `${f.taskId}-compile-gate.json`), JSON.stringify({
+                    task_id: f.taskId, status: 'PASSED', preflight_hash_sha256: preflightSha256,
+                    task_mode: { profile_policy_snapshot_status: 'PASS', profile_policy_snapshot: grouped } }));
+            }
+            signBeforeRecord.forEach(signCompile);
+            const recordBaseline = authenticateRemediationReceiptFixture({ repoRoot: f.repoRoot, taskId: f.taskId, reviewType,
+                receipt, receiptPath: base.receiptPath,
+                contextPath: path.join(reviewsRoot, `${f.taskId}-${reviewType}-review-context.json`),
+                artifactPath: base.artifactPath, validationPath: base.validationArtifactPath,
+                dispositionPath: String(dispositionReference.artifact_path), fullReviewScope: preflight.changed_files });
+            const baselinePath = path.join(reviewsRoot, 'fixture-baseline.json');
+            fs.writeFileSync(baselinePath, '{}\n');
+            recordBaseline(baselinePath);
+            signAfterRecord.forEach(signCompile);
+            const history = collectRemediationLaneHistory({ repoRoot: f.repoRoot, taskId: f.taskId });
+            const status = readAuthenticatedRemediationLaneReceipt({ repoRoot: f.repoRoot, taskId: f.taskId, reviewType,
+                details: history.lanes.get(reviewType)!.details, timingEvents: history.timingEvents,
+                trustedReceipts: history.trustedReceipts });
+            return [status.authenticated, status.passed];
+        } finally { await f.cleanup(); }
+    }
+
+    // A passed review whose follow-up waits for grouped publication has no per-finding follow-up yet. It must still count
+    // as a PASS and keep its semantic validation bindings.
+    it('keeps an authenticated PASS with a pending grouped follow-up under its own cycle signed compile policy', async () => {
+        assert.deepEqual(await pendingGroupedFollowUpLaneStatus(['own'], ['other']), [true, true],
+            'the signed compile of the receipt cycle, before its record, keeps the pending grouped follow-up');
+    });
+
+    it('never lends a grouped policy from local compile JSON, a newer cycle, or a compile signed after the record', async () => {
+        assert.deepEqual(await pendingGroupedFollowUpLaneStatus([], [], true), [true, false],
+            'a local compile JSON naming the grouped policy authenticates nothing');
+        assert.deepEqual(await pendingGroupedFollowUpLaneStatus(['own', 'other'], []), [true, false],
+            'a newer compile of another preflight before the record ends the receipt cycle');
+        assert.deepEqual(await pendingGroupedFollowUpLaneStatus([], ['own']), [true, false],
+            'a compile signed or replayed after REVIEW_RECORDED does not supply policy to the earlier receipt');
+    });
+
+    it('rejects omitted or altered declared obligations through authenticated DELTA audit', async () => {
+        const f = declaredReviewFixture('domain', { unchangedTarget: true, extraTest: true, passing: true,
+            reviewFindingPolicy: REVIEW_FINDING_POLICY_PRESETS.balanced });
         const reviewType = 'test', deltaFile = 'tests/delta.test.ts';
         const reviewsRoot = path.join(f.orchestratorRoot, 'runtime/reviews');
         const write = (p: string, value: unknown) => fs.writeFileSync(p, `${JSON.stringify(value, null, 2)}\n`);
@@ -582,9 +702,10 @@ describe('review-context trust-boundary handoff', () => {
             appendMandatoryTaskEvent(f.orchestratorRoot, f.taskId, 'REVIEW_CYCLE_RESTARTED', 'PASS', 'Unit DELTA audit fixture.', {
                 task_id: f.taskId, event_type: 'REVIEW_CYCLE_RESTARTED', status: 'PASSED', preflight_sha256: preflightSha256,
                 authoritative_review_decision: decision, authoritative_review_classification: classification });
-            const reviewExecution = buildAuthenticatedRemediationReviewExecution({ taskId: f.taskId, reviewType,
+            const authenticatedExecution = buildAuthenticatedRemediationReviewExecution({ taskId: f.taskId, reviewType,
                 preflightSha256, fullReviewScope: current.preflight.changed_files,
-                authoritativeDecision: decision, authoritativeClassification: classification }).contract;
+                authoritativeDecision: decision, authoritativeClassification: classification });
+            const reviewExecution = authenticatedExecution.contract;
             assert.equal(reviewExecution.mode, 'DELTA');
             const publish = (targets: typeof current.targets) => writeSchema4ReviewPackage({ ...f, reviewsRoot, reviewType,
                 preflight: current.preflight, reviewExecution, evidenceFile: deltaFile,
@@ -595,18 +716,52 @@ describe('review-context trust-boundary handoff', () => {
                 reviewExecution: buildReviewRemediationReviewContract({ taskId: f.taskId, reviewType: 'code',
                     preflightSha256, fullReviewScope: codeScope.changedFiles }),
                 coverageContract: buildReviewCoverageContract({ reviewType: 'code', changedFiles: codeScope.changedFiles,
-                    categoryIds: codeScope.categoryIds, validationObligations: current.targets }) });
+                    categoryIds: codeScope.categoryIds }) });
             const audit = () => buildReviewCoverageAuditSummary({ reviewsRoot, taskId: f.taskId, requiredReviews: { code: true, test: true } });
-            publish(current.targets);
+            const deltaPackage = publish(current.targets);
+            const reusedCoverageOptions = { reviewType, preflight: current.preflight, repoRoot: f.repoRoot,
+                preflightPath: f.preflightPath, preflightSha256,
+                reviewContextPath: path.join(reviewsRoot, `${f.taskId}-${reviewType}-review-context.json`),
+                receiptPath: deltaPackage.receiptPath, reviewContext: deltaPackage.context,
+                coverageContract: deltaPackage.context.coverage_contract,
+                reviewExecutionValidationAuthority: authenticatedExecution.validationAuthority };
+            assert.ok(current.scope.changedFiles.length > reviewExecution.delta!.required_delta_targets.length,
+                'The FULL task domain must be wider than the accepted DELTA for this regression');
+            assert.deepEqual(getReusedReviewCoverageContractViolations(reusedCoverageOptions), [],
+                'Materialization must validate the authenticated DELTA domain, preserving every current declared target');
+            assert.ok(getReusedReviewCoverageContractViolations({ ...reusedCoverageOptions, preflightSha256: 'f'.repeat(64) }).length);
+            assert.ok(getReusedReviewCoverageContractViolations({ ...reusedCoverageOptions,
+                reviewExecutionValidationAuthority: { ...authenticatedExecution.validationAuthority, taskId: 'T-foreign' } }).length);
+            assert.ok(getReusedReviewCoverageContractViolations({ ...reusedCoverageOptions,
+                reviewContext: { ...deltaPackage.context, review_execution_preserved_by: { current_preflight_sha256: preflightSha256 } } }).length,
+            'A marker cannot invent current preservation authority');
+            assert.ok(getReusedReviewCoverageContractViolations({ ...reusedCoverageOptions,
+                reviewContext: { ...deltaPackage.context, review_execution: { ...reviewExecution,
+                    delta: { ...reviewExecution.delta, required_delta_targets: [] } } } }).length,
+            'A narrowed unbound execution must fail even if the provided coverage ledger looks valid');
+            let reuseMeasurement: NextStepMeasurement | undefined;
+            withNextStepMeasurement(() => withInvocationReadObservation(() => {
+                assert.deepEqual(getReusedReviewCoverageContractViolations(reusedCoverageOptions), []);
+                assert.ok(getReusedReviewCoverageContractViolations({ ...reusedCoverageOptions,
+                    reviewContext: { ...deltaPackage.context, review_execution_preserved_by: { forged: true } } }).length);
+            }), measurement => { reuseMeasurement = measurement; });
+            assert.equal(reuseMeasurement?.work['derive:coverage_contract'], 1,
+                'Changing handoff metadata must not rebuild the same declared graph, or bypass independent authority validation');
             const valid = audit(); assert.equal(valid.status, 'COMPLETE', JSON.stringify(valid));
             assert.equal(valid.review_execution_modes.delta_count, 1);
-            assert.equal(valid.entries.find(entry => entry.review_type === 'test')!.obligation_count, buildReviewCoverageContract({ reviewType, changedFiles: [deltaFile],
-                categoryIds: current.scope.categoryIds, validationObligations: current.targets }).obligation_count);
+            // A DELTA audit reports the full review scope that the DELTA history proves, not only the DELTA ledger.
+            assert.equal(valid.entries.find(entry => entry.review_type === 'test')!.obligation_count, buildReviewCoverageContract({ reviewType,
+                changedFiles: current.scope.changedFiles, categoryIds: current.scope.categoryIds,
+                acceptanceCriteria: current.scope.acceptanceCriteria, validationObligations: current.targets }).obligation_count);
             assert.ok(!current.preflight.changed_files.includes('RootSuite'));
             for (const mutation of ['omitted', 'altered']) {
                 const targets = structuredClone(current.targets);
                 if (mutation === 'omitted') targets.length = 0; else targets[0].attempt_id = 'foreign';
                 publish(targets);
+                assert.ok(getReusedReviewCoverageContractViolations({ ...reusedCoverageOptions,
+                    coverageContract: buildReviewCoverageContract({ reviewType, changedFiles: [deltaFile],
+                        categoryIds: current.scope.categoryIds, validationObligations: targets }) }).length,
+                'DELTA does not excuse omitted or altered current validation obligations');
                 const rejected = audit(); assert.equal(rejected.status, 'INCOMPLETE');
                 assert.ok(rejected.entries.find(entry => entry.review_type === 'test')!.violations.some(v => /does not match.*current-scope/iu.test(v)), mutation);
             }
@@ -727,6 +882,9 @@ describe('review-context trust-boundary handoff', () => {
                 expectedPreflightPayload: preflight, repoRoot: f.repoRoot,
                 ...buildReviewContextPreflightDiffExpectations(preflight, 'code') });
             assert.deepEqual(inspect(context), []);
+            // Real trust-boundary evidence: the manifest references at least one of its bodies in the written review context JSON.
+            assert.equal(context.trust_boundary_analysis.status, 'current');
+            assertElidedReviewContextReferencesResolve(context.reviewer_handoff.evidence_manifest.artifact_path, ['trust_boundary_analysis']);
             for (const mutation of ['omitted', 'stale']) {
                 const altered = structuredClone(context);
                 const targets = structuredClone(f.phases().obligations);
@@ -1016,7 +1174,7 @@ describe('review-context trust-boundary handoff', () => {
     });
 });
 
-it('Q5 declared quality consumes canonical current queries without parsing or scanning history again', async () => {
+it('checklist evidence is read without parsing the task history again', async () => {
     const f = declaredReviewFixture('security', { passing: true });
     try {
         await f.execute();
@@ -1037,7 +1195,7 @@ it('Q5 declared quality consumes canonical current queries without parsing or sc
     } finally { await f.cleanup(); }
 });
 
-it('Q5 current result preserves closed-cycle duplicate completion rejection through the real facade', async () => {
+it('a validation attempt completed twice is refused also across task cycles', async () => {
     const f = declaredReviewFixture('security', { passing: true });
     try {
         const evaluated = await f.execute();

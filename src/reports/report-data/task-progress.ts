@@ -97,11 +97,12 @@ function projectProgress(
     const completed = trusted && reportExists && audit.status === 'PASS' && next.status === 'DONE'
         && !!next.final_report && path.resolve(repoRoot, next.final_report.final_user_report_path) === reportPath;
     const state: TaskProgress['state'] = stale ? 'stale'
-        : audit.events_count === 0 && audit.integrity_status !== 'FAIL' ? 'incomplete'
+        : audit.events_count === 0 && audit.integrity_status !== 'FAILED' ? 'incomplete'
         : !trusted ? 'unknown'
         : completed ? 'completed'
         : audit.status === 'PASS' ? 'incomplete'
-        : next.status === 'BLOCKED' || next.status === 'SPLIT_REQUIRED' ? 'blocked'
+        : next.status === 'WAITING_FOR_OPERATOR' ? 'waiting'
+        : next.status === 'SPLIT_REQUIRED' ? 'blocked'
         : 'active';
     const stages = audit.gates.slice(0, MAX_PROGRESS_STAGES);
     const command = next.commands[0] || null;
@@ -120,7 +121,7 @@ function projectProgress(
             gate: stage.gate,
             status: !trusted ? 'unknown' : stage.status === 'FAIL' ? 'failed' : 'pending'
         })),
-        blocker: next.status === 'BLOCKED' || next.status === 'SPLIT_REQUIRED'
+        blocker: next.status === 'WAITING_FOR_OPERATOR' || next.status === 'SPLIT_REQUIRED'
             ? { gate: next.next_gate, reason: boundedText(next.reason) } : null,
         next_action: completed ? null : {
             gate: next.next_gate,

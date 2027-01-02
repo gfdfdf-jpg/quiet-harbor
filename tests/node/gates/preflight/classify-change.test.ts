@@ -14,7 +14,13 @@ import {
     matchOrdinaryDocPathPattern,
     normalizeOrdinaryDocPathPatterns
 } from '../../../../src/core/ordinary-doc-paths';
+import { listCodeScopePaths } from '../../../../src/gates/preflight/classify-change-scope-category';
 import { defaultCapabilities, makeConfig } from './classify-change-test-support';
+
+it('names exactly the changed files that need a code review, MDX is advisory unless declared source', () => {
+    assert.deepEqual(listCodeScopePaths(['docs/guide.md', 'docs/page.mdx', 'notes.txt', 'src/app.ts', 'src/page.mdx', 'tests/app.test.ts', 'tools/check.zz'],
+        makeConfig(), ['tools/check.zz']), ['src/app.ts']);
+});
 
 describe('default feature and test support layouts', () => {
     it('keeps production features and source directories in code review', () => {
@@ -542,7 +548,7 @@ describe('gates/classify-change', () => {
             ]);
         });
 
-        it('keeps security-sensitive markdown in docs-only scope while requiring security review', () => {
+        it('keeps security-sensitive markdown advisory and docs-only', () => {
             const result = classifyChange({
                 normalizedFiles: ['docs/security.md'],
                 taskIntent: 'Update security support promise',
@@ -557,9 +563,9 @@ describe('gates/classify-change', () => {
 
             assert.equal(result.scope_category, 'docs-only');
             assert.equal(result.required_reviews.code, false);
-            assert.equal(result.required_reviews.security, true);
+            assert.equal(result.required_reviews.security, false);
             assert.equal(result.required_reviews.test, false);
-            assert.deepEqual(result.triggers.ordinary_doc_path_matched_files, []);
+            assert.ok(result.triggers.review_suggestions?.some(item => item.lane === 'security'));
         });
 
         it('accepts a user-configured docs/plan.md ordinary doc path without code or test review', () => {
@@ -604,7 +610,7 @@ describe('gates/classify-change', () => {
             assert.deepEqual(result.triggers.test_ordinary_doc_suppressed_files, ['tests/plan.md']);
         });
 
-        it('keeps test review for unconfigured docs under test-like paths', () => {
+        it('suggests test review for unconfigured docs under test-like paths', () => {
             const result = classifyChange({
                 normalizedFiles: ['tests/README.md'],
                 taskIntent: 'Update test documentation',
@@ -618,8 +624,9 @@ describe('gates/classify-change', () => {
             });
 
             assert.equal(result.scope_category, 'docs-only');
-            assert.equal(result.triggers.test, true);
-            assert.equal(result.required_reviews.test, true);
+            assert.equal(result.triggers.test, false);
+            assert.ok(result.triggers.review_suggestions?.some(item => item.lane === 'test'));
+            assert.equal(result.required_reviews.test, false);
             assert.deepEqual(result.triggers.ordinary_doc_path_matched_files, []);
             assert.deepEqual(result.triggers.test_ordinary_doc_suppressed_files, []);
         });
@@ -705,23 +712,27 @@ describe('gates/classify-change', () => {
             assert.equal(result.required_reviews.code, false);
         });
 
-        it('keeps security review for sensitive paths under test scope', () => {
-            const result = classifyChange({
-                normalizedFiles: ['tests/security/auth-token.test.ts'],
-                taskIntent: 'Update sensitive auth test coverage',
-                changedLinesTotal: 12,
-                additionsTotal: 8,
-                deletionsTotal: 4,
-                renameCount: 0,
-                detectionSource: 'explicit_changed_files',
-                classificationConfig: makeConfig(),
-                reviewCapabilities: { ...defaultCapabilities, test: true }
-            });
+        it('requires security review for domain-named tests when an explicit security rule matches', () => {
+            for (const projectSecurityRule of [false, true]) {
+                const result = classifyChange({
+                    normalizedFiles: ['tests/security/auth-token.test.ts'],
+                    taskIntent: 'Update sensitive auth test coverage',
+                    changedLinesTotal: 12,
+                    additionsTotal: 8,
+                    deletionsTotal: 4,
+                    renameCount: 0,
+                    detectionSource: 'explicit_changed_files',
+                    classificationConfig: makeConfig(projectSecurityRule
+                        ? { security_trigger_regexes: ['^tests/security/auth-token\\.test\\.ts$'] } : {}),
+                    reviewCapabilities: { ...defaultCapabilities, test: true }
+                });
 
-            assert.equal(result.scope_category, 'test-only');
-            assert.equal(result.triggers.security, true);
-            assert.equal(result.required_reviews.security, true);
-            assert.equal(result.required_reviews.test, true);
+                assert.equal(result.scope_category, 'test-only');
+                assert.equal(result.triggers.security, projectSecurityRule);
+                assert.equal(result.required_reviews.security, projectSecurityRule);
+                assert.equal(result.required_reviews.test, true);
+                assert.equal(result.required_reviews.code, false);
+            }
         });
 
         it('triggers security review from sensitive runtime intent when path names are generic', () => {
@@ -878,7 +889,7 @@ describe('gates/classify-change', () => {
             assert.equal(result.required_reviews.performance, false);
             assert.equal(result.required_reviews.test, true);
             assert.deepEqual(result.triggers.api_test_only_suppressed_files, ['tests/api/RequestContract.test.ts']);
-            assert.equal(result.triggers.performance_test_only_suppressed_heuristic, true);
+            assert.equal(result.triggers.performance_test_only_suppressed_heuristic, false);
         });
 
         it('keeps protected control-plane documentation as docs-only without ordinary-doc trust', () => {
@@ -918,48 +929,6 @@ describe('gates/classify-change', () => {
             assert.equal(result.scope_category, 'audit-only');
             assert.equal(result.triggers.protected_control_plane_changed, true);
             assert.equal(result.triggers.protected_control_plane_docs_only, false);
-        });
-
-        it('rejects sensitive review trigger paths as ordinary docs even when configured', () => {
-            const result = classifyChange({
-                normalizedFiles: [
-                    'requirements.txt',
-                    'docs/security.md',
-                    'docs/graphql.md',
-                    'database/README.md'
-                ],
-                taskIntent: 'Update dependency, security, API, and database notes',
-                changedLinesTotal: 12,
-                additionsTotal: 8,
-                deletionsTotal: 4,
-                renameCount: 0,
-                detectionSource: 'explicit_changed_files',
-                classificationConfig: makeConfig({
-                    ordinary_doc_paths: [
-                        'requirements.txt',
-                        'docs/security.md',
-                        'docs/graphql.md',
-                        'database/README.md'
-                    ]
-                }),
-                reviewCapabilities: {
-                    ...defaultCapabilities,
-                    db: true,
-                    security: true,
-                    api: true,
-                    dependency: true
-                }
-            });
-
-            assert.equal(result.triggers.db, true);
-            assert.equal(result.triggers.security, true);
-            assert.equal(result.triggers.api, true);
-            assert.equal(result.triggers.dependency, true);
-            assert.equal(result.required_reviews.db, true);
-            assert.equal(result.required_reviews.security, true);
-            assert.equal(result.required_reviews.api, true);
-            assert.equal(result.required_reviews.dependency, true);
-            assert.deepEqual(result.triggers.ordinary_doc_path_matched_files, []);
         });
 
         it('keeps mixed ordinary docs plus runtime source changes on the code review path', () => {
@@ -1089,9 +1058,11 @@ describe('gates/classify-change', () => {
                     assert.deepEqual(result.triggers.db_weak_signal_files, []);
                     assert.ok((result.triggers.db_project_evidence as string[]).includes('package:pg'));
                     assert.ok((result.triggers.db_project_evidence as string[]).includes('flyway.conf'));
-                    assert.equal(result.triggers.db_downgrade_reason, 'ambient_project_db_evidence_with_non_db_changed_scope');
+                    assert.equal(result.triggers.db_downgrade_reason, result === docsResult
+                        ? 'project_db_evidence_without_db_changed_scope' : 'ambient_project_db_evidence_with_non_db_changed_scope');
                 }
-                assert.deepEqual(docsResult.triggers.db_ambient_signal_files, ['docs/flyway-runbook.md']);
+                assert.deepEqual(docsResult.triggers.db_ambient_signal_files, []);
+                assert.ok(docsResult.triggers.review_suggestions?.some(item => item.lane === 'db'));
                 assert.deepEqual(shellResult.triggers.db_ambient_signal_files, ['ops/flyway-backup.sh']);
             } finally {
                 fs.rmSync(repoRoot, { recursive: true, force: true });
@@ -1371,6 +1342,7 @@ describe('gates/classify-change', () => {
                     'tests/node/cli/commands/gates-preflight.test.ts',
                     ...generatedRuntimeFiles
                 ],
+                isSourceCheckout: true,
                 taskIntent: 'Keep generated task events out of review routing',
                 changedLinesTotal: 30,
                 additionsTotal: 25,
@@ -1420,6 +1392,7 @@ describe('gates/classify-change', () => {
                     'tests/node/gates/classify-change.test.ts',
                     'runtime/task-events/T-504-preflight.jsonl'
                 ],
+                isSourceCheckout: true,
                 taskIntent: 'Patch classifier source and tests',
                 changedLinesTotal: 55,
                 additionsTotal: 45,
@@ -1476,7 +1449,7 @@ describe('gates/classify-change', () => {
 
         it('treats root-level agent control-plane files as protected control-plane', () => {
             const result = classifyChange({
-                normalizedFiles: ['AGENTS.md', '.github/agents/orchestrator.md'],
+                normalizedFiles: ['AGENTS.md', '.windsurf/agents/orchestrator.md'],
                 taskIntent: 'Patch agent control plane',
                 changedLinesTotal: 8,
                 additionsTotal: 6,
@@ -1488,7 +1461,7 @@ describe('gates/classify-change', () => {
             });
 
             assert.equal(result.triggers.protected_control_plane_changed, true);
-            assert.deepEqual(result.triggers.changed_protected_files, ['AGENTS.md', '.github/agents/orchestrator.md']);
+            assert.deepEqual(result.triggers.changed_protected_files, ['AGENTS.md', '.windsurf/agents/orchestrator.md']);
         });
 
         it('treats root-level orchestrator source paths as protected only in the self-hosted source checkout', () => {

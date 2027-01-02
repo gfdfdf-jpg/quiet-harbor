@@ -1,8 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as gateHelpers from '../../gates/shared/helpers';
-import { assertValidTaskId } from '../../gate-runtime/task-events';
-import { resolveActiveTaskIds } from '../../core/active-task-state';
 import { resolveCanonicalReviewContextPath } from '../../gates/review-context/review-context-paths';
 import {
     resolveLegacyReviewTempRoot,
@@ -10,6 +8,10 @@ import {
     resolveReviewScratchRoots
 } from '../../gates/review/review-scratch-paths';
 import { writeReviewArtifactJson, writeReviewArtifactText } from '../../gate-runtime/review-artifacts';
+import { getErrorMessage } from '../../gate-runtime/timeline/task-events-io-result';
+import { isPathInsideRoot, isReviewTempPathOwnedByTask, scanReviewTempFiles } from './review-temp-ownership';
+
+export { isTaskOwnedReviewTempPath } from './review-temp-ownership';
 
 export interface TerminalLogCleanupResult {
     triggered: boolean;
@@ -20,29 +22,6 @@ export interface TerminalLogCleanupResult {
     missing_paths: string[];
     retained_paths: string[];
     errors: string[];
-}
-
-interface ReviewTempOwnership {
-    task_id: string | null;
-    task_id_key: string | null;
-    review_type: string | null;
-}
-
-const REVIEW_TEMP_STALE_AGE_MS = 24 * 60 * 60 * 1000;
-const REVIEW_TEMP_REVIEW_TYPES = [
-    'code',
-    'db',
-    'security',
-    'refactor',
-    'api',
-    'test',
-    'performance',
-    'infra',
-    'dependency'
-] as const;
-
-function getErrorMessage(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
 }
 
 function requireResolvedPath(resolvedPath: string | null, label: string): string {
@@ -63,12 +42,6 @@ function createTerminalCleanupResult(triggered: boolean): TerminalLogCleanupResu
         retained_paths: [],
         errors: []
     };
-}
-
-function isPathInsideRoot(candidatePath: string, rootPath: string): boolean {
-    const normalizedCandidatePath = gateHelpers.normalizePath(path.resolve(candidatePath)).toLowerCase();
-    const normalizedRootPath = gateHelpers.normalizePath(path.resolve(rootPath)).toLowerCase();
-    return normalizedCandidatePath === normalizedRootPath || normalizedCandidatePath.startsWith(`${normalizedRootPath}/`);
 }
 
 function pruneEmptyDirectoriesUpToRoot(startDirectory: string, rootDirectory: string): void {
@@ -116,184 +89,6 @@ function pruneEmptyDirectoryTree(rootDirectory: string): void {
         } catch {
             // Best-effort cleanup only. Retained paths are reported by the next cleanup pass.
         }
-    }
-}
-
-function normalizeTaskIdForComparison(taskId: unknown): string | null {
-    const rawTaskId = String(taskId || '').trim();
-    if (!rawTaskId) {
-        return null;
-    }
-    try {
-        return assertValidTaskId(rawTaskId).toLowerCase();
-    } catch {
-        return null;
-    }
-}
-
-function normalizeReviewTypeForComparison(reviewType: string | null | undefined): string | null {
-    const normalized = String(reviewType || '').trim().toLowerCase();
-    return REVIEW_TEMP_REVIEW_TYPES.includes(normalized as typeof REVIEW_TEMP_REVIEW_TYPES[number])
-        ? normalized
-        : null;
-}
-
-function parseReviewTempFileNameOwnership(fileName: string): ReviewTempOwnership {
-    const normalizedFileName = String(fileName || '').trim();
-    const normalizedLowerFileName = normalizedFileName.toLowerCase();
-    for (const reviewType of REVIEW_TEMP_REVIEW_TYPES) {
-        for (const marker of [`-${reviewType}-`, `-${reviewType}.`]) {
-            let searchFromIndex = normalizedLowerFileName.length;
-            while (searchFromIndex > 0) {
-                const markerIndex = normalizedLowerFileName.lastIndexOf(marker, searchFromIndex - 1);
-                if (markerIndex <= 0) {
-                    break;
-                }
-                const candidateTaskId = normalizedFileName.slice(0, markerIndex);
-                const candidateTaskIdKey = normalizeTaskIdForComparison(candidateTaskId);
-                if (candidateTaskIdKey) {
-                    return {
-                        task_id: candidateTaskId,
-                        task_id_key: candidateTaskIdKey,
-                        review_type: reviewType
-                    };
-                }
-                searchFromIndex = markerIndex;
-            }
-        }
-    }
-
-    return {
-        task_id: null,
-        task_id_key: null,
-        review_type: null
-    };
-}
-
-function getReviewTempRelativeSegments(reviewTempRoot: string, candidatePath: string): string[] {
-    const resolvedReviewTempRoot = path.resolve(reviewTempRoot);
-    const resolvedCandidatePath = path.resolve(candidatePath);
-    if (!isPathInsideRoot(resolvedCandidatePath, resolvedReviewTempRoot)) {
-        return [];
-    }
-    const relativePath = gateHelpers.normalizePath(path.relative(resolvedReviewTempRoot, resolvedCandidatePath));
-    if (!relativePath || relativePath === '.') {
-        return [];
-    }
-    return relativePath.split('/').filter((segment) => segment.length > 0);
-}
-
-function inspectReviewTempOwnership(reviewTempRoot: string, candidatePath: string): ReviewTempOwnership {
-    const relativeSegments = getReviewTempRelativeSegments(reviewTempRoot, candidatePath);
-    let taskId: string | null = null;
-    let taskIdKey: string | null = null;
-    let reviewType: string | null = null;
-    const lastSegmentIndex = relativeSegments.length - 1;
-
-    for (let index = 0; index < lastSegmentIndex; index += 1) {
-        const segment = relativeSegments[index];
-        const segmentTaskIdKey = normalizeTaskIdForComparison(segment);
-        const nextSegmentReviewType = normalizeReviewTypeForComparison(relativeSegments[index + 1] || '');
-        if (segmentTaskIdKey && nextSegmentReviewType) {
-            taskId = segment;
-            taskIdKey = segmentTaskIdKey;
-            reviewType = nextSegmentReviewType;
-        }
-    }
-
-    const fileNameOwnership = parseReviewTempFileNameOwnership(path.basename(candidatePath));
-    if (!taskIdKey && fileNameOwnership.task_id_key) {
-        taskId = fileNameOwnership.task_id;
-        taskIdKey = fileNameOwnership.task_id_key;
-    }
-    if (!reviewType && fileNameOwnership.review_type) {
-        reviewType = fileNameOwnership.review_type;
-    }
-
-    return {
-        task_id: taskId,
-        task_id_key: taskIdKey,
-        review_type: reviewType
-    };
-}
-
-function isReviewTempPathOwnedByTask(reviewTempRoot: string, candidatePath: string, taskId: string): boolean {
-    const normalizedTaskId = normalizeTaskIdForComparison(taskId);
-    if (!normalizedTaskId) {
-        return false;
-    }
-
-    const ownership = inspectReviewTempOwnership(reviewTempRoot, candidatePath);
-    if (ownership.task_id_key === normalizedTaskId) {
-        return true;
-    }
-
-    const relativeSegments = getReviewTempRelativeSegments(reviewTempRoot, candidatePath);
-    if (relativeSegments.some((segment) => segment.toLowerCase() === normalizedTaskId)) {
-        return true;
-    }
-
-    return path.basename(candidatePath).toLowerCase().startsWith(`${normalizedTaskId}-`);
-}
-
-export function isTaskOwnedReviewTempPath(repoRoot: string, taskId: string, candidatePath: string): boolean {
-    let resolvedCandidatePath: string | null;
-    try {
-        resolvedCandidatePath = gateHelpers.resolvePathInsideRepo(candidatePath, repoRoot, { allowMissing: true });
-    } catch {
-        return false;
-    }
-    if (!resolvedCandidatePath) {
-        return false;
-    }
-    if (!gateHelpers.isPathRealpathInsideRoot(resolvedCandidatePath, repoRoot, { allowMissing: true })) {
-        return false;
-    }
-    const reviewScratchRoot = resolveReviewScratchRoot(repoRoot);
-    if (!isPathInsideRoot(resolvedCandidatePath, reviewScratchRoot)) {
-        return false;
-    }
-    if (!gateHelpers.isPathRealpathInsideRoot(resolvedCandidatePath, reviewScratchRoot, { allowMissing: true })) {
-        return false;
-    }
-    return isReviewTempPathOwnedByTask(reviewScratchRoot, resolvedCandidatePath, taskId);
-}
-
-function resolveReviewTempActiveTaskIdKeys(repoRoot: string, currentTaskId: string): Set<string> {
-    const activeTaskIds = resolveActiveTaskIds(repoRoot, gateHelpers.joinOrchestratorPath(repoRoot, ''));
-    const currentTaskIdKey = normalizeTaskIdForComparison(currentTaskId);
-    const activeTaskIdKeys = new Set<string>();
-    for (const activeTaskId of activeTaskIds) {
-        const activeTaskIdKey = normalizeTaskIdForComparison(activeTaskId);
-        if (!activeTaskIdKey || activeTaskIdKey === currentTaskIdKey) {
-            continue;
-        }
-        activeTaskIdKeys.add(activeTaskIdKey);
-    }
-    return activeTaskIdKeys;
-}
-
-function isReviewTempPathOwnedByAnyTask(reviewTempRoot: string, candidatePath: string, taskIdKeys: ReadonlySet<string>): boolean {
-    const ownership = inspectReviewTempOwnership(reviewTempRoot, candidatePath);
-    if (ownership.task_id_key && taskIdKeys.has(ownership.task_id_key)) {
-        return true;
-    }
-
-    const relativeSegments = getReviewTempRelativeSegments(reviewTempRoot, candidatePath);
-    if (relativeSegments.some((segment) => taskIdKeys.has(segment.toLowerCase()))) {
-        return true;
-    }
-
-    const basename = path.basename(candidatePath).toLowerCase();
-    return [...taskIdKeys].some((taskIdKey) => basename.startsWith(`${taskIdKey}-`));
-}
-
-function isReviewTempFileStale(candidatePath: string, nowMs: number): boolean {
-    try {
-        const stat = fs.statSync(candidatePath);
-        return nowMs - stat.mtimeMs >= REVIEW_TEMP_STALE_AGE_MS;
-    } catch {
-        return false;
     }
 }
 
@@ -551,90 +346,39 @@ export function cleanupTerminalCompileLogs(repoRoot: string, taskId: string): Te
     return result;
 }
 
+function deleteReviewTempFile(
+    repoRoot: string,
+    filePath: string,
+    result: TerminalLogCleanupResult,
+    kindLabel: string
+): boolean {
+    const deletedPathsBeforeCleanup = result.deleted_paths.length;
+    cleanupCandidateFilePath(repoRoot, filePath, result, kindLabel);
+    if (result.deleted_paths.length === deletedPathsBeforeCleanup) {
+        return false;
+    }
+    const reviewTempRoot = resolveReviewScratchRoots(repoRoot)
+        .find((candidateRoot) => isPathInsideRoot(filePath, candidateRoot));
+    if (reviewTempRoot) {
+        pruneEmptyDirectoriesUpToRoot(path.dirname(filePath), reviewTempRoot);
+    }
+    return true;
+}
+
 export function cleanupTerminalReviewTempOutputs(repoRoot: string, taskId: string): TerminalLogCleanupResult {
     const result = createTerminalCleanupResult(true);
-    const candidatePaths = new Set<string>();
-    const staleCandidatePaths = new Set<string>();
-    const retainedPaths = new Set<string>();
-    const nowMs = Date.now();
-    const activeTaskIdKeys = resolveReviewTempActiveTaskIdKeys(repoRoot, taskId);
+    const scan = scanReviewTempFiles(repoRoot, taskId);
+    result.errors.push(...scan.errors);
 
-    for (const reviewTempRoot of resolveReviewScratchRoots(repoRoot)) {
-        if (!fs.existsSync(reviewTempRoot) || !fs.statSync(reviewTempRoot).isDirectory()) {
-            continue;
-        }
-
-        const directoryQueue = [reviewTempRoot];
-        while (directoryQueue.length > 0) {
-            const currentDirectory = directoryQueue.pop() as string;
-            let entries: fs.Dirent[];
-            try {
-                entries = fs.readdirSync(currentDirectory, { withFileTypes: true });
-            } catch (error) {
-                result.errors.push(
-                    `Failed to read review temp directory '${gateHelpers.normalizePath(currentDirectory)}': ${getErrorMessage(error)}`
-                );
-                continue;
-            }
-
-            for (const entry of entries) {
-                const entryPath = path.join(currentDirectory, entry.name);
-                if (entry.isDirectory()) {
-                    directoryQueue.push(entryPath);
-                    continue;
-                }
-                if (!entry.isFile()) {
-                    continue;
-                }
-                if (isReviewTempPathOwnedByTask(reviewTempRoot, entryPath, taskId)) {
-                    candidatePaths.add(entryPath);
-                    continue;
-                }
-                if (!isReviewTempFileStale(entryPath, nowMs)) {
-                    retainedPaths.add(gateHelpers.normalizePath(entryPath));
-                    continue;
-                }
-
-                if (isReviewTempPathOwnedByAnyTask(reviewTempRoot, entryPath, activeTaskIdKeys)) {
-                    retainedPaths.add(gateHelpers.normalizePath(entryPath));
-                    continue;
-                }
-                const ownership = inspectReviewTempOwnership(reviewTempRoot, entryPath);
-                if (!ownership.task_id_key) {
-                    retainedPaths.add(gateHelpers.normalizePath(entryPath));
-                    continue;
-                }
-                staleCandidatePaths.add(entryPath);
-            }
+    for (const filePath of scan.taskOwnedPaths) {
+        deleteReviewTempFile(repoRoot, filePath, result, 'Review temp output');
+    }
+    for (const filePath of scan.stalePaths) {
+        if (deleteReviewTempFile(repoRoot, filePath, result, 'Review temp stale output')) {
+            result.stale_deleted_paths.push(gateHelpers.normalizePath(filePath));
         }
     }
-
-    for (const candidatePath of [...candidatePaths].sort()) {
-        const deletedPathsBeforeCleanup = result.deleted_paths.length;
-        cleanupCandidateFilePath(repoRoot, candidatePath, result, 'Review temp output');
-        if (result.deleted_paths.length > deletedPathsBeforeCleanup) {
-            for (const reviewTempRoot of resolveReviewScratchRoots(repoRoot)) {
-                if (isPathInsideRoot(candidatePath, reviewTempRoot)) {
-                    pruneEmptyDirectoriesUpToRoot(path.dirname(candidatePath), reviewTempRoot);
-                    break;
-                }
-            }
-        }
-    }
-    for (const candidatePath of [...staleCandidatePaths].sort()) {
-        const deletedPathsBeforeCleanup = result.deleted_paths.length;
-        cleanupCandidateFilePath(repoRoot, candidatePath, result, 'Review temp stale output');
-        if (result.deleted_paths.length > deletedPathsBeforeCleanup) {
-            result.stale_deleted_paths.push(gateHelpers.normalizePath(candidatePath));
-            for (const reviewTempRoot of resolveReviewScratchRoots(repoRoot)) {
-                if (isPathInsideRoot(candidatePath, reviewTempRoot)) {
-                    pruneEmptyDirectoriesUpToRoot(path.dirname(candidatePath), reviewTempRoot);
-                    break;
-                }
-            }
-        }
-    }
-    result.retained_paths = [...retainedPaths].sort();
+    result.retained_paths = scan.retainedPaths;
     for (const reviewTempRoot of [resolveReviewScratchRoot(repoRoot), resolveLegacyReviewTempRoot(repoRoot)]) {
         pruneEmptyDirectoryTree(reviewTempRoot);
         pruneEmptyDirectoriesUpToRoot(reviewTempRoot, reviewTempRoot);

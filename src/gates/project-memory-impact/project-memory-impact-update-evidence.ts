@@ -2,12 +2,13 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DEFAULT_GIT_TIMEOUT_MS, spawnSyncWithTimeout } from '../../core/subprocess';
 import { parsePorcelainV1Z } from '../../core/git-path-output';
+import { readValidationFile } from '../../core/project-validation-identity';
 import {
     PROJECT_MEMORY_REQUIRED_FILE_NAMES,
     resolveLiveProjectMemoryDir
 } from '../../core/project-memory';
 import { isPlainObject } from '../../core/config-merge';
-import { fileSha256, normalizePath } from '../shared/helpers';
+import { normalizePath } from '../shared/helpers';
 import { readJsonFileIfPresent, toRepoPath, uniqueSorted } from './project-memory-impact-common';
 import {
     type ProjectMemoryImpactArtifact,
@@ -41,12 +42,24 @@ function normalizeUpdatedMemoryFile(repoRoot: string, bundleRoot: string, value:
     return toRepoPath(path.relative(repoRoot, fullPath));
 }
 
-function hashUpdatedMemoryFiles(repoRoot: string, updatedMemoryFiles: readonly string[]): Record<string, string> {
-    const hashes: Record<string, string> = {};
-    for (const repoPath of updatedMemoryFiles) {
-        hashes[repoPath] = fileSha256(path.join(repoRoot, repoPath)) ?? '';
+function readScopedMemoryFileHash(repoRoot: string, repoPath: string): string | null {
+    try {
+        return readValidationFile(repoRoot, repoPath).identity.sha256;
+    } catch {
+        return null;
     }
-    return hashes;
+}
+
+function hashUpdatedMemoryFiles(repoRoot: string, files: readonly string[]): Record<string, string> {
+    return Object.fromEntries(files.map((file) => [file, readScopedMemoryFileHash(repoRoot, file) ?? '']));
+}
+
+function findOutOfScopeEvidenceFiles(
+    affected: ReadonlySet<string>,
+    updated: readonly string[],
+    skipped: readonly string[]
+): string[] {
+    return uniqueSorted([...updated, ...skipped]).filter((file) => !affected.has(file));
 }
 
 function buildMissingUpdatedFiles(
@@ -185,7 +198,12 @@ export function readUpdateEvidence(updateArtifactPath: string): ProjectMemoryUpd
     if (!isPlainObject(parsed)) {
         return null;
     }
-    if (parsed.schema_version !== 1 || parsed.status !== 'UPDATED') {
+    if (parsed.schema_version !== 1 || parsed.status !== 'UPDATED'
+        || [parsed.updated_memory_files, parsed.skipped_memory_files].some(list => list !== undefined
+            && (!Array.isArray(list) || list.some(file => typeof file !== 'string')))
+        || [parsed.updated_file_hashes, parsed.skipped_file_hashes].some(map => map !== undefined
+            && (!isPlainObject(map) || Object.values(map).some(hash => typeof hash !== 'string')))
+        || (parsed.skip_unchanged_candidates_rationale != null && typeof parsed.skip_unchanged_candidates_rationale !== 'string')) {
         return null;
     }
     return parsed as unknown as ProjectMemoryUpdateEvidence;
@@ -209,15 +227,16 @@ export function validateExistingUpdateEvidence(input: {
         };
     }
     const updatedMemoryFiles = Array.isArray(evidence.updated_memory_files)
-        ? evidence.updated_memory_files.map((file) => toRepoPath(String(file || ''))).filter(Boolean)
+        ? evidence.updated_memory_files.map((file) => toRepoPath(file)).filter(Boolean)
         : [];
     const skippedMemoryFiles = Array.isArray(evidence.skipped_memory_files)
-        ? evidence.skipped_memory_files.map((file) => toRepoPath(String(file || ''))).filter(Boolean)
+        ? evidence.skipped_memory_files.map((file) => toRepoPath(file)).filter(Boolean)
         : [];
     const missingUpdated = buildMissingUpdatedFiles(input.affectedMemoryFiles, updatedMemoryFiles, skippedMemoryFiles);
     const invalidReasons: string[] = [];
     let status: ProjectMemoryUpdateEvidenceStatus = 'VALID';
     const rationale = normalizeRationale(evidence.skip_unchanged_candidates_rationale);
+    const affectedSet = new Set(input.affectedMemoryFiles);
 
     if (evidence.impact_fingerprint_sha256 !== input.impactFingerprint) {
         status = 'STALE';
@@ -239,6 +258,11 @@ export function validateExistingUpdateEvidence(input: {
         status = 'INVALID';
         invalidReasons.push(`Memory files cannot be both updated and skipped: ${overlap.join(', ')}.`);
     }
+    const outsideScope = findOutOfScopeEvidenceFiles(affectedSet, updatedMemoryFiles, skippedMemoryFiles);
+    if (outsideScope.length > 0) {
+        status = 'INVALID';
+        invalidReasons.push(`Update evidence names files outside the affected project-memory scope: ${outsideScope.join(', ')}.`);
+    }
     const expectedHashes = isPlainObject(evidence.updated_file_hashes)
         ? evidence.updated_file_hashes as Record<string, unknown>
         : {};
@@ -246,28 +270,28 @@ export function validateExistingUpdateEvidence(input: {
         ? evidence.skipped_file_hashes as Record<string, unknown>
         : {};
     for (const repoPath of updatedMemoryFiles) {
-        const fullPath = path.join(input.repoRoot, repoPath);
-        if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
+        if (!affectedSet.has(repoPath)) continue;
+        const actualHash = readScopedMemoryFileHash(input.repoRoot, repoPath);
+        if (!actualHash) {
             status = 'TAMPERED';
-            invalidReasons.push(`Updated memory file no longer exists: ${repoPath}.`);
+            invalidReasons.push(`Updated memory file cannot be verified within the repository: ${repoPath}.`);
             continue;
         }
-        const expectedHash = String(expectedHashes[repoPath] || '');
-        const actualHash = fileSha256(fullPath);
+        const expectedHash = expectedHashes[repoPath];
         if (!expectedHash || expectedHash !== actualHash) {
             status = 'TAMPERED';
             invalidReasons.push(`Updated memory file hash changed after evidence was recorded: ${repoPath}.`);
         }
     }
     for (const repoPath of skippedMemoryFiles) {
-        const fullPath = path.join(input.repoRoot, repoPath);
-        if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
+        if (!affectedSet.has(repoPath)) continue;
+        const actualHash = readScopedMemoryFileHash(input.repoRoot, repoPath);
+        if (!actualHash) {
             status = 'TAMPERED';
-            invalidReasons.push(`Skipped memory file no longer exists: ${repoPath}.`);
+            invalidReasons.push(`Skipped memory file cannot be verified within the repository: ${repoPath}.`);
             continue;
         }
-        const expectedHash = String(expectedSkippedHashes[repoPath] || '');
-        const actualHash = fileSha256(fullPath);
+        const expectedHash = expectedSkippedHashes[repoPath];
         if (!expectedHash || expectedHash !== actualHash) {
             status = 'TAMPERED';
             invalidReasons.push(`Skipped memory file hash changed after evidence was recorded: ${repoPath}.`);
@@ -320,7 +344,6 @@ export function buildUpdateEvidence(input: {
             violations.push(error instanceof Error ? error.message : String(error));
         }
     }
-    const updatedMemoryFiles = uniqueSorted(normalizedUpdatedFiles);
     const normalizedSkippedFiles: string[] = [];
     for (const rawFile of explicitSkipped) {
         try {
@@ -330,6 +353,11 @@ export function buildUpdateEvidence(input: {
         }
     }
     const affectedSet = new Set(input.affectedMemoryFiles);
+    const outsideScope = findOutOfScopeEvidenceFiles(affectedSet, normalizedUpdatedFiles, normalizedSkippedFiles);
+    if (outsideScope.length > 0) {
+        violations.push(`Confirmed evidence names files outside the affected project-memory scope: ${outsideScope.join(', ')}.`);
+    }
+    const updatedMemoryFiles = uniqueSorted(normalizedUpdatedFiles).filter((file) => affectedSet.has(file));
     const updatedSet = new Set(updatedMemoryFiles);
     const skippedMemoryFiles = uniqueSorted([
         ...normalizedSkippedFiles,
@@ -355,6 +383,11 @@ export function buildUpdateEvidence(input: {
         && updatedMemoryFiles.some((file) => file.endsWith('/compact.md'));
     const hashes = hashUpdatedMemoryFiles(input.repoRoot, updatedMemoryFiles);
     const skippedHashes = hashUpdatedMemoryFiles(input.repoRoot, skippedMemoryFiles);
+    const unverified = Object.entries({ ...hashes, ...skippedHashes })
+        .filter(([, hash]) => !hash).map(([file]) => file);
+    if (unverified.length > 0) {
+        violations.push(`Memory file evidence cannot be verified within the repository: ${unverified.join(', ')}.`);
+    }
     const evidence: ProjectMemoryUpdateEvidence = {
         schema_version: 1,
         timestamp_utc: new Date().toISOString(),

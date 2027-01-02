@@ -1,4 +1,5 @@
 import { isPlainRecord } from '../../core/records';
+import { ConcurrentReviewPublicationError } from '../../gate-runtime/review/concurrent-review-publication-error';
 
 const RETRYABLE_FINALIZATION_ERROR_CODES = new Set(['EPERM', 'EACCES', 'EBUSY', 'ENOSPC', 'EMFILE', 'EAGAIN', 'EIO']);
 
@@ -10,7 +11,8 @@ export function isRetryableCompletionFinalizationError(error: unknown): boolean 
         const details = current as { code?: unknown; cause?: unknown };
         // Only the primary cause grants retryability; repair messages can include rollback failures.
         if (details.cause === undefined) {
-            return typeof details.code === 'string' && RETRYABLE_FINALIZATION_ERROR_CODES.has(details.code);
+            return current instanceof ConcurrentReviewPublicationError
+                || typeof details.code === 'string' && RETRYABLE_FINALIZATION_ERROR_CODES.has(details.code);
         }
         current = details.cause;
     }

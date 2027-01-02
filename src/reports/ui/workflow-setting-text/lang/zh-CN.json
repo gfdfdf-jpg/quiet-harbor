@@ -107,22 +107,22 @@
   },
   "compile-gate-command": {
     "label": "compile-gate 命令",
-    "description": "compile-gate 用于编译/构建/类型检查验证时执行的命令。若在 workflow-config 中未配置，则 compile-gate 将以 fail-closed 方式结束，直到配置项目专用命令。"
+    "description": "compile-gate 用于编译/构建/类型检查验证时执行的命令。若在 workflow-config 中未配置，则 compile-gate 将以 fail-closed 方式结束，直到配置项目专用命令。 本地界面的编辑与任务测试设置一样使用受审计的 `garda workflow set` 路径，并且需要明确确认。"
   },
   "compile-gate-command-fallback": {
     "description": "未在 workflow-config 中设置；compile-gate 将以 fail-closed 方式结束，直到配置项目专用命令。"
   },
   "full-suite-enabled": {
-    "label": "强制完整套件验证",
-    "description": "控制是否将已配置的完整套件测试命令纳入任务生命周期。",
+    "label": "强制任务测试验证",
+    "description": "控制是否将已配置的任务测试命令纳入任务生命周期。",
     "options": {
       "true": {
         "label": "启用",
-        "description": "已配置的完整套件命令在任务生命周期中为必填项。"
+        "description": "已配置的任务测试命令在任务生命周期中为必填项。"
       },
       "false": {
         "label": "禁用",
-        "description": "除非其他工作流路径要求，否则将跳过完整套件门禁。"
+        "description": "除非其他工作流路径要求，否则将跳过任务测试门禁。"
       }
     }
   },
@@ -141,24 +141,24 @@
     }
   },
   "full-suite-command": {
-    "label": "完整套件命令",
-    "description": "启用强制完整套件验证时，完整套件门禁执行的命令。"
+    "label": "任务测试命令",
+    "description": "启用强制任务测试验证时，任务测试门禁执行的命令。"
   },
   "full-suite-timeout-ms": {
-    "label": "完整套件超时",
-    "description": "完整套件命令的最大运行时间（毫秒）。"
+    "label": "任务测试超时",
+    "description": "任务测试命令的最大运行时间（毫秒）。"
   },
   "full-suite-green-summary-max-lines": {
-    "label": "成功完整套件摘要行数",
-    "description": "在紧凑任务证据中保留的成功完整套件输出行数。"
+    "label": "成功任务测试摘要行数",
+    "description": "在紧凑任务证据中保留的成功任务测试输出行数。"
   },
   "full-suite-red-failure-chunk-lines": {
     "label": "失败输出块行数",
-    "description": "每个紧凑失败块中保留的失败完整套件输出行数。"
+    "description": "每个紧凑失败块中保留的失败任务测试输出行数。"
   },
   "full-suite-out-of-scope-failure-policy": {
     "label": "范围外失败处理",
-    "description": "当完整套件输出显示当前任务范围外的失败时，工作流的处理方式。",
+    "description": "当任务测试输出显示当前任务范围外的失败时，工作流的处理方式。",
     "options": {
       "AUDIT_AND_BLOCK": {
         "label": "记录并阻止",
@@ -171,20 +171,20 @@
     }
   },
   "full-suite-placement": {
-    "label": "完整套件执行位置",
-    "description": "强制完整套件门禁在任务生命周期中的执行时机。",
+    "label": "任务测试执行位置",
+    "description": "强制任务测试门禁在任务生命周期中的执行时机。",
     "options": {
       "after_compile_before_reviews": {
         "label": "编译后、评审前",
-        "description": "在编译通过后、评审工作开始前运行完整套件。"
+        "description": "在编译通过后、评审工作开始前运行任务测试。"
       },
       "before_test_review": {
         "label": "测试评审前",
-        "description": "在测试评审通道需要证据之前立即运行完整套件。"
+        "description": "在测试评审通道需要证据之前立即运行任务测试。"
       },
       "before_completion": {
         "label": "完成前",
-        "description": "将完整套件推迟到最终完成路径。"
+        "description": "将任务测试推迟到最终完成路径。"
       }
     }
   },
@@ -202,7 +202,7 @@
       },
       "code_first_optional": {
         "label": "可选项代码优先",
-        "description": "API、性能、基础设施和依赖项等待代码 PASS；测试仍位于所有必填上游评审的下游。"
+        "description": "代码评审先运行；代码 PASS 后，其他所有必填专项评审并行运行；测试仍位于所有必填上游评审的下游。"
       },
       "strict_sequential": {
         "label": "严格顺序",
@@ -288,7 +288,7 @@
   },
   "review-cycle-max-failed-non-test-reviews": {
     "label": "失败非测试评审上限",
-    "description": "评审循环防护触发前的最大失败非测试评审尝试次数。"
+    "description": "评审循环防护触发前的最大失败非测试评审尝试次数。在并行评审模式下（除 strict_sequential 外的所有模式），实际上限为该值 × 1.5 并向上取整。"
   },
   "review-cycle-max-total-non-test-reviews": {
     "label": "非测试评审总上限",
@@ -474,22 +474,22 @@
     }
   },
   "full-suite-timeout-blocker": {
-    "label": "full-suite 超时阻塞器",
-    "description": "控制重复 full-suite 超时是阻止任务并建议修复任务，还是作为最终警告继续。",
+    "label": "任务测试超时阻断",
+    "description": "控制重复任务测试超时是阻止任务并建议修复任务，还是作为最终警告继续。",
     "options": {
       "true": {
         "label": "true",
-        "description": "重复 full-suite 超时会阻止任务完成并建议修复任务。"
+        "description": "重复任务测试超时会阻止任务完成并建议修复任务。"
       },
       "false": {
         "label": "false",
-        "description": "重复 full-suite 超时会作为警告报告，不阻止完成。"
+        "description": "重复任务测试超时会作为警告报告，不阻止完成。"
       }
     }
   },
   "full-suite-timeout-retry-count": {
-    "label": "full-suite 超时重试",
-    "description": "超时后在应用超时策略前重试 full-suite 命令的次数。"
+    "label": "任务测试超时重试",
+    "description": "超时后在应用超时策略前重试 任务测试命令的次数。"
   },
   "optional-checks-enabled": {
     "label": "可选质量检查",
@@ -497,11 +497,11 @@
     "options": {
       "true": {
         "label": "开启",
-        "description": "代理会在昂贵的 gate 之前运行已配置的建议性自检规则。"
+        "description": "需要检查清单证据时，代理会在编译、评审或任务测试之前运行已配置的建议性自检规则。"
       },
       "false": {
         "label": "关闭",
-        "description": "跳过可选的 quality-checklist gate，但不会替代必需的编译、评审或 full-suite gate。"
+        "description": "跳过可选的 quality-checklist gate，但不会替代必需的编译、评审或 任务测试gate。"
       }
     }
   },
@@ -586,6 +586,20 @@
       "false": {
         "label": "关闭",
         "description": "所有子任务验收后自动完成。"
+      }
+    }
+  },
+  "review-delegation-no-delegate": {
+    "label": "禁用评审委派",
+    "description": "开启后，强制评审无法委派给评审代理，任务和评审关卡会安全停止，而不是运行评审。",
+    "options": {
+      "true": {
+        "label": "开启",
+        "description": "评审委派已关闭；需要评审的关卡会停止。"
+      },
+      "false": {
+        "label": "关闭",
+        "description": "强制评审会委派给评审代理。"
       }
     }
   }

@@ -37,11 +37,11 @@ const definitions: readonly OptionalQualitySettingDefinition[] = [
         options: [
             {
                 value: 'true', label: 'On',
-                description: 'Agents run the configured advisory self-check rules before compile, review, or full-suite work when checklist evidence is needed.'
+                description: 'Agents run the configured advisory self-check rules before compile, review, or task-test work when checklist evidence is needed.'
             },
             {
                 value: 'false', label: 'Off',
-                description: 'The optional quality-checklist gate is skipped without replacing mandatory compile, review, or full-suite gates.'
+                description: 'The optional quality-checklist gate is skipped without replacing mandatory compile, review, or task-test gates.'
             }
         ]
     },

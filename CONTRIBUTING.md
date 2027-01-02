@@ -8,7 +8,7 @@ Issue forms and the default PR template become available in GitHub's interface a
 
 ## Prepare a Source Checkout
 
-Use Git and a supported Node.js runtime: Node 24 is the primary line and Node 22.13+ is the compatibility line. See the [runtime contract](docs/node-runtime-contract.md) for the supported matrix.
+Use Git and Node.js 24 or newer for Garda 2.0. Node 24 is the primary line; the test matrix covers Node 24 and Node 26. Node 22 users should use Garda 1.4.x. See the [runtime contract](docs/node-runtime-contract.md) for the supported matrix.
 
 ```shell
 git clone https://github.com/Garda-Studio/garda-agent-orchestrator.git
@@ -19,6 +19,8 @@ node bin/garda.js --help
 ```
 
 `src/**/*.ts` owns runtime behavior; `bin/garda.js` and `dist/**` are compiled outputs. Edit source files and let the build generate the runtime. Consumer installation and source development are described separately in [run methods](docs/run-methods.md).
+
+Comments explain why, invariants, ordering, failure behavior or compatibility. Do not restate names or cite private task IDs, reviewers or reports. Name tests by behavior.
 
 ## Work on a Change
 
@@ -51,9 +53,9 @@ A maintainer checks the evidence and its correspondence to the current PR before
 
 ## CI and Pull Request Review
 
-CI runs require explicit authorization from the repository owner for this project and the selected checks. Preparing a PR or requesting verification does not authorize cloud CI. Prefer relevant local checks; retain every mandatory Garda gate and use the affected test scope through the audited workflow configuration. A full release preflight is for a release candidate, not a default requirement for every contribution.
+Repository CI, security scans and SBOM generation accept only explicitly authorized `workflow_dispatch` runs for the exact repository, commit and selected checks. Preparing a PR or requesting verification does not authorize cloud CI. Prefer relevant local checks; retain every mandatory Garda gate and use the affected test scope through the audited workflow configuration. A full release preflight is for a release candidate, not a default requirement for every contribution.
 
-Before any push or PR creation, inspect the workflows in the source and target repositories. Existing automatic push/PR triggers must be reconciled with the maintainer before proceeding; a skip marker is not a substitute for a consistent trigger policy. Do not dispatch or rerun Actions to obtain a green badge without approval. After a failure, inspect its logs and rerun only the failed check/platform/runtime; a fixed commit needs a new authorized filtered run, not a rerun of the old commit. See [branch and CI guidance](docs/branch-protection.md).
+Before any push or PR creation, inspect the workflows in the source and target repositories. The current repository workflows are manual-only; any automatic triggers introduced in a fork or later revision must be reconciled with the maintainer before proceeding. A skip marker is not a substitute for a consistent trigger policy. Do not dispatch or rerun Actions to obtain a green badge without approval. After a failure, inspect its logs and rerun only the failed check/platform/runtime; a fixed commit needs a new authorized filtered run, not a rerun of the old commit. See [branch and CI guidance](docs/branch-protection.md).
 
 Use a concise conventional commit, explain the problem and resulting behavior, link the relevant issue, and attach the evidence. Maintainers review the patch and request any needed follow-up. New source changes must be covered by current task evidence before merge.
 
@@ -61,8 +63,15 @@ Optional human-readable plans live at `garda-agent-orchestrator/runtime/plans/<t
 
 ## Developer Checks
 
+For changes to Garda itself, run `npm run architecture:check -- --changed` at the
+start and again before review. Compare both reports if the checkout already has
+edits. Point out new or worsened dependencies and complexity in the review handoff.
+These are advisory signals. Keep unrelated cleanup out of the task. See the
+[architecture check guide](https://github.com/Garda-Studio/garda-agent-orchestrator/blob/dev/docs/architecture-check.md).
+
 | Command | Purpose |
 |---|---|
+| `npm run architecture:check` | Inspect source structure and static dependency cycles locally. |
 | `npm run build` | Compile the publishable runtime. |
 | `npm run typecheck` | Check dependency boundaries and TypeScript types. |
 | `npm run typecheck:unused` | Check unused locals and parameters. |

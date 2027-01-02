@@ -178,7 +178,7 @@ describe('planned-scope diff accounting', { concurrency: false }, () => {
         assert.equal(snapshot.changed_lines_total, 2);
     });
 
-    it('reproduces the 2216-versus-69 inflation case and keeps budget and domain scope actual', () => {
+    it('counts only new lines, not a large unchanged planned file, in the budget and domain scope', () => {
         writeLines(path.join(repoRoot, 'src', 'large-planned.ts'), 2216, 'large');
         commitAll(repoRoot);
         writeLines(path.join(repoRoot, 'src', 'new-task-file.ts'), 69, 'new');
@@ -298,6 +298,34 @@ describe('planned-scope diff accounting', { concurrency: false }, () => {
             );
             assert.equal(payload.budget_forecast.changed_files_count, 1);
             assert.equal(payload.budget_forecast.changed_lines_total, 69);
+        } finally {
+            fs.rmSync(commandRepoRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('treats a configuration name as advice for both new and existing files', () => {
+        const commandRepoRoot = createGateTempRepo();
+        try {
+            writeLines(path.join(commandRepoRoot, 'src', 'AppConfig.ts'), 3, 'config');
+            initializeGitRepo(commandRepoRoot);
+            writeLines(path.join(commandRepoRoot, 'src', 'AppConfig.ts'), 4, 'config');
+            writeLines(path.join(commandRepoRoot, 'src', 'LimitSettings.ts'), 4, 'limit');
+            const classify = (file: string) => JSON.parse(runWithRepoCwd(commandRepoRoot, () => runClassifyChangeCommand({
+                repoRoot: commandRepoRoot,
+                taskIntent: 'Limit run length',
+                changedFiles: [file],
+                emitMetrics: false
+            })).outputText);
+
+            for (const file of ['src/AppConfig.ts', 'src/LimitSettings.ts']) {
+                const result = classify(file);
+                assert.deepEqual(result.triggers.refactor_path_changed_files, []);
+                assert.equal(result.required_reviews.refactor, false);
+                assert.ok(result.triggers.review_suggestions.some((hint: { lane: string }) => hint.lane === 'refactor'));
+            }
+            assert.deepEqual(classify('src/LimitSettings.ts').triggers.refactor_path_changed_files, []);
+            execFileSync('git', ['-C', commandRepoRoot, 'add', '--', 'src/LimitSettings.ts'], { stdio: 'ignore' });
+            assert.deepEqual(classify('src/LimitSettings.ts').triggers.refactor_path_changed_files, []);
         } finally {
             fs.rmSync(commandRepoRoot, { recursive: true, force: true });
         }

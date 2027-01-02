@@ -20,7 +20,7 @@ import {
     materializeFinalCloseout} from './next-step-doc-impact-fixtures';
 
 describe('gates/next-step', () => {
-    it('blocks completed tasks on tracked post-DONE drift in doc-impact audited files', () => {
+    it('keeps completed tasks DONE when their documents change later', () => {
 
         const repoRoot = makeTempRepo();
 
@@ -64,7 +64,7 @@ describe('gates/next-step', () => {
 
         materializeFinalCloseout(repoRoot, TASK_ID);
 
-        fs.appendFileSync(path.join(repoRoot, 'docs', 'cli-reference.md'), '\nPost-DONE drift.\n', 'utf8');
+        fs.appendFileSync(path.join(repoRoot, 'docs', 'cli-reference.md'), '\nLater work.\n', 'utf8');
 
 
 
@@ -74,17 +74,8 @@ describe('gates/next-step', () => {
 
 
 
-        assert.equal(result.status, 'BLOCKED');
-
-        assert.equal(result.next_gate, 'post-done-drift');
-
-        assert.equal(result.commands.length, 0);
-
-        assert.match(result.reason, /Tracked post-DONE workspace drift detected in audited completed scope/);
-
-        assert.match(result.reason, /docs\/cli-reference\.md/);
-
-        assert.match(result.reason, /audited scope_content_sha256/);
+        assert.equal(result.status, 'DONE', result.reason);
+        assert.equal(result.next_gate, null);
 
         assert.equal(text.includes('gate classify-change'), false);
 
@@ -96,7 +87,7 @@ describe('gates/next-step', () => {
 
 
 
-    it('blocks completed tasks when post-DONE doc-impact artifact changes audited files in a clean worktree', () => {
+    it('keeps completed tasks DONE when the doc-impact artifact names more files later', () => {
 
         const repoRoot = makeTempRepo();
 
@@ -172,15 +163,8 @@ describe('gates/next-step', () => {
 
 
 
-        assert.equal(result.status, 'BLOCKED');
-
-        assert.equal(result.next_gate, 'post-done-drift');
-
-        assert.equal(result.commands.length, 0);
-
-        assert.match(result.reason, /Tracked post-DONE workspace drift detected in audited completed scope/);
-
-        assert.match(result.reason, /docs\/extra\.md/);
+        assert.equal(result.status, 'DONE', result.reason);
+        assert.equal(result.next_gate, null);
 
         assert.equal(text.includes('gate task-audit-summary'), false);
 

@@ -1,9 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { LOCAL_UI_CLEANUP_SETTING_TEXT, LOCAL_UI_LANGUAGES } from '../../../src/reports/ui';
-import { buildCleanupSettingTextCatalog, listCleanupSettingTextCatalogIds } from '../../../src/reports/ui/cleanup-setting-text/catalog';
+import { buildCleanupSettingTextCatalog } from '../../../src/reports/ui/cleanup-setting-text/catalog';
 import { loadCleanupSettingTextTranslations } from '../../../src/reports/ui/cleanup-setting-text/load-translations';
-import { assertCleanupSettingTextPackComplete, validateCleanupSettingTextPack } from '../../../src/reports/ui/cleanup-setting-text/validate';
+import {
+    assertCleanupSettingTextPackComplete,
+    listCleanupSettingTextCatalogIds,
+    validateCleanupSettingTextPack
+} from './cleanup-setting-text-validation';
 
 const CLEANUP_SETTING_TEXT_CATALOG = buildCleanupSettingTextCatalog();
 const EXPECTED_SETTING_IDS = listCleanupSettingTextCatalogIds(CLEANUP_SETTING_TEXT_CATALOG);

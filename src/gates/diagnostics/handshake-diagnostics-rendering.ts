@@ -1,6 +1,10 @@
 import type { HandshakeDiagnosticsArtifact } from './handshake-diagnostics-types';
 import { formatTaskPlanDiagnostics } from './task-plan-diagnostics';
 
+export const REVIEWER_HANDSHAKE_HINT = 'Answer --can-launch-subagents yes only if this session can launch a fresh isolated reviewer. '
+    + 'Otherwise hand the handshake to the coordinator on the same provider to run it and own reviewer launches for this task. '
+    + 'If neither can launch, answer no once and stop. Never repeat a recorded no.';
+
 export function formatHandshakeDiagnosticsResult(artifact: HandshakeDiagnosticsArtifact): string[] {
     const lines: string[] = [
         artifact.outcome === 'PASS' ? 'HANDSHAKE_DIAGNOSTICS_PASSED' : 'HANDSHAKE_DIAGNOSTICS_FAILED',

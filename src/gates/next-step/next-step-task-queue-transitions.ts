@@ -1,5 +1,10 @@
 import * as path from 'node:path';
-import { registerParentAtDecomposition } from '../parent-audit/parent-audit-contract';
+import { isDeepStrictEqual } from 'node:util';
+import { inspectParentAutoClose, type NativeAutoCloseContext, type NativeParentProof } from '../parent-audit/parent-audit-state';
+import { registerParentAtDecomposition, readParentQueue } from '../parent-audit/parent-audit-contract';
+import { TASK_QUEUE_FILENAME } from '../../core/orchestration-constants';
+import { withTaskQueueTransaction } from '../../core/task-queue/task-queue-repository';
+import { isTaskQueueDoneStatus } from '../../core/active-task-state';
 
 import {
     appendMandatoryTaskEvent
@@ -18,9 +23,11 @@ import type {
     SplitRequiredLatchEvidence
 } from './next-step-split-required-latch';
 import {
+    buildDecomposedParentBatchStatusSyncResult,
     getDecomposedParentStatusSyncError,
     rollbackDecomposedParentStatusSync,
     syncDecomposedParentsToDone,
+    syncTaskQueueStatusFromLinkedTodoToDecomposed,
     syncTaskQueueStatusFromStrictDecompositionToDecomposed,
     syncTaskQueueStatusFromSplitRequiredToDecomposed,
     type DecomposedParentBatchStatusSyncResult
@@ -157,6 +164,31 @@ export function transitionSplitRequiredParentToReviewCycleContinuation(params: {
     return syncResult;
 }
 
+/** A TODO row with linked children is a parent: it becomes DECOMPOSED before any child runs (no own parent work). */
+export function transitionLinkedTodoParentToDecomposed(params: {
+    repoRoot: string;
+    eventsRoot: string;
+    taskId: string;
+}): TaskQueueStatusSyncResult {
+    const syncResult = syncTaskQueueStatusFromLinkedTodoToDecomposed(params.repoRoot, params.taskId);
+    if (syncResult.outcome === 'updated') {
+        appendMandatoryTaskEvent(
+            getOrchestratorRootFromEventsRoot(params.eventsRoot),
+            params.taskId,
+            'STATUS_CHANGED',
+            'INFO',
+            `Task status changed: ${syncResult.previous_status || 'TODO'} -> DECOMPOSED.`,
+            {
+                previous_status: syncResult.previous_status || 'TODO',
+                new_status: 'DECOMPOSED',
+                reason: 'child_tasks_linked'
+            },
+            { actor: 'orchestrator' }
+        );
+    }
+    return syncResult;
+}
+
 export function transitionStrictDecompositionParentToDecomposed(params: {
     repoRoot: string;
     eventsRoot: string;
@@ -245,100 +277,159 @@ export function restoreSplitRequiredParentFromPermanentLatch(params: {
     return syncResult;
 }
 
-export function transitionDecomposedParentsToDone(params: {
+interface DecomposedParentCompletionParams {
     repoRoot: string;
     eventsRoot: string;
     rootTaskId: string;
     taskIds: string[];
-}): DecomposedParentBatchStatusSyncResult {
-    const syncResult = syncDecomposedParentsToDone(params.repoRoot, params.rootTaskId, params.taskIds);
+    nativeAutoClose?: NativeAutoCloseContext;
+}
+
+export function transitionDecomposedParentsToDone(params: DecomposedParentCompletionParams): DecomposedParentBatchStatusSyncResult {
+    const taskPath = path.join(params.repoRoot, TASK_QUEUE_FILENAME);
+    // Serialize the row and its authority publication with the existing queue transaction.
+    return withTaskQueueTransaction(taskPath, (errorMessage, primaryError) => buildDecomposedParentBatchStatusSyncResult({
+        taskPath, rootTaskId: params.rootTaskId, taskIds: params.taskIds, outcome: 'write_failed', errorMessage, primaryError
+    }), () => publishDecomposedParentCompletion(params));
+}
+
+function publishDecomposedParentCompletion(params: DecomposedParentCompletionParams): DecomposedParentBatchStatusSyncResult {
+    const syncResult = syncDecomposedParentsToDone(params.repoRoot, params.rootTaskId, params.taskIds, params.nativeAutoClose);
     if (syncResult.outcome === 'updated') {
         const statusEventCommittedTaskIds = new Set<string>();
         try {
-            const orchestratorRoot = getOrchestratorRootFromEventsRoot(params.eventsRoot);
-            for (const taskId of syncResult.updated_task_ids) {
-                const previousStatus = syncResult.previous_statuses[taskId] || 'DECOMPOSED';
-                appendMandatoryTaskEvent(
-                    orchestratorRoot,
-                    taskId,
-                    'STATUS_CHANGED',
-                    'INFO',
-                    `Task status changed: ${previousStatus} -> DONE.`,
-                    {
-                        previous_status: previousStatus,
-                        new_status: 'DONE',
-                        reason: 'decomposed_explicit_children_done'
-                    },
-                    { actor: 'orchestrator' }
-                );
-                statusEventCommittedTaskIds.add(taskId);
-                appendMandatoryTaskEvent(
-                    orchestratorRoot,
-                    taskId,
-                    'DECOMPOSED_PARENT_COMPLETED',
-                    'INFO',
-                    'Decomposed parent completed because every explicit child task is DONE.',
-                    {
-                        previous_status: previousStatus,
-                        new_status: 'DONE',
-                        reason: 'explicit_children_done'
-                    },
-                    { actor: 'orchestrator' }
-                );
-            }
+            appendParentCompletionEvents(params, syncResult, statusEventCommittedTaskIds);
         } catch (error: unknown) {
-            const orchestratorRoot = getOrchestratorRootFromEventsRoot(params.eventsRoot);
-            const compensation = compensateDecomposedParentStatusEvents({
-                orchestratorRoot,
-                taskIds: syncResult.updated_task_ids,
-                previousStatuses: syncResult.previous_statuses,
-                committedTaskIds: statusEventCommittedTaskIds
-            });
-            const uncompensatedCommittedTaskIds = syncResult.updated_task_ids.filter(
-                (taskId) => statusEventCommittedTaskIds.has(taskId) && !compensation.compensatedTaskIds.has(taskId)
-            );
-            const rollbackTaskIds = syncResult.updated_task_ids.filter(
-                (taskId) => !uncompensatedCommittedTaskIds.includes(taskId)
-            );
-            const rollbackError = rollbackDecomposedParentStatusSync(
-                params.repoRoot,
-                rollbackTaskIds,
-                syncResult.previous_statuses
-            );
-            const remainingUpdatedTaskIds = rollbackError ? syncResult.updated_task_ids : uncompensatedCommittedTaskIds;
-            const compensationMessage = compensation.errorMessages.length > 0
-                ? ` Compensation event append failed: ${compensation.errorMessages.join('; ')}.`
-                : (statusEventCommittedTaskIds.size > 0
-                    ? ` Compensating STATUS_CHANGED event(s) recorded for: ${[...compensation.compensatedTaskIds].join(', ')}.`
-                    : '');
-            const rollbackMessage = rollbackError
-                ? `Rollback failed for eligible TASK.md status changes: ${rollbackError}`
-                : (rollbackTaskIds.length > 0
-                    ? `Rolled back TASK.md status changes for: ${rollbackTaskIds.join(', ')}.`
-                    : 'Skipped TASK.md rollback because every updated task already has an uncompensated committed status event.');
-            const skippedRollbackMessage = uncompensatedCommittedTaskIds.length > 0
-                ? ` Skipped rollback for task(s) with committed status events that could not be compensated: ${uncompensatedCommittedTaskIds.join(', ')}.`
-                : '';
-            const failureResult: DecomposedParentBatchStatusSyncResult = {
-                ...syncResult,
-                outcome: 'write_failed',
-                updated_task_ids: remainingUpdatedTaskIds,
-                error_message:
-                    `Mandatory lifecycle event append failed after TASK.md status sync: ${error instanceof Error ? error.message : String(error)}. ` +
-                    `${compensationMessage} ${rollbackMessage}${skippedRollbackMessage}`
-            };
-            decomposedParentTransitionErrors.set(failureResult, error);
-            return failureResult;
+            return rollbackParentCompletion(params, syncResult, statusEventCommittedTaskIds, error);
         }
     }
     return syncResult;
+}
+
+function assertParentProofUnchanged(
+    params: Pick<DecomposedParentCompletionParams, 'repoRoot' | 'nativeAutoClose'>, taskId: string, proof: NativeParentProof
+): void {
+    const current = inspectParentAutoClose(params.repoRoot, taskId, { ...params.nativeAutoClose, requireChildCompletion: true });
+    if (!current.ready || !isTaskQueueDoneStatus(readParentQueue(params.repoRoot).entries.get(taskId)?.status ?? null)
+        || !isDeepStrictEqual(current.childCompletions, proof.childCompletions)
+        || !isDeepStrictEqual(current.nativeParentPublication, proof.nativeParentPublication)) {
+        throw new Error('Parent child closeout proof changed before native DONE publication: ' + taskId);
+    }
+}
+
+/** Every STATUS_CHANGED that was committed is added to the given set, also when a later append throws. */
+function appendParentCompletionEvents(
+    params: Pick<DecomposedParentCompletionParams, 'repoRoot' | 'eventsRoot' | 'nativeAutoClose'>,
+    syncResult: DecomposedParentBatchStatusSyncResult,
+    statusEventCommittedTaskIds: Set<string>
+): void {
+    const orchestratorRoot = getOrchestratorRootFromEventsRoot(params.eventsRoot);
+    for (const taskId of syncResult.updated_task_ids) {
+        const previousStatus = syncResult.previous_statuses[taskId] || 'DECOMPOSED';
+        const proof = syncResult.native_parent_proofs?.[taskId];
+        const validateBeforeCanonicalAppend = proof
+            ? () => assertParentProofUnchanged(params, taskId, proof)
+            : undefined;
+        if (proof?.nativeParentPublication) {
+            validateBeforeCanonicalAppend?.();
+            continue; // Only the queue display was stale; preserve the immutable receipt.
+        }
+        if (!proof) {
+            const source = inspectParentAutoClose(params.repoRoot, taskId, params.nativeAutoClose);
+            if (!source.ready) throw new Error('Parent SOURCE proof changed before native DONE publication: ' + taskId);
+            if (source.sourceParentPublication) continue;
+        }
+        if (!proof?.nativeStatusPublished) {
+            const previous = previousStatus === 'DONE' ? 'DECOMPOSED' : previousStatus;
+            appendMandatoryTaskEvent(
+                orchestratorRoot,
+                taskId,
+                'STATUS_CHANGED',
+                'INFO',
+                `Task status changed: ${previous} -> DONE.`,
+                {
+                    previous_status: previous,
+                    new_status: 'DONE',
+                    reason: 'decomposed_explicit_children_done'
+                },
+                { actor: 'orchestrator', validateBeforeCanonicalAppend }
+            );
+            statusEventCommittedTaskIds.add(taskId);
+        }
+        appendMandatoryTaskEvent(
+            orchestratorRoot,
+            taskId,
+            'DECOMPOSED_PARENT_COMPLETED',
+            'INFO',
+            proof ? 'Decomposed parent completed from its required native child closeouts.'
+                : 'Decomposed parent completed because every explicit child task is DONE.',
+            {
+                previous_status: previousStatus,
+                new_status: 'DONE',
+                reason: 'explicit_children_done',
+                ...(proof ? { native_child_completions: proof.childCompletions } : {})
+            },
+            { actor: 'orchestrator', validateBeforeCanonicalAppend }
+        );
+    }
+}
+
+/** Compensates the committed status events, then restores the rows that no committed event contradicts. */
+function rollbackParentCompletion(
+    params: Pick<DecomposedParentCompletionParams, 'repoRoot' | 'eventsRoot'>,
+    syncResult: DecomposedParentBatchStatusSyncResult,
+    statusEventCommittedTaskIds: ReadonlySet<string>,
+    error: unknown
+): DecomposedParentBatchStatusSyncResult {
+    const orchestratorRoot = getOrchestratorRootFromEventsRoot(params.eventsRoot);
+    const compensation = compensateDecomposedParentStatusEvents({
+        orchestratorRoot,
+        taskIds: syncResult.updated_task_ids,
+        previousStatuses: syncResult.previous_statuses,
+        committedTaskIds: statusEventCommittedTaskIds
+    });
+    const uncompensatedCommittedTaskIds = syncResult.updated_task_ids.filter(
+        (taskId) => statusEventCommittedTaskIds.has(taskId) && !compensation.compensatedTaskIds.has(taskId)
+    );
+    const rollbackTaskIds = syncResult.updated_task_ids.filter(
+        (taskId) => !uncompensatedCommittedTaskIds.includes(taskId)
+    );
+    const rollbackError = rollbackDecomposedParentStatusSync(
+        params.repoRoot,
+        rollbackTaskIds,
+        syncResult.previous_statuses
+    );
+    const remainingUpdatedTaskIds = rollbackError ? syncResult.updated_task_ids : uncompensatedCommittedTaskIds;
+    const compensationMessage = compensation.errorMessages.length > 0
+        ? ` Compensation event append failed: ${compensation.errorMessages.join('; ')}.`
+        : (statusEventCommittedTaskIds.size > 0
+            ? ` Compensating STATUS_CHANGED event(s) recorded for: ${[...compensation.compensatedTaskIds].join(', ')}.`
+            : '');
+    const rollbackMessage = rollbackError
+        ? `Rollback failed for eligible TASK.md status changes: ${rollbackError}`
+        : (rollbackTaskIds.length > 0
+            ? `Rolled back TASK.md status changes for: ${rollbackTaskIds.join(', ')}.`
+            : 'Skipped TASK.md rollback because every updated task already has an uncompensated committed status event.');
+    const skippedRollbackMessage = uncompensatedCommittedTaskIds.length > 0
+        ? ` Skipped rollback for task(s) with committed status events that could not be compensated: ${uncompensatedCommittedTaskIds.join(', ')}.`
+        : '';
+    const failureResult: DecomposedParentBatchStatusSyncResult = {
+        ...syncResult,
+        outcome: 'write_failed',
+        updated_task_ids: remainingUpdatedTaskIds,
+        error_message:
+            `Mandatory lifecycle event append failed after TASK.md status sync: ${error instanceof Error ? error.message : String(error)}. ` +
+            `${compensationMessage} ${rollbackMessage}${skippedRollbackMessage}`
+    };
+    decomposedParentTransitionErrors.set(failureResult, error);
+    return failureResult;
 }
 
 function compensateDecomposedParentStatusEvents(params: {
     orchestratorRoot: string;
     taskIds: string[];
     previousStatuses: Record<string, string | null>;
-    committedTaskIds: Set<string>;
+    committedTaskIds: ReadonlySet<string>;
 }): {
     compensatedTaskIds: Set<string>;
     errorMessages: string[];

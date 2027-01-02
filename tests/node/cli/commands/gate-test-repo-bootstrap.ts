@@ -1,9 +1,4 @@
-/**
- * Test helpers: temporary repo creation, git bootstrap, and path utilities.
- *
- * Extracted from gate-test-helpers.ts to isolate repo-scaffold concerns
- * from rule/evidence seeding and CLI capture.  All exports are test-only.
- */
+/** Temporary repositories, Git bootstrap and path utilities for CLI tests. */
 
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -98,6 +93,10 @@ function seedTempRepoScaffold(root: string): void {
     fs.mkdirSync(path.join(root, 'garda-agent-orchestrator', 'runtime'), { recursive: true });
     fs.writeFileSync(path.join(root, 'src', 'app.ts'), 'const a = 1;\nconst b = 2;\nconsole.log(a + b);\n', 'utf8');
     
+    // Seed the declared regression input before Git/preflight capture, never during selection.
+    fs.mkdirSync(path.join(root, 'tests'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'tests/fixture-task-validation.test.cjs'),
+        "require('node:test').test('fixture regression input', () => {});\n");
     seedRuleFiles(root);
     writeTestCompileFixture(root);
     const workflowConfig = buildDefaultWorkflowConfig();
@@ -186,6 +185,9 @@ export function createDependentValidationFixture(): {
     fs.mkdirSync(path.join(repoRoot, 'tests', 'node'), { recursive: true });
     fs.mkdirSync(path.join(repoRoot, 'scripts', 'node-foundation'), { recursive: true });
     fs.mkdirSync(nestedCwd, { recursive: true });
+    fs.writeFileSync(path.join(repoRoot, 'package.json'), JSON.stringify({ scripts: {
+        'build:node-foundation': 'node scripts/node-foundation/build-scripts.cjs build.js node-foundation'
+    } }));
     fs.writeFileSync(sourcePath, 'export const feature = true;\n', 'utf8');
     fs.writeFileSync(path.join(repoRoot, 'tests', 'node', 'sample.test.ts'), 'void 0;\n', 'utf8');
     fs.writeFileSync(path.join(repoRoot, 'scripts', 'node-foundation', 'helper.ts'), 'void 0;\n', 'utf8');
@@ -252,12 +254,11 @@ export function initializeGitRepo(repoRoot: string): void {
         '-c', 'core.hooksPath='
     ];
 
-    // 1. Initialize the repository with optimization parameters
     if (!fs.existsSync(path.join(repoRoot, '.git'))) {
         runGit(repoRoot, [...gitArgs, 'init']);
     }
 
-    // 2. Direct write of user and GPG properties to .git/config to save process spawning.
+    // User and signing settings are written straight to .git/config to save process spawns.
     // Auto gc/maintenance is disabled: a detached maintenance run rewrites .git/objects while
     // fixtures copy the repository, which fails the copy with ENOENT.
     const configPath = path.join(repoRoot, '.git', 'config');
@@ -266,7 +267,6 @@ export function initializeGitRepo(repoRoot: string): void {
         fs.appendFileSync(configPath, userConfig, 'utf8');
     }
 
-    // 3. Add and commit all seeded files
     runGit(repoRoot, ['add', '.']);
     const status = runGit(repoRoot, ['status', '--porcelain']).stdout.trim();
     if (status) {
@@ -286,8 +286,39 @@ export function backdateFileMtime(filePath: string, secondsAgo = 5): void {
 }
 
 export {
-    createManagedTestTempDirectory,
-    createRunScopedTestTempDirectory,
-    removeManagedTestTempDirectory,
     removeTempRepoWithRetry
 };
+
+export function seedCompletedAgentInitialization(repoRoot: string): void {
+    const bundle = path.join(repoRoot, 'garda-agent-orchestrator');
+    const runtimeRoot = path.join(bundle, 'runtime');
+    fs.mkdirSync(runtimeRoot, { recursive: true });
+    fs.mkdirSync(path.join(bundle, 'live'), { recursive: true });
+    const usage = path.join(bundle, 'live', 'USAGE.md');
+    if (!fs.existsSync(usage)) fs.writeFileSync(usage, '# Fixture usage\n');
+    fs.writeFileSync(path.join(runtimeRoot, 'agent-init-state.json'), JSON.stringify({
+        Version: 1,
+        UpdatedAt: '2026-05-17T00:00:00.000Z',
+        OrchestratorVersion: '1.1.0',
+        AssistantLanguage: 'English',
+        SourceOfTruth: 'Codex',
+        AssistantLanguageConfirmed: true,
+        ActiveAgentFilesConfirmed: true,
+        ProjectRulesUpdated: true,
+        SkillsPromptCompleted: true,
+        OrdinaryDocPathsConfirmed: true,
+        OrdinaryDocPaths: [],
+        VerificationPassed: true,
+        ManifestValidationPassed: true,
+        ActiveAgentFiles: ['AGENTS.md'],
+        LastSeededFullSuiteCommand: 'npm test',
+        ProjectMemoryInitialized: true,
+        ProjectMemoryValidated: true,
+        ProjectMemoryMode: 'strict',
+        ProjectMemoryDir: 'live/docs/project-memory',
+        ProjectMemoryReadFirst: ['live/docs/project-memory/README.md', 'live/docs/project-memory/compact.md'],
+        ProjectMemorySummaryRule: 'live/docs/agent-rules/15-project-memory.md',
+        ProjectMemoryBootstrapReport: 'runtime/project-memory/bootstrap-report.json',
+        ProjectMemoryWarnings: []
+    }, null, 2));
+}

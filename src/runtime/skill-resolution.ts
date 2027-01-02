@@ -1,7 +1,19 @@
 import * as path from 'node:path';
 import { pathExists } from '../core/filesystem';
-import { getProjectDiscovery } from '../materialization/project-discovery';
+import { getProjectDiscovery, readNodePackageDependencies } from '../materialization/project-discovery';
 import { emitSkillSuggestedEvent } from './skill-telemetry';
+
+import {
+    anyPathMatchesSignal,
+    getSignalMatches,
+    normalizeSearchText,
+    textContainsSignal
+} from './skill-signal-matching';
+import {
+    aggregatePackSuggestions,
+    dedupeSkillsByPack,
+    type SkillSuggestion
+} from './skill-suggestion-packs';
 
 import {
     normalizeOptionalString,
@@ -22,12 +34,15 @@ import {
     listSkillPacks
 } from './skill-activation';
 
-type SignalMatchCategory =
-    | 'stack_signals'
-    | 'task_signals'
-    | 'changed_path_signals'
-    | 'project_path_signals'
-    | 'aliases_or_tags';
+export {
+    FUZZY_ALIAS_GROUPS,
+    getFuzzyAliasMap,
+    containsAtWordBoundary,
+    getSignalFuzzyVariants,
+    textMatchesFuzzyVariant
+} from './skill-signal-matching';
+export { MATCH_CATEGORIES, hasDistinctSignalCoverage, dedupeSkillsByPack } from './skill-suggestion-packs';
+export type { SignalMatches, SkillSuggestion } from './skill-suggestion-packs';
 
 export interface ProjectDiscoveryData {
     source: string;
@@ -46,24 +61,51 @@ export interface SuggestionContext {
     textCorpusLower: string;
 }
 
-export interface SignalMatches {
-    stack_signals: string[];
-    task_signals: string[];
-    changed_path_signals: string[];
-    project_path_signals: string[];
-    aliases_or_tags: string[];
+const FRAMEWORKS = new Map([
+    ['angular-app', { dependency: '@angular/core', markers: ['angular.json'] }],
+    ['nextjs-app', { dependency: 'next', markers: ['next.config.js', 'next.config.mjs', 'next.config.ts', 'next-env.d.ts'] }],
+    ['vue-app', { dependency: 'vue', markers: ['vue.config.js', 'vue.config.ts'] }],
+    ['sveltekit-app', { dependency: '@sveltejs/kit', markers: ['svelte.config.js', 'svelte.config.ts'] }]
+]);
+
+export function isFrameworkAppSkill(skillId: string): boolean {
+    return FRAMEWORKS.has(skillId);
 }
 
-export interface SkillSuggestion {
-    id: string;
-    name: string;
-    pack: string;
-    summary: string;
-    score: number;
-    installed: boolean;
-    source?: 'builtin_pack' | 'installed_optional' | 'custom_live';
-    directory?: string | null;
-    matches: SignalMatches;
+export function readFrameworkSkillEvidence(targetRoot: string, context: SuggestionContext): Map<string, { signal: string; dependency: boolean }> {
+    const markers = new Set(['package.json', ...[...FRAMEWORKS.values()].flatMap(framework => framework.markers)]);
+    const filesByPackage = new Map<string, Set<string>>();
+    for (const file of context.projectPaths) {
+        const basename = path.posix.basename(file);
+        if (!markers.has(basename) || !pathExists(path.join(targetRoot, file))) continue;
+        const directory = path.posix.dirname(file);
+        const existing = filesByPackage.get(directory) ?? new Set<string>();
+        existing.add(basename);
+        filesByPackage.set(directory, existing);
+    }
+
+    const scopedPackages = new Set<string>();
+    for (const file of context.changedPaths) {
+        if (file === '..' || file.startsWith('../') || path.isAbsolute(file)) continue;
+        let directory = path.posix.dirname(file);
+        while (directory !== '.' && !filesByPackage.has(directory)) directory = path.posix.dirname(directory);
+        scopedPackages.add(directory);
+    }
+    const evidence = new Map<string, { signal: string; dependency: boolean }>();
+    for (const directory of context.changedPaths.length ? scopedPackages : filesByPackage.keys()) {
+        const files = filesByPackage.get(directory);
+        if (!files) continue;
+        const dependencies = files.has('package.json') ? readNodePackageDependencies(path.join(targetRoot, directory)) : new Set<string>();
+        for (const [skillId, framework] of FRAMEWORKS) {
+            if (dependencies.has(framework.dependency)) {
+                evidence.set(skillId, { signal: framework.dependency, dependency: true });
+            } else if (!evidence.has(skillId)) {
+                const marker = framework.markers.find(file => files.has(file));
+                if (marker) evidence.set(skillId, { signal: marker, dependency: false });
+            }
+        }
+    }
+    return evidence;
 }
 
 export interface SkillScoringEntry {
@@ -83,25 +125,6 @@ export interface SkillScoringEntry {
     directory?: string | null;
 }
 
-interface PackSuggestionAggregate {
-    id: string;
-    score: number;
-    skillIds: string[];
-    matches: SignalMatches;
-}
-
-interface PackSuggestion {
-    id: string;
-    label: string;
-    description: string;
-    implemented: boolean;
-    collidesWithBaseline: boolean;
-    score: number;
-    installed: boolean;
-    skillIds: string[];
-    matches: SignalMatches;
-}
-
 interface SuggestSkillsOptions {
     taskText?: unknown;
     changedPaths?: unknown;
@@ -110,118 +133,8 @@ interface SuggestSkillsOptions {
     taskId?: unknown;
 }
 
-interface DedupeSkillsResult {
-    primary: SkillSuggestion[];
-    collapsed: SkillSuggestion[];
-}
-
-type FuzzyAliasMap = Map<string, string[]>;
-
 const SUGGESTED_SKILL_MIN_SCORE = 75;
 const SUGGESTED_PACK_MIN_SCORE = 75;
-
-// Fuzzy alias expansion – deterministic, reviewable synonym groups for
-// abbreviation ↔ full-name matching.
-// Each inner array is a group of equivalent terms.  Matching is symmetric:
-// if signal says "kubernetes" and text says "k8s" (or vice-versa), the
-// alias layer bridges the gap.  All terms are compared lowercased.
-export const FUZZY_ALIAS_GROUPS = Object.freeze([
-    ['k8s', 'kubernetes', 'kube'],
-    ['pg', 'postgres', 'postgresql', 'pgsql'],
-    ['js', 'javascript'],
-    ['ts', 'typescript'],
-    ['dotnet', '.net', 'csharp', 'c#'],
-    ['py', 'python'],
-    ['rb', 'ruby'],
-    ['rs', 'rust'],
-    ['tf', 'terraform'],
-    ['mongo', 'mongodb'],
-    ['gql', 'graphql'],
-    ['nodejs', 'node.js'],
-    ['reactjs', 'react.js'],
-    ['vuejs', 'vue.js'],
-    ['nextjs', 'next.js'],
-    ['sveltekit', 'svelte-kit'],
-    ['expressjs', 'express.js'],
-    ['fastapi', 'fast-api'],
-]);
-
-let _fuzzyAliasMap: FuzzyAliasMap | null = null;
-
-export function getFuzzyAliasMap(): FuzzyAliasMap {
-    if (_fuzzyAliasMap) {
-        return _fuzzyAliasMap;
-    }
-    _fuzzyAliasMap = new Map<string, string[]>();
-    for (const group of FUZZY_ALIAS_GROUPS) {
-        for (const term of group) {
-            const key = term.toLowerCase();
-            const aliases = _fuzzyAliasMap.get(key) || [];
-            for (const other of group) {
-                const otherKey = other.toLowerCase();
-                if (otherKey !== key && !aliases.includes(otherKey)) {
-                    aliases.push(otherKey);
-                }
-            }
-            _fuzzyAliasMap.set(key, aliases);
-        }
-    }
-    return _fuzzyAliasMap;
-}
-
-export function containsAtWordBoundary(text: string, term: string): boolean {
-    let startIndex = 0;
-    while (startIndex <= text.length - term.length) {
-        const idx = text.indexOf(term, startIndex);
-        if (idx === -1) {
-            return false;
-        }
-        const before = idx > 0 ? text[idx - 1] : '';
-        const after = idx + term.length < text.length ? text[idx + term.length] : '';
-        const boundaryBefore = !before || /[^a-z0-9]/.test(before);
-        const boundaryAfter = !after || /[^a-z0-9]/.test(after);
-        if (boundaryBefore && boundaryAfter) {
-            return true;
-        }
-        startIndex = idx + 1;
-    }
-    return false;
-}
-
-export function getSignalFuzzyVariants(normalizedSignal: string): string[] {
-    const aliasMap = getFuzzyAliasMap();
-    const variants: string[] = [];
-    for (const [term, aliases] of aliasMap) {
-        if (!containsAtWordBoundary(normalizedSignal, term)) {
-            continue;
-        }
-        for (const alias of aliases) {
-            const variant = normalizedSignal.replace(term, alias);
-            if (variant !== normalizedSignal && !variants.includes(variant)) {
-                variants.push(variant);
-            }
-        }
-    }
-    return variants;
-}
-
-export function textMatchesFuzzyVariant(text: string, normalizedSignal: string): boolean {
-    const variants = getSignalFuzzyVariants(normalizedSignal);
-    for (const variant of variants) {
-        if (containsAtWordBoundary(text, variant)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-function normalizeSearchText(value: unknown): string {
-    return String(value || '').trim().toLowerCase();
-}
-
-function normalizeSignalText(value: unknown): string {
-    return normalizeSearchText(value).replace(/\*/g, '').replace(/\\/g, '/');
-}
 
 function normalizeChangedPath(targetRoot: string, value: unknown): string | null {
     const text = String(value || '').trim();
@@ -241,58 +154,6 @@ function normalizeChangedPath(targetRoot: string, value: unknown): string | null
     }
 
     return resolvedPath.replace(/\\/g, '/');
-}
-
-function textContainsSignal(text: string, signal: string): boolean {
-    const normalizedSignal = normalizeSignalText(signal);
-    if (!normalizedSignal) {
-        return false;
-    }
-    const normalizedText = normalizeSearchText(text);
-    if (normalizedText.includes(normalizedSignal)) {
-        return true;
-    }
-    return textMatchesFuzzyVariant(normalizedText, normalizedSignal);
-}
-
-function anyPathMatchesSignal(paths: readonly string[], signal: string): boolean {
-    const normalizedSignal = normalizeSignalText(signal);
-    if (!normalizedSignal) {
-        return false;
-    }
-
-    return paths.some((candidate: string) => {
-        const normalizedCandidate = String(candidate || '').replace(/\\/g, '/').toLowerCase();
-        if (normalizedCandidate.includes(normalizedSignal)) {
-            return true;
-        }
-        return textMatchesFuzzyVariant(normalizedCandidate, normalizedSignal);
-    });
-}
-
-function getSignalMatches(signals: unknown, matcher: (signal: string) => boolean): string[] {
-    const matches: string[] = [];
-    const candidates: unknown[] = Array.isArray(signals) ? signals : [];
-    for (const signal of candidates) {
-        const text = String(signal || '').trim();
-        if (!text || matches.includes(text)) {
-            continue;
-        }
-        if (matcher(text)) {
-            matches.push(text);
-        }
-    }
-    return matches.sort();
-}
-
-function createEmptySignalMatches(): SignalMatches {
-    return {
-        stack_signals: [],
-        task_signals: [],
-        changed_path_signals: [],
-        project_path_signals: [],
-        aliases_or_tags: []
-    };
 }
 
 export function buildSuggestionContext(targetRoot: string, taskText: unknown, changedPaths: unknown): SuggestionContext {
@@ -458,97 +319,30 @@ function isSkillAvailableLocally(skill: SkillSuggestion, liveSkillDirectorySet: 
     return liveSkillDirectorySet.has(skill.id) || (!!directory && liveSkillDirectorySet.has(directory));
 }
 
-// Same-pack dedupe – keeps the top-N suggestion list diverse across packs.
-// The strongest skill per pack is always preserved.  Additional
-// same-pack skills survive only when they contribute evidence in a signal
-// category the primary skill does not cover.
-export const MATCH_CATEGORIES = Object.freeze([
-    'stack_signals', 'task_signals', 'changed_path_signals',
-    'project_path_signals', 'aliases_or_tags'
-]) as readonly SignalMatchCategory[];
-
-export function hasDistinctSignalCoverage(primarySkill: SkillSuggestion, candidateSkill: SkillSuggestion): boolean {
-    const pm = primarySkill.matches;
-    const cm = candidateSkill.matches;
-    for (const category of MATCH_CATEGORIES) {
-        const primaryMatches = pm ? pm[category] : undefined;
-        const candidateMatches = cm ? cm[category] : undefined;
-        const primaryEmpty = !primaryMatches || primaryMatches.length === 0;
-        const candidateHas = candidateMatches != null && candidateMatches.length > 0;
-        if (primaryEmpty && candidateHas) {
-            return true;
-        }
-    }
-    return false;
-}
-
-export function dedupeSkillsByPack(sortedSkills: readonly SkillSuggestion[]): DedupeSkillsResult {
-    const topByPack = new Map<string, SkillSuggestion>();
-    const primary: SkillSuggestion[] = [];
-    const collapsed: SkillSuggestion[] = [];
-
-    for (const skill of sortedSkills) {
-        const existing = topByPack.get(skill.pack);
-        if (!existing) {
-            topByPack.set(skill.pack, skill);
-            primary.push(skill);
-            continue;
-        }
-        if (hasDistinctSignalCoverage(existing, skill)) {
-            primary.push(skill);
-            continue;
-        }
-        collapsed.push(skill);
-    }
-
-    return { primary, collapsed };
-}
-
-function aggregatePackSuggestions(
-    skillSuggestions: readonly SkillSuggestion[],
-    packIndex: Map<string, SkillsIndexPackEntry>,
+/** Scores the indexed skills and the custom live skills missing from the index, strongest first. */
+function rankSkillSuggestions(
+    bundleRoot: string,
+    indexedSkills: readonly SkillsIndexSkillEntry[],
+    context: SuggestionContext,
     installedPackIds: readonly string[]
-): PackSuggestion[] {
-    const byPackId = new Map<string, PackSuggestionAggregate>();
+): SkillSuggestion[] {
+    const customLiveSkills = getCustomLiveSkills(bundleRoot);
+    const customLiveSkillsById = new Map(customLiveSkills.map((skill) => [skill.id, skill]));
+    const indexedSkillIds = new Set(indexedSkills.map((skill: SkillsIndexSkillEntry) => skill.id));
+    const supplementalCustomLiveSkills = customLiveSkills
+        .filter((skill) => !indexedSkillIds.has(skill.id))
+        .map(toCustomLiveScoringEntry);
 
-    for (const suggestion of skillSuggestions) {
-        const existing = byPackId.get(suggestion.pack) || {
-            id: suggestion.pack,
-            score: 0,
-            skillIds: [],
-            matches: createEmptySignalMatches()
-        };
-
-        existing.score = Math.max(existing.score, suggestion.score);
-        existing.skillIds.push(suggestion.id);
-
-        for (const key of MATCH_CATEGORIES) {
-            for (const item of suggestion.matches[key]) {
-                if (!existing.matches[key].includes(item)) {
-                    existing.matches[key].push(item);
-                }
-            }
-        }
-
-        byPackId.set(suggestion.pack, existing);
-    }
-
-    return Array.from(byPackId.values())
-        .map((entry: PackSuggestionAggregate) => {
-            const pack = packIndex.get(entry.id);
-            return {
-                id: entry.id,
-                label: pack?.label ?? entry.id,
-                description: pack?.description ?? '',
-                implemented: pack?.implemented !== false,
-                collidesWithBaseline: pack?.collides_with_baseline === true,
-                score: entry.score,
-                installed: installedPackIds.includes(entry.id),
-                skillIds: entry.skillIds.sort(),
-                matches: entry.matches
-            };
-        })
-        .sort((left: PackSuggestion, right: PackSuggestion) => {
+    return [
+        ...indexedSkills
+            .filter((skill: SkillsIndexSkillEntry) => skill.implemented)
+            .map((skill: SkillsIndexSkillEntry) => toIndexScoringEntry(skill, installedPackIds, customLiveSkillsById)),
+        ...supplementalCustomLiveSkills
+    ]
+        .filter((skill) => skill.implemented)
+        .map((skill) => scoreSkillSuggestion(skill, context, installedPackIds))
+        .filter((skill): skill is SkillSuggestion => skill !== null)
+        .sort((left: SkillSuggestion, right: SkillSuggestion) => {
             if (right.score !== left.score) {
                 return right.score - left.score;
             }
@@ -565,28 +359,7 @@ export function suggestSkills(bundleRoot: string, targetRoot: string, options: S
     const packIndex = new Map<string, SkillsIndexPackEntry>(payload.packs.map((pack: SkillsIndexPackEntry) => [pack.id, pack]));
     const limit = normalizeNonNegativeInteger(options.limit, 7) || 7;
     const packLimit = normalizeNonNegativeInteger(options.packLimit, 5) || 5;
-    const customLiveSkills = getCustomLiveSkills(bundleRoot);
-    const customLiveSkillsById = new Map(customLiveSkills.map((skill) => [skill.id, skill]));
-    const indexedSkillIds = new Set(payload.skills.map((skill: SkillsIndexSkillEntry) => skill.id));
-    const supplementalCustomLiveSkills = customLiveSkills
-        .filter((skill) => !indexedSkillIds.has(skill.id))
-        .map(toCustomLiveScoringEntry);
-
-    const allSkillSuggestions = [
-        ...payload.skills
-            .filter((skill: SkillsIndexSkillEntry) => skill.implemented)
-            .map((skill: SkillsIndexSkillEntry) => toIndexScoringEntry(skill, installedPackIds, customLiveSkillsById)),
-        ...supplementalCustomLiveSkills
-    ]
-        .filter((skill) => skill.implemented)
-        .map((skill) => scoreSkillSuggestion(skill, context, installedPackIds))
-        .filter((skill): skill is SkillSuggestion => skill !== null)
-        .sort((left: SkillSuggestion, right: SkillSuggestion) => {
-            if (right.score !== left.score) {
-                return right.score - left.score;
-            }
-            return left.id.localeCompare(right.id);
-        });
+    const allSkillSuggestions = rankSkillSuggestions(bundleRoot, payload.skills, context, installedPackIds);
 
     const availableRelevantSkillsFull = allSkillSuggestions.filter((skill: SkillSuggestion) => (
         isSkillAvailableLocally(skill, liveSkillDirectorySet)

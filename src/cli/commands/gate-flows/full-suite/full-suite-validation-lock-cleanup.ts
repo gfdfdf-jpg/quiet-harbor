@@ -1,3 +1,4 @@
+import { isOrchestratorSourceCheckout } from '../../../../gates/protected-control-plane/protected-control-plane';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -174,6 +175,7 @@ export function cleanupGeneratedLocksAfterTimedOutFullSuite(
     repoRoot: string,
     options: GeneratedLockCleanupInspectionOptions = {}
 ): GeneratedLockCleanupObservation[] {
+    if (!isOrchestratorSourceCheckout(repoRoot)) return [];
     const observations: GeneratedLockCleanupObservation[] = [];
     const resolvedRoot = path.resolve(repoRoot);
 

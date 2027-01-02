@@ -1,3 +1,4 @@
+import { selectCapturedUntrackedFiles } from '../../../../src/gates/split-required/split-required-wip-capture-inventory';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as childProcess from 'node:child_process';
@@ -7,6 +8,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 import {
+    collectCapturedUntrackedFiles,
     collectTrackedChangeFiles,
     findOutOfScopeTrackedChanges,
     prepareWipCapture,
@@ -148,7 +150,7 @@ describe('full-suite repair capture boundary', () => {
 
         assert.throws(
             () => suspendPreparedWip(repoRoot, trackedChanges, prepared),
-            /repository HEAD changed during full-suite repair WIP suspension/u
+            /repository HEAD changed during task-test repair WIP suspension/u
         );
         assert.equal(fs.readFileSync(targetPath, 'utf8'), 'export const value = 2;\n');
         assert.equal(runGit(repoRoot, ['status', '--short']), statusBeforeSuspension);
@@ -189,4 +191,18 @@ describe('full-suite repair capture boundary', () => {
             /captured staged WIP patch changed after exclusive creation/u
         );
     });
+});
+
+it('captures only the literal bracketed path for both repair and split', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'literal-capture-'));
+    try {
+        runGit(root, ['init']);
+        fs.mkdirSync(path.join(root, 'pages'));
+        fs.writeFileSync(path.join(root, '.gitignore'), 'pages/i.ts\n');
+        for (const name of ['[id]', 'i', 'd']) fs.writeFileSync(path.join(root, 'pages', name + '.ts'), name);
+        const files = ['pages/[id].ts'];
+        const allowed = new Set(files);
+        assert.deepEqual(collectCapturedUntrackedFiles(root, 'T-001', allowed), files);
+        assert.deepEqual(selectCapturedUntrackedFiles(root, 'T-001', allowed, files).capturedUntrackedFiles, files);
+    } finally { removeTempRoot(root); }
 });

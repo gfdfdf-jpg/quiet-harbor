@@ -6,7 +6,6 @@ import type {
     NormalizedReviewTypeDefinition
 } from '../core/review-catalog';
 
-export type ProfileReviewPolicyValue = boolean | 'auto';
 export type ProfileReviewCatalogState = 'disabled' | 'auto' | 'required';
 export type ProfileReviewCatalogStateSource =
     | 'profile'

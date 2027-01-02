@@ -1,5 +1,5 @@
 import { resolveBundleName } from '../../core/constants';
-import { buildTaskStartNavigatorPrompt, NOT_EVERY_REQUEST_IS_A_TASK_RULE } from '../../core/onboarding-contract';
+import { buildTaskRowLookup, buildTaskStartNavigatorPrompt, FOREIGN_CHANGES_RULE, NOT_EVERY_REQUEST_IS_A_TASK_RULE } from '../../core/onboarding-contract';
 import {
     buildFreshMainAgentStartBannerSentence,
     START_BANNER_GATE_LIST_RULE
@@ -25,6 +25,15 @@ import {
     MANAGED_START,
     restoreEntrypointRuleLinks
 } from './content-builders-shared';
+
+export const CLAUDE_AGENTS_IMPORT = '@AGENTS.md';
+
+/** Drops the exact Garda import line from CLAUDE.md and keeps the rest; null when the line is absent. */
+export function removeClaudeAgentsImportLine(content: string): string | null {
+    const lines = content.split(/\r?\n/u);
+    if (!lines.includes(CLAUDE_AGENTS_IMPORT)) return null;
+    return lines.filter((line) => line !== CLAUDE_AGENTS_IMPORT).join(content.includes('\r\n') ? '\r\n' : '\n');
+}
 
 export function buildCanonicalManagedBlock(
     canonicalFile: string,
@@ -52,6 +61,8 @@ export function buildRedirectManagedBlock(
     providerBridgePaths: string[] | null | undefined,
     cliMode: GardaCliMode = 'deployed'
 ): string {
+    if (targetFile === 'CLAUDE.md') return CLAUDE_AGENTS_IMPORT;
+    const cli = getGardaCliCommand(cliMode);
     const gate = getGardaGateCommandPrefix(cliMode);
     const providerLines = [];
     const bridgeToLabel = new Map(
@@ -84,13 +95,13 @@ export function buildRedirectManagedBlock(
         `Canonical source of truth for agent workflow rules: \`${canonicalFile}\`.`,
         '',
         `Hard stop: read \`${canonicalFile}\` first and follow its routing links before responding to anything.`,
-        `Hard stop: before any task execution, open \`${canonicalFile}\`, \`TASK.md\`, and \`.agents/workflows/start-task.md\`.`,
+        `Hard stop: before any task execution, open \`${canonicalFile}\` and \`.agents/workflows/start-task.md\`. ${buildTaskRowLookup(cli)}`,
         NOT_EVERY_REQUEST_IS_A_TASK_RULE,
         'Do not implement tasks directly without orchestration preflight and required review gates.',
         `Canonical task-start command: ${buildTaskStartNavigatorPrompt()}`,
         buildFreshMainAgentStartBannerSentence(),
         START_BANNER_GATE_LIST_RULE,
-        'If the workspace already contains modified files before task-mode entry, stop and isolate scope via `--use-staged` or explicit `--changed-file ...` preflight inputs before continuing.',
+        FOREIGN_CHANGES_RULE,
         'Use compact command protocol from `40-commands.md`: first `scan`, then `inspect`, then verbose `debug` only by exception.',
         'Treat `.agents/workflows/start-task.md` as the shared start-task router for root entrypoints and provider bridges; it routes to the canonical workflow and does not replace `80-task-workflow.md`.',
         `After opening downstream workflow files, record them via \`${gate} load-rule-pack ...\`.`,

@@ -29,12 +29,35 @@ export const DEFAULT_TRIGGER_NAME_TOKENS: Readonly<Record<TriggerNameTokenLane, 
 /** Splits a file name into lower-case words across camelCase, PascalCase, snake_case, kebab-case and dotted names. */
 export function splitFileNameWords(filePath: string): string[] {
     const baseName = String(filePath || '').replace(/\\/g, '/').split('/').pop() || '';
-    return baseName
+    return splitTriggerWords(baseName);
+}
+
+function splitTriggerWords(text: string): string[] {
+    return text
         .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
         .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-        .split(/[^A-Za-z0-9]+/)
-        .map((word) => word.toLowerCase())
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
         .filter((word) => word.length > 0);
+}
+
+/** Exclude only recognizable non-credential uses. A second token on the same line still counts. */
+export function withoutNonSecurityTerms(text: string): string {
+    return text.replace(/\b(?:CancellationToken(?:Source)?|maxTokens|actions\/checkout(?=@))\b/gu, ' ')
+        .replace(/\btoken[-_ ]?bucket\b/giu, ' ')
+        .replace(/\b(?:(?:next[-_ ]?|previous[-_ ]?)?(?:page|pagination|parser|lexer|syntax)[-_ ]?tokens?|js-tokens|editor[-_ ]?sessions?|SyntaxKind\.[a-z]+Token)\b/gi, ' ');
+}
+
+export function usesDefaultSecurityWords(tokens: readonly string[]): boolean {
+    return tokens.length === DEFAULT_TRIGGER_NAME_TOKENS.security.length
+        && tokens.every((word, index) => word === DEFAULT_TRIGGER_NAME_TOKENS.security[index]);
+}
+
+export function mentionsReviewSecurityWord(
+    lines: readonly string[], tokens: readonly string[], useDefaults = usesDefaultSecurityWords(tokens)
+): boolean {
+    const words = new Set(tokens.map((token) => token.toLowerCase()));
+    return lines.some(line => splitTriggerWords(useDefaults ? withoutNonSecurityTerms(line) : line).some(word => words.has(word)));
 }
 
 export function matchesTriggerNameTokens(filePath: string, tokens: readonly string[] | undefined): boolean {

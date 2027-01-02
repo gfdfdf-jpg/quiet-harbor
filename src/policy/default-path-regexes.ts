@@ -144,10 +144,18 @@ export const DEFAULT_DB_TRIGGER_REGEXES: readonly string[] = Object.freeze([
     DEFAULT_DB_AMBIENT_SIGNAL_REGEX
 ]);
 
+export const DEFAULT_SECURITY_TRIGGER_REGEX =
+    '(^|/)(auth|security|oauth|jwt|token|rbac|acl|keycloak|okta|saml|openid|mfa|crypt|encryption|certificate|secret|vault|webhook|payment|checkout|billing)(/|\\.|$)';
+
+/** Names of data shapes: they describe an API contract, not the code that serves requests. */
+export const DEFAULT_API_DATA_SHAPE_REGEX = `(Request|Response|Dto|DTO|Contract|Schema)[^/]*\\.${CODE_EXTENSION_GROUP}$`;
+
+export const DEFAULT_API_ROUTE_REGEX = '(^|/)(controllers?|routes?|handlers?|endpoints?|graphql)(/|\\.|$)';
+
 export const DEFAULT_API_TRIGGER_REGEXES: readonly string[] = Object.freeze([
-    '(^|/)(controllers?|routes?|handlers?|endpoints?|graphql)(/|\\.|$)',
+    DEFAULT_API_ROUTE_REGEX,
     `(Controller|Handler|Endpoint|Router|Routes)[^/]*\\.${CODE_EXTENSION_GROUP}$`,
-    `(Request|Response|Dto|DTO|Contract|Schema)[^/]*\\.${CODE_EXTENSION_GROUP}$`,
+    DEFAULT_API_DATA_SHAPE_REGEX,
     '(^|/)(openapi|swagger)\\.(ya?ml|json)$',
     '\\.(proto|graphqls?|avsc|thrift)$'
 ]);
@@ -242,6 +250,10 @@ export const DEFAULT_DEPENDENCY_TRIGGER_REGEXES: readonly string[] = Object.free
     // Nix.
     '(^|/)flake\\.(?:nix|lock)$'
 ]);
+
+/** A `.txt` file is documentation only in a documentation folder or under a document name; others may be build input, data or prompts. */
+export const TXT_DOCUMENT_PATH_REGEX = '(^|/)(?:(?:docs?|documentation)/.+|(?:[^/]*[ ._-])?(?:README|CHANGELOG|LICEN[SC]ES?'
+    + '|COPYING|COPYRIGHT|OFL|(?:THIRD-?PARTY-?)?NOTICES?|TRADEMARKS|NOTES|CONTRIBUTING|CONTRIBUTORS|AUTHORS)(?:[ ._-][^/]*)?)\\.txt$';
 
 /**
  * Managed defaults shipped before stack-neutral patterns. An update replaces a

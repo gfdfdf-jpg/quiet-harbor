@@ -59,7 +59,7 @@ describe('gates/next-step', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'implementation');
         assert.equal(result.review.next_review_type, 'code');
         assert.match(result.title, /Fix failed 'code' review findings/);
@@ -200,7 +200,7 @@ describe('gates/next-step', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'source-runtime-remediation');
         assert.equal(result.commands[0].command, expectedSourceRuntimeRebuildCommand);
         assert.ok(result.reason.includes("intended gate 'required-reviews-check'"));
@@ -661,9 +661,12 @@ describe('gates/next-step', () => {
 
     it('does not route to preflight refresh only because generated orchestrator locks exist', () => {
         const repoRoot = makeTempRepo();
+        writeJson(path.join(repoRoot, 'package.json'), { name: 'garda-agent-orchestrator' });
+        initGitRepo(repoRoot);
         seedStartedTask(repoRoot, TASK_ID);
-        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS });
-        seedCompilePass(repoRoot, TASK_ID);
+        fs.appendFileSync(path.join(repoRoot, 'src/app.ts'), 'export const updated = true;\n');
+        writeGitAutoPreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS });
+        seedGitAutoCompilePass(repoRoot, TASK_ID);
         for (const lockName of ['.scripts-build.lock', '.node-build.lock']) {
             const lockPath = path.join(repoRoot, lockName);
             fs.mkdirSync(lockPath, { recursive: true });

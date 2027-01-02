@@ -47,14 +47,7 @@ export interface ReviewLaunchPlan {
     blocked_review_dependencies: string[];
 }
 
-export const DEFAULT_REVIEW_EXECUTION_POLICY_MODE: ReviewExecutionPolicyMode = 'strict_sequential';
-
-const REVIEW_TYPES_THAT_WAIT_FOR_CODE = new Set([
-    'api',
-    'performance',
-    'infra',
-    'dependency'
-]);
+export const DEFAULT_REVIEW_EXECUTION_POLICY_MODE: ReviewExecutionPolicyMode = 'code_first_optional';
 
 const REVIEW_TYPES_DOWNSTREAM_OF_TEST = Object.freeze([
     'code',
@@ -125,7 +118,7 @@ export function describeReviewExecutionPolicy(mode: EffectiveReviewExecutionPoli
         case 'test_after_code':
             return 'Only test waits for a current-cycle code PASS; other review types stay independent.';
         case 'code_first_optional':
-            return 'API, performance, infra, and dependency wait for code PASS; test remains downstream of all required upstream reviews.';
+            return 'Code review runs first; after code PASS every other required specialist review runs in parallel; test remains downstream of all required upstream reviews.';
         case 'strict_sequential':
             return 'All required reviews follow the canonical review order one by one for the current cycle.';
         default:
@@ -133,9 +126,7 @@ export function describeReviewExecutionPolicy(mode: EffectiveReviewExecutionPoli
     }
 }
 
-export function getReviewExecutionPreparationOrder(
-    _mode: EffectiveReviewExecutionPolicyMode
-): readonly string[] {
+export function getReviewExecutionPreparationOrder(): readonly string[] {
     return REVIEW_EXECUTION_PREPARATION_ORDER;
 }
 
@@ -151,7 +142,7 @@ export function getReviewExecutionPreparationBatches(
         .filter(([, required]) => required)
         .map(([reviewType]) => normalizeReviewType(reviewType))
         .sort((left, right) => {
-            const reviewOrder = getReviewExecutionPreparationOrder(mode);
+            const reviewOrder = getReviewExecutionPreparationOrder();
             const leftRank = reviewOrder.indexOf(left);
             const rightRank = reviewOrder.indexOf(right);
             if (leftRank !== rightRank) {
@@ -344,14 +335,22 @@ export function getReviewExecutionDependencies(
                 : [];
         case 'code_first_optional':
             if (normalizedReviewType === 'test') {
-                return REVIEW_TYPES_DOWNSTREAM_OF_TEST.filter((candidate) => requiredReviewRecord[candidate] === true);
+                // Test runs last: after every required built-in and custom non-test lane.
+                const customUpstream = Object.keys(requiredReviewRecord)
+                    .filter((candidate) => requiredReviewRecord[candidate] === true)
+                    .map(normalizeReviewType)
+                    .filter((candidate) => candidate !== 'test' && !REVIEW_TYPES_DOWNSTREAM_OF_TEST.includes(candidate));
+                return [
+                    ...REVIEW_TYPES_DOWNSTREAM_OF_TEST.filter((candidate) => requiredReviewRecord[candidate] === true),
+                    ...new Set(customUpstream)
+                ];
             }
-            if (REVIEW_TYPES_THAT_WAIT_FOR_CODE.has(normalizedReviewType) && requiredReviewRecord.code === true) {
+            if (normalizedReviewType !== 'code' && requiredReviewRecord.code === true) {
                 return ['code'];
             }
             return [];
         case 'strict_sequential': {
-            const reviewOrder = getReviewExecutionPreparationOrder(mode);
+            const reviewOrder = getReviewExecutionPreparationOrder();
             const reviewIndex = reviewOrder.indexOf(normalizedReviewType);
             if (reviewIndex <= 0) {
                 return [];

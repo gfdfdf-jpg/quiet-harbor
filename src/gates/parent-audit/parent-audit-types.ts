@@ -1,6 +1,21 @@
 import type { ParentCompletionPolicy } from '../../core/parent-completion-policy';
 import type { ValidationReportFile } from '../../core/validation-report-contract';
 import type { NativeChildSourceAcceptance } from '../task-audit/task-audit-summary-decomposed-parent-proofs';
+import type * as ParentProofs from '../task-audit/task-audit-summary-parent-obligation-proofs';
+import type * as ParentGraph from './parent-audit-graph';
+
+/**
+ * Nested parents make inspection, child SOURCE reads, parent proofs and task audits call each other.
+ * Public entry points pass these readers down, so that recursion needs no import cycle.
+ */
+export interface ParentAuditReads {
+    readonly graph: Pick<typeof ParentGraph,
+        'assertParentWipPreserved' | 'captureParentSource' | 'parentChildSourceIdentity' | 'readAcceptedParentChildren'>;
+    readonly proofs: Pick<typeof ParentProofs,
+        'qualifyWip' | 'readNativeParentObligationProofs' | 'readParentSourceEpoch' | 'withNativeParentReadScope'>;
+    readRegisteredParentObligations(root: string, taskId: string, ownLifecycleAudit?: boolean,
+        acceptedSiblingWorktreePaths?: ReadonlySet<string>): ParentProofs.NativeParentObligationProofs | null;
+}
 
 export interface ParentRecord extends Record<string, unknown> {
     schema_version: 1;
@@ -82,6 +97,8 @@ export interface ParentCompletionInspection {
     contractSha256: string;
     childSources: NativeChildSourceAcceptance[];
     ready: boolean;
+    /** Verified restored WIP still needs its own gates and SOURCE; never aggregate acceptance. */
+    implementationPending?: boolean;
     result: ParentAuditResult | null;
     followUpTaskId: string | null;
     violations: string[];

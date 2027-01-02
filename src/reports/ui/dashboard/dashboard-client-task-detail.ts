@@ -449,12 +449,19 @@ async function loadDetail(taskId) {
   selectedTaskId = taskId;
   currentTaskDetail = null;
   currentTaskClosurePolicyPreview = null;
-  detailNode.innerHTML = '<p class="empty">' + safe(t('loadingTaskPrefix')) + ' ' + safe(taskId) + '...</p>';
+  detailNode.innerHTML = '<p class="empty" role="status"><span data-i18n="loadingTaskPrefix">' + safe(t('loadingTaskPrefix')) + '</span> ' + safe(taskId) + '...</p>';
   renderTaskRows();
   try {
     const response = await fetch('/api/tasks/' + encodeURIComponent(taskId) + '/detail');
     if (!ownsTaskDetailContext(context)) return;
-    if (!response.ok) throw new Error('HTTP ' + response.status);
+    if (!response.ok) {
+      let message = 'HTTP ' + response.status;
+      try {
+        const body = await response.json();
+        if (body && typeof body.error === 'string' && body.error) message = body.error;
+      } catch (_) {}
+      throw new Error(message);
+    }
     const detail = await response.json();
     if (!ownsTaskDetailContext(context)) return;
     if (!detail || detail.task_id !== taskId) throw new Error('Task detail response does not match the requested task');
@@ -466,7 +473,9 @@ async function loadDetail(taskId) {
       renderSettingsEditor(currentSettingsPayload);
     }
   } catch (error) {
-    renderTaskRequestError(context, detailNode, error);
+    if (!ownsTaskDetailContext(context)) return;
+    currentTaskDetail = null;
+    detailNode.innerHTML = '<p class="error" role="alert"><span data-i18n="taskDetailLoadError">' + safe(t('taskDetailLoadError')) + '</span> (' + safe(error && error.message ? error.message : error) + ')</p>';
   }
 }
 function renderTaskDetail(detail) {

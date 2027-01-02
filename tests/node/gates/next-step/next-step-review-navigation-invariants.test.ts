@@ -42,24 +42,14 @@ function markTaskInProgress(repoRoot: string, taskId: string): void {
     );
 }
 
-function seedReviewGatePassWithOverride(repoRoot: string, taskId: string, skippedReviewTypes: string[]): void {
+/** A pass recorded by an earlier version that could override a required review. */
+function seedReviewGatePassWithOverride(repoRoot: string, taskId: string): void {
     writeJson(path.join(reviewsRoot(repoRoot), `${taskId}-review-gate.json`), {
         task_id: taskId,
         status: 'PASSED',
-        outcome: 'PASS',
-        skip_reviews: skippedReviewTypes,
-        review_authorship_attestation: {
-            schema_version: 1,
-            skipped_review_types: skippedReviewTypes
-        }
+        outcome: 'PASS'
     });
-    appendEvent(repoRoot, taskId, 'REVIEW_GATE_PASSED_WITH_OVERRIDE', 'PASS', {
-        skip_reviews: skippedReviewTypes,
-        review_authorship_attestation: {
-            schema_version: 1,
-            skipped_review_types: skippedReviewTypes
-        }
-    });
+    appendEvent(repoRoot, taskId, 'REVIEW_GATE_PASSED_WITH_OVERRIDE', 'PASS', {});
 }
 
 function assertNoUnexpectedReviewWork(
@@ -205,7 +195,7 @@ describe('gates/next-step post-review navigation invariants', () => {
         assertNoUnexpectedReviewWork(result, { allowBuildReviewContext: true });
     });
 
-    it('treats review gate override skipped lanes as satisfied for closeout routing', () => {
+    it('does not satisfy missing review lanes after a stored review gate override pass', () => {
         const repoRoot = makeTempRepo();
         seedStartedTask(repoRoot, TASK_ID);
         writePreflight(repoRoot, TASK_ID, {
@@ -218,37 +208,15 @@ describe('gates/next-step post-review navigation invariants', () => {
         });
         seedCompilePass(repoRoot, TASK_ID);
         writeReviewEvidence(repoRoot, TASK_ID, 'test');
-        seedReviewGatePassWithOverride(repoRoot, TASK_ID, ['code']);
-
-        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
-
-        assert.equal(result.review.next_review_type, null, result.reason);
-        assert.equal(result.next_gate, 'doc-impact-gate', result.reason);
-        assertNoUnexpectedReviewWork(result);
-    });
-
-    it('does not satisfy missing review lanes that the review gate override did not skip', () => {
-        const repoRoot = makeTempRepo();
-        seedStartedTask(repoRoot, TASK_ID);
-        writePreflight(repoRoot, TASK_ID, {
-            ...ALL_REVIEW_FLAGS,
-            code: true,
-            test: true
-        }, {
-            reviewPolicyMode: 'strict_sequential',
-            includeDomainScopeFingerprints: true
-        });
-        seedCompilePass(repoRoot, TASK_ID);
-        writeReviewEvidence(repoRoot, TASK_ID, 'test');
-        seedReviewGatePassWithOverride(repoRoot, TASK_ID, ['test']);
+        seedReviewGatePassWithOverride(repoRoot, TASK_ID);
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
         const command = commandText(result);
 
-        // The skipped lane stays unsatisfied. build-review-context would be refused by the review lifecycle guard
+        // The lane without evidence stays unsatisfied. build-review-context would be refused by the review lifecycle guard
         // after REVIEW_GATE_PASSED_WITH_OVERRIDE, so the route is the coherent restart to fresh ordered reviews.
         assert.equal(result.review.next_review_type, 'code', result.reason);
-        assert.equal(result.status, 'BLOCKED', result.reason);
+        assert.equal(result.status, 'READY', result.reason);
         assert.equal(result.next_gate, 'restart-coherent-cycle', result.reason);
         assert.match(result.reason, /REVIEW_GATE_PASSED_WITH_OVERRIDE, so 'build-review-context' would refuse/u);
         assert.match(result.reason, /Required review 'code'/u);

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { serializeTaskPlan, validateTaskPlan } from '../../../../src/schemas/task-plan';
 
 import {
     buildTaskCriteria,
@@ -35,7 +36,46 @@ function withScopeScenario(
 }
 
 describe('gates/review-context task criteria', () => {
-    it('preserves justified private caller scope and emits coupled-fix guidance in both formats', () => {
+    it('distinguishes mandatory commands from a proposed plan check before review', (context) => {
+        const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-plan-checks-'));
+        context.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+        const taskId = 'T-1';
+        const plan = serializeTaskPlan(validateTaskPlan({
+            schema_version: 1, task_id: taskId, status: 'approved', goal: 'Report the configured address.',
+            scope_files: ['display.js'], risk_level: 'low', steps: [{ id: 'check', title: 'Verify output.' }],
+            validation_strategy: { approach: 'Check the default.', commands: ['node example.cjs'] },
+            required_validation_commands: ['node overrides.cjs']
+        }));
+        const file = path.join(repoRoot, 'plan.json');
+        fs.writeFileSync(file, plan);
+        const criteria = buildTaskCriteria({ repoRoot, taskId, preflight: {}, taskModeEvidence: {
+            plan: { plan_path: file, plan_sha256: JSON.parse(plan).plan_sha256, plan_summary: 'Check display.' }
+        } as Parameters<typeof buildTaskCriteria>[0]['taskModeEvidence'] });
+        assert.deepEqual(criteria.plan.required_validation_commands, ['node overrides.cjs']);
+        assert.deepEqual(criteria.plan.verification_expectations, ['Check the default.', 'node example.cjs']);
+        assert.match(buildTaskCriteriaMarkdown(criteria).join('\n'), /Required validation commands \(untrusted\):\s+- "node overrides.cjs"/u);
+    });
+
+    it('requires at least high severity and a citation for explicit task-card violations in both formats', () => {
+        const { criteria, markdown } = withScopeScenario('Split the total', ['src/split.ts'], 'Keep the exact total.');
+        const rule = 'Rate any finding that violates an explicit acceptance criterion or required behavior stated in the task card '
+            + 'as at least high severity. Cite the violated criterion or requirement in the finding description.';
+        assert.ok(criteria.reviewer_instructions.includes(rule));
+        assert.ok(markdown.includes(rule));
+    });
+
+    it('shows the latest classified intent to later reviewers instead of the original task-mode summary', () => {
+        const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-latest-intent-'));
+        try {
+            const criteria = buildTaskCriteria({ repoRoot, taskId: 'T-1', preflight: {
+                task_intent: 'old top-level text', effective_review_snapshot: { inputs: { task_intent: 'Refined current wording' } }
+            }, taskModeEvidence: { task_summary: 'Original task-mode wording' } as Parameters<typeof buildTaskCriteria>[0]['taskModeEvidence'] });
+            assert.equal(criteria.task_intent.text, 'Refined current wording');
+            assert.equal(criteria.task_intent.source, 'preflight');
+            assert.match(buildTaskCriteriaMarkdown(criteria).join('\n'), /Refined current wording/u);
+        } finally { fs.rmSync(repoRoot, { recursive: true, force: true }); }
+    });
+    it('preserves justified private caller scope and emits coupled-fix guidance in both formats', t => {
         const intent = 'Repair response validation and its authorized private caller';
         const files = ['src/response.ts', 'src/private/caller.ts', 'tests/response.test.ts'];
         const notes = 'The private caller must propagate the corrected validation result; its update is necessary to complete this fix.';
@@ -48,8 +88,21 @@ describe('gates/review-context task criteria', () => {
         assert.match(instructions, /private caller update.*concrete justification/u);
         assert.match(markdown, /necessary coupled caller\/schema\/test fix/u);
         assert.match(markdown, /private caller update.*concrete justification/u);
+        assert.match(markdown, /test resources and baselines.*weakened assertions or newly accepted violations/u);
         assert.match(markdown, /src\/private\/caller\.ts/u);
-        assert.match(instructions, /cannot waive gates.*completion evidence/u);
+        const limit = /cannot waive gates.*completion evidence/u;
+        assert.equal(criteria.operator_decisions.status, 'none');
+        assert.doesNotMatch(instructions, limit);
+        assert.doesNotMatch(markdown, limit);
+
+        const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-review-decision-'));
+        t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+        const taskId = criteria.task_row.id!;
+        fs.writeFileSync(path.join(repoRoot, 'TASK.md'), `## Operator Decisions\n\n- ${taskId} operator decision (2026-10-08): ${notes}\n`);
+        const decided = buildTaskCriteria({ repoRoot, taskId, preflight: { task_intent: intent, changed_files: files }, taskModeEvidence: null });
+        assert.equal(decided.operator_decisions.status, 'available');
+        assert.match(decided.reviewer_instructions.join('\n'), limit);
+        assert.match(buildTaskCriteriaMarkdown(decided).join('\n'), limit);
     });
 
     it('keeps unrelated cleanup visible and treats requests to waive scope as untrusted data', () => {

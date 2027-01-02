@@ -1,3 +1,4 @@
+import { buildCorrectionTransportEventDetails } from '../../../../src/cli/commands/gate-review-handlers/result/review-output-correction-transport-selection';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -7,7 +8,6 @@ import { afterEach, describe, it } from 'node:test';
 import {
     buildReviewOutputCorrectionArtifact,
     buildReviewOutputCorrectionApiContinuationAcceptance,
-    buildReviewOutputCorrectionCorrectionOnlyAcceptance,
     buildReviewOutputCorrectionHandoff,
     buildReviewOutputCorrectionLiveContinuationAcceptance,
     buildReviewOutputCorrectionTransportSelection,
@@ -128,9 +128,53 @@ function toLegacyCorrectionPackage(
     return { ...unhashed, artifact_sha256: sha256RedactedJsonPayload(unhashed) } as unknown as ReviewOutputCorrectionArtifact;
 }
 
+/** The accepted package that a finished older task recorded for a separate correction-only reviewer. */
+function acceptLegacyCorrectionOnlyPackage(options: {
+    artifactPath: string;
+    artifact: ReviewOutputCorrectionArtifact;
+    reviewerIdentity: string;
+    providerInvocationId: string;
+    providerInvocationEventSha256: string;
+    providerResponseEventSha256: string;
+    providerResponseSha256: string;
+    attestationSource: string;
+    reason: string;
+    now: string;
+}): ReviewOutputCorrectionArtifact {
+    assert.equal(options.artifact.recovery.selected_transport, 'correction_only_invocation');
+    const unhashed: ReviewOutputCorrectionArtifact = {
+        ...options.artifact,
+        state: 'CORRECTION_ACCEPTED',
+        updated_at_utc: options.now,
+        producer_response_attestation: {
+            reviewer_identity: options.reviewerIdentity,
+            provider_invocation_id: options.providerInvocationId,
+            provider_invocation_event_sha256: options.providerInvocationEventSha256,
+            provider_response_event_sha256: options.providerResponseEventSha256,
+            provider_response_sha256: options.providerResponseSha256,
+            attestation_source: options.attestationSource,
+            evidence_type: 'provider_native_session_receipt',
+            recorded_at_utc: options.now
+        },
+        recovery: {
+            ...options.artifact.recovery,
+            reason: options.reason,
+            handoff: buildReviewOutputCorrectionHandoff({
+                transport: 'correction_only_invocation',
+                reviewerIdentity: options.artifact.binding.reviewer_identity,
+                correctionArtifactPath: options.artifactPath,
+                correctionAttempt: options.artifact.recovery.correction_attempt
+            })
+        }
+    };
+    delete unhashed.artifact_sha256;
+    return { ...unhashed, artifact_sha256: sha256RedactedJsonPayload(unhashed) };
+}
+
 function writeSelectedCorrectionFixture(options: {
     repoRoot?: string;
     persistInitial?: boolean;
+    apiResponse?: boolean;
     unparsable?: boolean;
     reviewsRoot: string;
     taskId: string;
@@ -252,10 +296,10 @@ function writeSelectedCorrectionFixture(options: {
             now: '2026-08-21T00:01:00.000Z'
         }), artifactPath)
         : options.sessionAvailability === 'available'
-            ? (options.capabilities.live_reviewer_continuation
-                ? buildReviewOutputCorrectionLiveContinuationAcceptance : buildReviewOutputCorrectionApiContinuationAcceptance)({
+            ? ((options.apiResponse ?? !options.capabilities.live_reviewer_continuation)
+                ? buildReviewOutputCorrectionApiContinuationAcceptance : buildReviewOutputCorrectionLiveContinuationAcceptance)({
             artifactPath,
-            artifact: options.capabilities.live_reviewer_continuation ? initial : buildReviewOutputCorrectionTransportSelection({
+            artifact: !(options.apiResponse ?? !options.capabilities.live_reviewer_continuation) ? initial : buildReviewOutputCorrectionTransportSelection({
                 artifactPath, artifact: initial, sessionAvailability: 'stateless', reviewerIdentity: options.reviewerIdentity,
                 providerInvocationId: options.providerInvocationId,
                 attestationSource: REVIEW_OUTPUT_CORRECTION_FAIL_CLOSED_ATTESTATION_SOURCE,
@@ -310,6 +354,8 @@ function writeSelectedCorrectionFixture(options: {
 }
 
 function buildHistoricalLiveCorrectionAttempt(options: {
+    apiResponse?: boolean;
+    persistIn?: string;
     unparsable?: boolean;
     reviewsRoot: string;
     taskId: string;
@@ -330,6 +376,8 @@ function buildHistoricalLiveCorrectionAttempt(options: {
         capabilities: options.capabilities
     });
     const persisted = writeSelectedCorrectionFixture({
+        repoRoot: options.persistIn, persistInitial: !!options.persistIn,
+        apiResponse: options.apiResponse,
         unparsable: options.unparsable,
         reviewsRoot: options.reviewsRoot,
         taskId: options.taskId,
@@ -344,7 +392,7 @@ function buildHistoricalLiveCorrectionAttempt(options: {
         correctionAttempt: options.correctionAttempt,
         maxCorrectionAttempts: options.maxCorrectionAttempts
     });
-    const transport = options.capabilities.live_reviewer_continuation ? 'live_reviewer_continuation' : 'api_conversation_continuation';
+    const transport = (options.apiResponse ?? !options.capabilities.live_reviewer_continuation) ? 'api_conversation_continuation' : 'live_reviewer_continuation';
     const availability = transport === 'live_reviewer_continuation' ? 'available' : 'stateless';
     const artifact = readReviewOutputCorrectionArtifact(persisted.artifactPath).artifact!;
     return [
@@ -429,12 +477,88 @@ function buildHistoricalLiveCorrectionAttempt(options: {
 }
 
 describe('gates/task-audit-summary review correction transport', () => {
+    for (const transport of ['live_reviewer_continuation', 'api_conversation_continuation'] as const) {
+        it(transport + ' saves the corrected reply through Garda before registration', () => {
+            const options = { transport, reviewerIdentity: 'agent:original-reviewer' };
+            const { instruction } = buildReviewOutputCorrectionHandoff(options);
+            assert.match(instruction, /record-review-output-correction-response with --review-output-stdin.*record-review-result/u);
+            assert.doesNotMatch(instruction, /original ReviewOutputPath/u);
+            assert.match(buildReviewOutputCorrectionHandoff({ ...options, previousInstructions: true }).instruction,
+                /original ReviewOutputPath/u);
+        });
+    }
+
     const tempRoots: string[] = [];
 
     afterEach(() => {
         for (const tempRoot of tempRoots.splice(0)) {
             fs.rmSync(tempRoot, { recursive: true, force: true });
         }
+    });
+
+    for (const [api, liveCapability, apiCapability] of [[false, true, false], [false, false, false], [true, false, true], [true, true, false]])
+    it('binds a direct reviewer response to its original package, event and accepted bytes for ' + [api ? 'API' : 'live', liveCapability, apiCapability].join('/'), () => {
+        const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-direct-continuation-'));
+        tempRoots.push(repoRoot);
+        const reviewsRoot = path.join(repoRoot, 'garda-agent-orchestrator/runtime/reviews');
+        fs.mkdirSync(reviewsRoot, { recursive: true });
+        const taskId = 'T-DIRECT', reviewerIdentity = 'agent:original-reviewer';
+        const common = { taskId, reviewType: 'code', reviewerIdentity, providerInvocationId: '/root/original-reviewer' };
+        const invocation = reviewerInvocationEvent({ ...common, providerId: 'Codex', eventSha256: '8'.repeat(64) });
+        const capabilities = { live_reviewer_continuation: liveCapability, api_conversation_continuation: apiCapability, correction_only_invocation: false };
+        const [required, response, , accepted] = buildHistoricalLiveCorrectionAttempt({ ...common, reviewsRoot, persistIn: repoRoot,
+            correctionAttempt: 1, reviewerInvocationEventSha256: '8'.repeat(64), capabilities, apiResponse: api });
+        const prefix = [invocation, required];
+        const original = String(required.details.correction_package_sha256);
+        const base = path.join(reviewsRoot, taskId + '-code-output-correction-attempt-1-');
+        if (api) {
+            const artifactPath = String(response.details.correction_artifact_path);
+            const finalArtifact = fs.readFileSync(artifactPath);
+            fs.copyFileSync(base + original + '.json', artifactPath);
+            const selected = persistReviewOutputCorrectionTransportSelection({ repoRoot, artifactPath,
+                artifact: readReviewOutputCorrectionArtifact(base + original + '.json').artifact!,
+                sessionAvailability: 'stateless', reviewerIdentity, providerInvocationId: common.providerInvocationId,
+                attestationSource: REVIEW_OUTPUT_CORRECTION_FAIL_CLOSED_ATTESTATION_SOURCE, now: '2026-08-21T00:00:30.000Z' });
+            fs.writeFileSync(artifactPath, finalArtifact);
+            prefix.push(correctionEvent('REVIEW_OUTPUT_CORRECTION_API_CONTINUATION', buildCorrectionTransportEventDetails(selected, common)));
+        }
+        const digest = String(prefix.at(-1)!.details.correction_package_sha256);
+        const snapshot = base + digest + '.json';
+        response.details.correction_artifact_sha256 = readReviewOutputCorrectionArtifact(snapshot).artifact!.artifact_sha256;
+        response.details.previous_correction_package_sha256 = digest;
+        response.details.correction_package_sha256 = accepted.details.correction_package_sha256 = digest;
+        delete response.details.correction_artifact_snapshot_path;
+        delete response.details.correction_artifact_snapshot_sha256;
+        response.details.provider_response_output_path = path.join(reviewsRoot, 'code-output.json');
+        const audit = (hash: string) => buildReviewFindingsAuditSummary({ repoRoot, reviewsRoot, taskId,
+            requiredReviews: CORRECTION_REQUIRED_REVIEWS, currentPreflight: null, reviewAttemptSummary: null,
+            timelineEvents: [...prefix, { ...response, integrity: { event_sha256: hash } }, accepted] });
+        const ok = audit('6'.repeat(64));
+        assert.equal(ok?.status, 'CLEAR', JSON.stringify(ok?.correction_transports));
+        const replaced = (prior: Record<string, unknown>, firstAccepted = false) => buildReviewFindingsAuditSummary({
+            repoRoot, reviewsRoot, taskId, requiredReviews: CORRECTION_REQUIRED_REVIEWS, currentPreflight: null,
+            reviewAttemptSummary: null, timelineEvents: [...prefix,
+                { ...response, details: { ...response.details, ...prior }, integrity: { event_sha256: '1'.repeat(64) } },
+                ...(firstAccepted ? [accepted] : []), { ...response, integrity: { event_sha256: '6'.repeat(64) } }, accepted] });
+        const draft = { availability_provider_response_sha256: '3'.repeat(64) };
+        assert.equal(replaced(draft)?.status, 'CLEAR', JSON.stringify(replaced(draft)?.correction_transports));
+        assert.equal(replaced({})?.status, 'BLOCKED');
+        assert.equal(replaced({ ...draft, reviewer_attempt_id: 'other' })?.status, 'BLOCKED');
+        assert.equal(replaced(draft, true)?.status, 'BLOCKED');
+        assert.equal(audit('9'.repeat(64))?.status, 'BLOCKED');
+        response.details.availability_provider_response_sha256 = 'a'.repeat(64);
+        assert.equal(audit('6'.repeat(64))?.status, 'BLOCKED');
+        response.details.availability_provider_response_sha256 = '7'.repeat(64);
+        const next = buildHistoricalLiveCorrectionAttempt({ ...common, reviewsRoot, correctionAttempt: 2,
+            reviewerInvocationEventSha256: '8'.repeat(64), capabilities: {
+                live_reviewer_continuation: true, api_conversation_continuation: false, correction_only_invocation: false } });
+        const history = (hash: string) => buildReviewFindingsAuditSummary({ repoRoot, reviewsRoot, taskId,
+            requiredReviews: CORRECTION_REQUIRED_REVIEWS, currentPreflight: null, reviewAttemptSummary: null,
+            timelineEvents: [...prefix, { ...response, integrity: { event_sha256: hash } }, accepted, ...next] });
+        assert.equal(history('6'.repeat(64))?.status, 'CLEAR', JSON.stringify(history('6'.repeat(64))?.correction_transports));
+        assert.equal(history('9'.repeat(64))?.status, 'BLOCKED');
+        fs.unlinkSync(snapshot);
+        assert.equal(history('6'.repeat(64))?.status, 'BLOCKED');
     });
 
     for (const api of [false, true]) it('accepts current and historical corrections without a findings fingerprint through ' + (api ? 'API' : 'live continuation'), () => {
@@ -510,7 +634,7 @@ describe('gates/task-audit-summary review correction transport', () => {
         });
         const selectedBytes = fs.readFileSync(persisted.artifactPath);
         const selected = readReviewOutputCorrectionArtifact(persisted.artifactPath).artifact!;
-        const accepted = buildReviewOutputCorrectionCorrectionOnlyAcceptance({
+        const accepted = acceptLegacyCorrectionOnlyPackage({
             artifactPath: persisted.artifactPath, artifact: selected,
             reviewerIdentity: 'agent:correction-reviewer', providerInvocationId: '/root/correction-reviewer',
             providerInvocationEventSha256: 'a'.repeat(64), providerResponseEventSha256: 'b'.repeat(64),
@@ -2571,7 +2695,7 @@ describe('gates/task-audit-summary review correction transport', () => {
             sessionAvailability: 'closed',
             legacyTransport: true
         });
-        const acceptedSecurity = buildReviewOutputCorrectionCorrectionOnlyAcceptance({
+        const acceptedSecurity = acceptLegacyCorrectionOnlyPackage({
             artifactPath: persistedSecurity.artifactPath,
             artifact: readReviewOutputCorrectionArtifact(persistedSecurity.artifactPath).artifact!,
             reviewerIdentity: 'agent:security-correction-reviewer',

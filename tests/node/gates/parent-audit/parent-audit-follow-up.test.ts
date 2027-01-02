@@ -9,6 +9,7 @@ import { parentRecordDigest, readParentEvents } from '../../../../src/gates/pare
 import { inspectParentCompletion } from '../../../../src/gates/parent-audit/parent-audit-state';
 import { parseTaskQueueEntriesFromContent } from '../../../../src/core/task-queue-read';
 import { resolveCanonicalTaskPlanPath } from '../../../../src/core/task-plan-read';
+import { selectTaskModePlan } from '../../../../src/gates/task-mode/task-mode-plan';
 import { appendMandatoryTaskEvent } from '../../../../src/gate-runtime/task-events';
 import { runRecordStrictDecompositionDecisionCommand } from '../../../../src/cli/commands/gates';
 import { materializeSplitRequiredLatch } from '../../../../src/gates/next-step/next-step-split-required-latch';
@@ -46,6 +47,10 @@ async function assertCorrectionDecomposition(producer: 'strict' | 'guard') {
     const taskId = fixture.followUpTaskId;
     assert.equal(JSON.parse(fs.readFileSync(fixture.config, 'utf8')).parent_audit.enabled, true);
     assert.equal(isParentAuditFollowUp(fixture.root, taskId), true);
+    const file = resolveCanonicalTaskPlanPath(fixture.root, taskId);
+    const plan = selectTaskModePlan(fixture.root, taskId, file).plan!;
+    appendMandatoryTaskEvent(fixture.bundle, taskId, 'TASK_MODE_ENTERED', 'PASS', 'Enter correction with native findings.',
+        { plan_guided: true, ...plan });
     let artifactPath: string;
     if (producer === 'strict') {
         const contractPath = path.join(fixture.reviews, taskId + '-work-packages.json');
@@ -76,6 +81,20 @@ async function assertCorrectionDecomposition(producer: 'strict' | 'guard') {
     }
     const frozen = JSON.parse(fs.readFileSync(artifactPath, 'utf8'));
     assert.deepEqual(frozen.parent_completion_policy, { schema_version: 1, origin: 'runtime', audit_enabled: false });
+    const queue = path.join(fixture.root, 'TASK.md');
+    const children = [1, 2].map(n => taskId + '-' + n);
+    const rows = fs.readFileSync(queue, 'utf8').split('\n').flatMap(line => {
+        if (!line.startsWith('| ' + taskId + ' ')) return [line];
+        const cells = line.split('|');
+        cells[2] = ' DECOMPOSED ';
+        cells[9] += ' child tasks: ' + children.join(', ') + '; ';
+        return [cells.join('|'), ...children.map(id => `| ${id} | TODO | P1 | test | Correction | local | 2026-01-01 | strict | Fix. |`)];
+    });
+    fs.writeFileSync(queue, rows.join('\n'));
+    const contract = registerParentCompletionContract(fixture.root, taskId);
+    const findings = JSON.parse(fs.readFileSync(file, 'utf8')).acceptance_criteria;
+    assert.ok(findings.length > 0);
+    for (const finding of findings) assert.ok(contract.requirements.includes(finding));
     assert.equal(readParentEvents(fixture.root, PARENT_ID).filter(event => event.event_type === 'PARENT_AUDIT_RECORD_PUBLISHED'
         && (event.details as Record<string, unknown>).kind === 'review-observation').length, 1);
     assert.throws(() => prepareParentAuditReview(fixture.root, PARENT_ID), /already completed/iu);
@@ -121,6 +140,30 @@ test('final parent stability rejects a changed clean HEAD after child SOURCE qua
     });
     assert.throws(() => inspectParentCompletion(fixture.root, PARENT_ID), /Git.*source.*changed|HEAD.*changed/iu);
     assert.equal(captures, 2);
+});
+
+test('one grouped F-task can advance restored parent SOURCE without allowing an unrelated commit', async context => {
+    const { root, bundle } = await parentFixture({ enabled: true });
+    registerParentCompletionContract(root, PARENT_ID);
+    // Isolate the archive reader. The restore event, parent and correction SOURCE, audit and Git chain are real.
+    context.mock.method(require('../../../../src/gates/parent-audit/parent-audit-full-suite-wip'),
+        'assertFullSuiteRepairParentWipPreserved', () => true);
+    appendMandatoryTaskEvent(bundle, PARENT_ID, 'FULL_SUITE_REPAIR_WIP_RESTORED', 'PASS', 'Restored fixture archive.', {});
+    await publishChild(root, PARENT_ID, 'first.ts', 'export const first = 2;\n');
+    const input = prepareParentAuditReview(root, PARENT_ID);
+    recordParentReviewerStarted(root, PARENT_ID, 'agent:restored-parent', parentRecordDigest(input), 'collaboration.spawn_agent');
+    fs.writeFileSync(input.output_path, JSON.stringify(outputFor(input, true)));
+    const followUp = completeParentAuditReview(root, PARENT_ID, 'agent:restored-parent').follow_up_task_id!;
+    const queue = path.join(root, 'TASK.md');
+    fs.writeFileSync(queue, fs.readFileSync(queue, 'utf8').split('\n').map(line => {
+        if (!line.startsWith('| ' + followUp + ' ')) return line;
+        const cells = line.split('|'); cells[2] = ' DONE '; return cells.join('|');
+    }).join('\n'));
+    await publishChild(root, followUp, 'first.ts', 'export const first = 3;\n');
+    const accepted = inspectParentCompletion(root, PARENT_ID)!;
+    assert.equal(accepted.ready, true, accepted.violations.join('\n'));
+    git(root, ['commit', '--allow-empty', '-m', 'unrelated source advance']);
+    assert.equal(inspectParentCompletion(root, PARENT_ID)!.ready, false);
 });
 
 test('one grouped F-task covers every finding and accepted SOURCE closes the parent without another audit', async () => {

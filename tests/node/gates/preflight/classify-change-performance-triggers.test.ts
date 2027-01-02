@@ -127,8 +127,8 @@ describe('gates/classify-change performance triggers', () => {
         assert.equal(cacheTuningResult.triggers.performance_cache_intent, true);
         assert.equal(redisCacheResult.triggers.performance, true);
         assert.equal(redisCacheResult.required_reviews.performance, true);
-        assert.equal(runtimeCacheResult.triggers.performance, true);
-        assert.equal(runtimeCacheResult.required_reviews.performance, true);
+        assert.equal(runtimeCacheResult.triggers.performance, false);
+        assert.equal(runtimeCacheResult.required_reviews.performance, false);
         assert.deepEqual(
             runtimeCacheResult.triggers.performance_cache_suppressed_files,
             []
@@ -212,6 +212,28 @@ describe('gates/classify-change performance triggers', () => {
             assert.equal(result.triggers.performance_intent, false, taskIntent);
             assert.equal(result.required_reviews.performance, false, taskIntent);
         }
+    });
+
+    it('asks for performance by size for request handling, not for data shapes', () => {
+        const classify = (normalizedFiles: string[], taskIntent = 'Compare label names') => classifyChange({
+            normalizedFiles, taskIntent, changedLinesTotal: 200, additionsTotal: 200, deletionsTotal: 0, renameCount: 0,
+            detectionSource: 'git_auto', classificationConfig: makeConfig(), reviewCapabilities: defaultCapabilities
+        });
+        for (const file of ['src/label_contract.ts', 'src/order_request.ts', 'src/OrderDto.java', 'src/OrderSchema.ts']) {
+            const result = classify([file]);
+            assert.equal(result.required_reviews.api, file.includes('Dto'), file);
+            assert.equal(result.triggers.performance_heuristic, false, file);
+            assert.equal(result.required_reviews.performance, false, file);
+        }
+        for (const files of [
+            ['src/controllers/orders.ts'], ['src/OrderHandler.java'], ['api/openapi.yaml', 'src/orders.ts'],
+            ['src/OrderDto.java', 'src/OrderController.java'], ['db/V2__orders.sql', 'src/OrderRequest.ts']
+        ]) {
+            const result = classify(files);
+            assert.equal(result.required_reviews.performance, false, files.join(', '));
+            if (result.triggers.performance_heuristic) assert.ok(result.triggers.review_suggestions?.some(hint => hint.lane === 'performance'));
+        }
+        assert.equal(classify(['src/label_contract.ts'], 'Reduce latency').required_reviews.performance, true);
     });
 
     it('keeps performance review triggers for benchmark and profiling surfaces', () => {

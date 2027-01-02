@@ -9,7 +9,7 @@ import { resolveNextStep } from './next-step-test-support';
 import { withNextStepMeasurement, type NextStepMeasurement } from '../../../../src/core/next-step-measurement';
 import { getRepoRoot } from '../../../../scripts/node-foundation/build';
 
-test('long-history navigator instrumentation preserves its route and output and counts actual work', { timeout: 120_000 }, () => {
+test('measuring next-step on a long history counts the work and changes neither its route nor its output', { timeout: 120_000 }, () => {
     const fixture = createNextStepLongHistoryFixture();
     assert.ok(fixture.timelineBytes > 1_500_000);
     const plain = resolveNextStep(fixture);

@@ -9,6 +9,7 @@ Canonical instructions entrypoint for orchestration: `{{CANONICAL_ENTRYPOINT}}`.
 Hard stop: first open `{{CANONICAL_ENTRYPOINT}}` and follow its routing links. Only then execute any task from `TASK.md`.
 Orchestrator mode starts when task execution is requested from this file (`TASK.md`).
 If needed, the agent can add new tasks from user requests and then execute them in orchestrator mode.
+When creating a task, add justified specialist reviews to Notes, for example `Required reviews: api (response schema), security (session expiry).` Omit the marker when none are needed.
 Task timeline log (per task): `garda-agent-orchestrator/runtime/task-events/<task-id>.jsonl`.
 
 ## Status Legend

@@ -18,7 +18,6 @@ import {
     runShellSmokePreflightCommand
 } from '../../../../src/cli/commands/gates';
 import {
-    createTempRepo,
     getOrchestratorRoot,
     initializeGitRepo,
     loadTaskEntryRulePack,
@@ -26,6 +25,7 @@ import {
     seedInitAnswers,
     seedTaskQueue
 } from '../../cli/commands/gates/preflight/gates-preflight-fixtures';
+import { createTempRepo, seedCompletedAgentInitialization } from '../../cli/commands/gate-test-repo-bootstrap';
 import { defaultCapabilities, makeConfig } from './classify-change-test-support';
 
 const ordinaryDocPaths = ['docs/**', 'doc/**', 'examples/**', 'custom-notes/**'];
@@ -68,12 +68,10 @@ describe('ordinary documentation file safety', () => {
         }
     });
 
-    it('excludes dependency requirements, executable MDX and project instructions from ordinary documents', () => {
+    it('excludes dependency requirements and project instructions from ordinary documents', () => {
         const config = makeConfig({ ordinary_doc_paths: ['**/*.txt', '**/*.mdx', '**/*.md'] });
         for (const file of ['requirements/base.txt', 'requirements.txt', 'requirements-dev.txt',
-            'packages/api/requirements/prod.txt', 'src/page.mdx', 'packages/web/src/page.mdx',
-            'pages/blog.mdx', 'components/Intro.mdx', 'examples/demo.mdx', 'pages/security.mdx',
-            'src/docs/guide.mdx',
+            'packages/api/requirements/prod.txt',
             'AGENTS.md', 'CLAUDE.md', 'docs/agent-rules/reviews.md']) {
             assert.equal(isSafeOrdinaryDocumentationPath(file, config), false, file);
         }
@@ -82,16 +80,16 @@ describe('ordinary documentation file safety', () => {
         }
     });
 
-    it('routes MDX outside documentation folders to code review even with an ordinary-doc override', () => {
+    it('recommends code review for MDX outside documentation folders without forcing it', () => {
         const mdxConfig = makeConfig({ ordinary_doc_paths: [
             'pages/**', 'components/**', 'examples/**', 'docs/**', 'doc/**', 'documentation/**'
         ] });
         for (const file of ['pages/blog.mdx', 'components/Intro.mdx', 'examples/demo.mdx', 'pages/security.mdx']) {
             const result = classifyChange({ normalizedFiles: [file], taskIntent: 'Change behavior', changedLinesTotal: 5,
                 classificationConfig: mdxConfig, reviewCapabilities: defaultCapabilities });
-            assert.equal(result.scope_category, 'code', file);
-            assert.equal(result.required_reviews.code, true, file);
-            assert.deepEqual(result.triggers.ordinary_doc_path_matched_files, [], file);
+            assert.equal(result.scope_category, 'docs-only', file);
+            assert.equal(result.required_reviews.code, false, file);
+            assert.ok(result.triggers.review_suggestions?.some(hint => hint.lane === 'code' && hint.file === file));
         }
         for (const file of ['docs/page.mdx', 'doc/page.mdx', 'documentation/page.mdx']) {
             const result = classifyChange({ normalizedFiles: [file], taskIntent: 'Change documentation', changedLinesTotal: 5,
@@ -152,6 +150,26 @@ describe('ordinary documentation file safety', () => {
         })), true);
     });
 
+    it('takes a txt file as documentation only by its folder, its document name or an exact configured path', () => {
+        for (const filePath of ['docs/guide.txt', 'packages/help/doc/guide.txt', 'documentation/en/guide.txt', 'README.txt',
+            'README.ru.txt', 'src/README.txt', 'CHANGELOG.txt', 'LICENSE.txt', 'LICENSE-MIT.txt', 'licence.txt', 'COPYING.txt',
+            'fonts/OFL.txt', 'NOTICE.txt', 'THIRD-PARTY-NOTICES.txt', 'ThirdPartyNotices.txt', 'RELEASE_NOTES.txt',
+            'release-notes-2.0.txt', 'Release Notes.txt', 'README en.txt', 'Third Party Notices.txt', 'notes.txt', 'CONTRIBUTING.txt', 'AUTHORS.txt']) {
+            assert.equal(isSafeOrdinaryDocumentationPath(filePath, config), true, filePath);
+            assert.equal(classifyFile(filePath).scope_category, 'docs-only', filePath);
+        }
+        for (const filePath of ['meson_options.txt', 'runtime.txt', 'robots.txt', 'security.txt', '.well-known/security.txt',
+            'src/prompts/system.txt', 'cpp/CMakeLists.txt', 'readmeparser.txt', 'keynotes.txt', 'custom-notes/worker.txt']) {
+            assert.equal(isDocumentationLikePath(filePath, ordinaryDocPaths), false, filePath);
+            assert.equal(isSafeOrdinaryDocumentationPath(filePath, config), false, filePath);
+            const result = classifyFile(filePath);
+            assert.equal(result.scope_category, 'code', filePath);
+            assert.equal(result.required_reviews.code, true, filePath);
+        }
+        assert.equal(isSafeOrdinaryDocumentationPath('assets/copy.txt', makeConfig({ ordinary_doc_paths: ['assets/copy.txt'] })), true);
+        assert.equal(isSafeOrdinaryDocumentationPath('assets/copy.txt', makeConfig({ ordinary_doc_paths: ['assets/*.txt'] })), false);
+    });
+
     it('requires an exact explicit path for an unfamiliar extensionless document', () => {
         for (const filePath of ['docs/worker', 'doc/worker', 'examples/worker', 'custom-notes/worker']) {
             assert.equal(isSafeOrdinaryDocumentationPath(filePath, config), false, filePath);
@@ -172,7 +190,7 @@ describe('ordinary documentation file safety', () => {
             ordinary_doc_paths: ['docs/**', 'garda-agent-orchestrator/**'],
             protected_control_plane_roots: ['garda-agent-orchestrator/']
         });
-        assert.equal(isSafeOrdinaryDocumentationPath('docs/security.md', protectedConfig), false);
+        assert.equal(isSafeOrdinaryDocumentationPath('docs/security.md', protectedConfig), true);
         assert.equal(isSecuritySensitiveDocumentationScopePath('docs/security.md', protectedConfig), true);
         assert.equal(isSecuritySensitiveDocumentationScopePath('docs/security.sh', protectedConfig), false);
         assert.equal(isSafeOrdinaryDocumentationPath('garda-agent-orchestrator/live/docs/agent-rules/00-core.md', protectedConfig), false);
@@ -191,7 +209,7 @@ describe('ordinary documentation file safety', () => {
     it('does not treat tests with sensitive, protected or non-documentation files as test-only', () => {
         for (const otherPath of [
             'src/main.ts', 'docs/settings.json', 'docs/worker.unknown',
-            'docs/security.md', 'garda-agent-orchestrator/live/docs/agent-rules/00-core.md'
+            'AGENTS.md', 'garda-agent-orchestrator/live/docs/agent-rules/00-core.md'
         ]) {
             const result = classifyChange({
                 normalizedFiles: ['tests/unit/example.test.ts', otherPath],
@@ -218,6 +236,7 @@ function prepareNativePreflight(profile: string, apiEnabled = defaultCapabilitie
     fs.writeFileSync(path.join(configRoot, 'review-capabilities.json'), JSON.stringify({ ...defaultCapabilities, api: apiEnabled }));
     seedTaskQueue(repoRoot, taskId, 'TODO', profile, 'fixture', 'Classify a single file');
     seedInitAnswers(repoRoot);
+    seedCompletedAgentInitialization(repoRoot);
     fs.writeFileSync(path.join(repoRoot, 'VERSION'), '0.0.0-test\n');
     fs.mkdirSync(path.join(repoRoot, '.agents', 'workflows'), { recursive: true });
     fs.writeFileSync(path.join(repoRoot, '.agents', 'workflows', 'start-task.md'), '# fixture router\n');
@@ -226,7 +245,7 @@ function prepareNativePreflight(profile: string, apiEnabled = defaultCapabilitie
     initializeGitRepo(repoRoot);
     assert.equal(runEnterTaskMode({ repoRoot, taskId, provider: 'Codex', taskSummary: 'Classify a single file' }).exitCode, 0);
     assert.equal(loadTaskEntryRulePack(repoRoot, taskId).exitCode, 0);
-    const handshake = runHandshakeDiagnosticsCommand({ repoRoot, taskId, provider: 'Codex', emitMetrics: false });
+    const handshake = runHandshakeDiagnosticsCommand({ canLaunchSubagents: 'yes', repoRoot, taskId, provider: 'Codex', emitMetrics: false });
     assert.equal(handshake.exitCode, 0, handshake.outputLines.join('\n'));
     const smoke = runShellSmokePreflightCommand({ repoRoot, taskId, emitMetrics: false });
     assert.equal(smoke.exitCode, 0, smoke.outputLines.join('\n'));
@@ -286,7 +305,9 @@ describe('native documentation safety decisions', () => {
                 for (const [filePath, category] of [
                     ['docs/worker.js', 'code'], ['README.js', 'code'],
                     ['custom-notes/worker.unknown', 'code'], ['docs/worker.test.ts', 'test-only'],
-                    ['docs/guide.md', 'docs-only'], ['examples/guide.rst', 'docs-only']
+                    ['docs/guide.md', 'docs-only'], ['examples/guide.rst', 'docs-only'],
+                    ['infra/README.md', 'docs-only'], ['docs/schema/index.md', 'docs-only'],
+                    ['src/auth/guide.mdx', 'docs-only'], ['security/auth/database/PaymentConfig.md', 'docs-only']
                 ]) {
                     const absolutePath = path.join(repoRoot, filePath);
                     fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
@@ -301,7 +322,7 @@ describe('native documentation safety decisions', () => {
                     assert.equal(payload.profile_selection.effective_profile, profile);
                     assert.deepEqual(payload.effective_review_snapshot.required_reviews, payload.required_reviews);
                     if (category === 'docs-only') {
-                        assert.equal(payload.required_reviews.code, false, filePath);
+                        assert.ok(!Object.values(payload.required_reviews).includes(true), filePath);
                         assert.equal(payload.required_reviews.test, false, filePath);
                     } else {
                         assert.deepEqual(payload.triggers.ordinary_doc_path_matched_files, [], filePath);

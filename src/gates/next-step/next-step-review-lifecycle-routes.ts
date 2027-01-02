@@ -184,33 +184,9 @@ export function buildReviewerOneShotLaunchHint(options: {
         `(launch_input_sha256=${options.launchInputArtifactSha256}) ` +
         'or CopyPasteReviewerLaunchPrompt from prepare-reviewer-launch. ' +
         'ReviewerLaunchArtifactPath is main-agent control metadata, not the clean-context reviewer prompt. ' +
-        'Then run record-reviewer-delegation-started immediately after provider launch.'
+        'Allow direct submission via stdin. Verify the receipt after REVIEW_SUBMITTED. Relay JSON only if submission is unavailable. ' +
+        'Then run record-reviewer-delegation-started as soon as the provider launch returns the reviewer id.'
     );
-}
-
-export function resolveContextPreparationLifecycleRoute(options: {
-    contextReady: boolean;
-    reviewType: string;
-    reviewerReadinessChain: string;
-    reviewContextChain: string;
-    preparationRoute: ReviewLifecycleRoute | null;
-    buildReviewContextCommand: ReviewLifecycleCommand;
-}): ReviewLifecycleRoute | null {
-    if (options.contextReady) {
-        return null;
-    }
-    if (options.preparationRoute) {
-        return options.preparationRoute;
-    }
-    return {
-        status: 'BLOCKED',
-        nextGate: 'build-review-context',
-        title: `Prepare '${options.reviewType}' review context.`,
-        reason:
-            `Required review '${options.reviewType}' review-context state is inconsistent for the current preflight. ` +
-            `${options.reviewerReadinessChain} ${options.reviewContextChain}`,
-        commands: [options.buildReviewContextCommand]
-    };
 }
 
 /**
@@ -275,6 +251,7 @@ export function resolveDelegatedReadinessLifecycleRoute(options: {
     contextReady: boolean;
     contextReviewerIdentity: string;
     recordedReviewerIdentity: string;
+    reviewerAttemptSummary?: string;
     launchArtifactState: DelegatedReviewLaunchArtifactState;
     identityBinding: DelegatedReviewerIdentityBinding;
     launchInputArtifactPath: string | null;
@@ -291,7 +268,7 @@ export function resolveDelegatedReadinessLifecycleRoute(options: {
     if (!options.contextReady) {
         return null;
     }
-    return resolveDelegatedReviewDecisionRoute({
+    const route = resolveDelegatedReviewDecisionRoute({
         ...options.decision,
         reviewerIdentity: options.recordedReviewerIdentity,
         contextReviewerIdentity: options.contextReviewerIdentity,
@@ -303,4 +280,8 @@ export function resolveDelegatedReadinessLifecycleRoute(options: {
             launchInputArtifactSha256: options.launchInputArtifactSha256
         })
     });
+    // Keep attempt metadata visible before the compact navigator truncates long instructions.
+    return route && options.reviewerAttemptSummary
+        ? { ...route, reason: `${options.reviewerAttemptSummary} ${route.reason}` }
+        : route;
 }

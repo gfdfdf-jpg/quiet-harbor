@@ -33,7 +33,7 @@ const commandEntry: WorkflowSettingManifestEntry<'string'> = {
     ui: {
         group: 'compile-gate',
         label: 'Compile-gate command',
-        description: 'Executable compile/build/type-check command used by compile-gate. Local UI edits use the same audited `garda workflow set` path as full-suite settings and require explicit confirmation. When the value is __COMPILE_GATE_COMMAND_UNCONFIGURED__, compile-gate fails closed and never falls back to 40-commands.md.',
+        description: 'Executable compile/build/type-check command used by compile-gate. Local UI edits use the same audited `garda workflow set` path as task-test settings and require explicit confirmation. When the value is __COMPILE_GATE_COMMAND_UNCONFIGURED__, compile-gate fails closed and never falls back to 40-commands.md.',
         control: 'text',
         options: [],
         placeholder: 'compile/build/type-check command'

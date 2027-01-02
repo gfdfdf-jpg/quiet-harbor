@@ -1,25 +1,30 @@
+import { collectTaskScopedArtifactInventory, isTaskRuntimeDeletionCandidate } from './cleanup-runtime-retention';
 import * as path from 'node:path';
-import { invalidateIndex as invalidateReviewsIndex } from '../../gate-runtime/reviews-index';
-import { pruneAggregateLogLocked, pruneAggregateTaskRecordsLocked } from '../../gate-runtime/task-events';
-import { resolveActiveTaskIds } from '../../core/active-task-state';
 import { assertCanonicalTaskId, taskIdsEqualCaseInsensitive } from '../../core/task-ids';
-import { pruneTimelineSummaryEntries } from '../../gate-runtime/timeline-summary';
-import { pruneMetricsFile } from '../../runtime/toxin-metrics';
 import { validateTargetRoot } from '../lifecycle-common';
 import { withLifecycleOperationLock } from '../lock/lifecycle-lock';
+import {
+    assertDiscoveryCompleteBeforeJournal,
+    findActiveTaskIdMatch,
+    readWipPurgeEligibility,
+    resolveCleanupActiveTaskIds
+} from './cleanup-active-tasks';
 import { applyForensicCompressionPolicy, applyStoragePolicy, loadStoragePolicy } from './cleanup-storage-policy';
-import { buildRuntimeRetentionPreview, loadRuntimeRetentionPolicy } from '../runtime-policy/runtime-retention-policy';
+import { loadRuntimeRetentionPolicy, readOpenFollowUpTaskIds } from '../runtime-policy/runtime-retention-policy';
 import {
     buildCategorySummary,
-    cleanupStaleTaskEventLocks,
     collectIsolationSandbox,
     collectRuntimeRetentionCandidates,
+    type RuntimeRetentionCandidateSelection,
     type RuntimeRetentionSelectionOptions,
+    type TaskRuntimeBatchPurgeSelectionOptions,
+    type TaskRuntimeBatchPurgeTaskSelection,
     collectTaskRuntimePurgeCandidates,
     collectTaskRuntimePurgeInventory,
     selectTaskRuntimeBatchPurgeTaskIds,
     collectStaleLifecycleLock,
     collectStaleTaskEventLockCandidates,
+    collectUpdateBackupCandidates,
     collectStandardCandidates,
     processCleanupCandidates
 } from './cleanup-removal';
@@ -30,10 +35,24 @@ import {
     type CleanupItem,
     type RetentionPolicy,
     type ReviewArtifactStoragePolicy,
+    type StoragePolicyResult,
     type TaskRuntimeBatchPurgeResult,
     type TaskRuntimePurgeResult
 } from './cleanup-types';
-import { listRuntimeCleanupSideEffectActionsForRemovedCategories } from './runtime-cleanup-ownership';
+import {
+    applyTaskPurgeSharedSideEffects,
+    buildTaskPurgeSharedIndexOperations,
+    cleanupGcTaskEventLocks,
+    pruneSingleTaskMetrics,
+    trimAggregateLog,
+    trimMetricsLog
+} from './cleanup-shared-state';
+import {
+    buildRuntimeRetentionSelectionOptions,
+    selectGcReviewTaskScopes,
+    selectPurgeableBatchTasks,
+    selectReleasedUnqueuedTasks
+} from './cleanup-task-selection';
 import { withLifecycleRuntimeMutationGeneration } from '../runtime-mutation-generation';
 
 import { buildDefaultRetentionPolicy } from './cleanup-defaults';
@@ -41,58 +60,12 @@ import { buildDefaultRetentionPolicy } from './cleanup-defaults';
 export { buildDefaultRetentionPolicy, RETENTION_POLICY_DEFAULTS } from './cleanup-defaults';
 export type { RetentionPolicyDefaultMetadata } from './cleanup-defaults';
 
-function applyTaskPurgeSharedSideEffects(
-    runtimeDir: string,
-    removed: CleanupItem[],
-    dryRun: boolean,
-    taskIdsForSharedPrune?: readonly string[]
-): Array<{ path: string; message: string }> {
-    const errors: Array<{ path: string; message: string }> = [];
-    const taskIdsToPrune = Array.from(new Set(
-        taskIdsForSharedPrune ?? removed.map((item) => item.taskId).filter((taskId): taskId is string => Boolean(taskId))
-    ));
-    if (dryRun || (removed.length === 0 && taskIdsToPrune.length === 0)) {
-        return errors;
-    }
-    const actions = listRuntimeCleanupSideEffectActionsForRemovedCategories(
-        new Set(removed.map((item) => item.category))
-    );
-    const effectiveActions = new Set(actions);
-    if (taskIdsForSharedPrune && taskIdsToPrune.length > 0) {
-        effectiveActions.add('prune-all-tasks-aggregate');
-        effectiveActions.add('prune-timeline-summary');
-    }
-    if (taskIdsToPrune.length === 0) {
-        effectiveActions.delete('prune-all-tasks-aggregate');
-    }
-    for (const action of effectiveActions) {
-        const targetPath = action === 'invalidate-reviews-index'
-            ? path.join(runtimeDir, 'reviews')
-            : path.join(runtimeDir, 'task-events');
-        try {
-            if (action === 'invalidate-reviews-index') {
-                invalidateReviewsIndex(targetPath);
-            } else if (action === 'prune-timeline-summary') {
-                pruneTimelineSummaryEntries(targetPath);
-            } else if (action === 'prune-all-tasks-aggregate') {
-                for (const taskId of taskIdsToPrune) {
-                    pruneAggregateTaskRecordsLocked(targetPath, taskId);
-                }
-            }
-        } catch (error: unknown) {
-            errors.push({
-                path: targetPath,
-                message: error instanceof Error ? error.message : String(error)
-            });
-        }
-    }
-    return errors;
-}
-
-function collectTaskIdsWithoutRemainingPurgeCandidates(runtimeDir: string, taskIds: readonly string[]): string[] {
+function collectTaskIdsWithoutRemainingPurgeCandidates(
+    runtimeDir: string, taskIds: readonly string[], canPurgeWip?: (taskId: string) => boolean
+): string[] {
     const taskIdsWithoutRemainingArtifacts: string[] = [];
     for (const taskId of Array.from(new Set(taskIds)).sort()) {
-        const remainingCandidates = collectTaskRuntimePurgeInventory(runtimeDir, new Set<string>(), new Set([taskId]));
+        const remainingCandidates = collectTaskRuntimePurgeInventory(runtimeDir, new Set<string>(), new Set([taskId]), canPurgeWip);
         if (remainingCandidates.length === 0) {
             taskIdsWithoutRemainingArtifacts.push(taskId);
         }
@@ -111,28 +84,20 @@ export interface CleanupOptions {
     runtimeRetentionSelection?: Omit<RuntimeRetentionSelectionOptions, 'maxEligibleTasks' | 'now'>;
 }
 
-function buildRuntimeRetentionSelectionOptions(
-    bundleRoot: string,
-    now: Date,
-    taskLimit: number | undefined,
-    overrides: Omit<RuntimeRetentionSelectionOptions, 'maxEligibleTasks' | 'now'> | undefined
-): RuntimeRetentionSelectionOptions {
-    const policy = loadRuntimeRetentionPolicy(bundleRoot);
-    if (overrides) {
-        return {
-            maxEligibleTasks: taskLimit,
-            eligibleOlderThanDays: overrides.eligibleOlderThanDays,
-            keepLatestTasks: overrides.keepLatestTasks,
-            now
-        };
+/** A preview changes nothing and stays outside the journal; a real run is one recorded runtime mutation. */
+function runPreviewOrJournaled<T>(
+    { targetRoot, bundleRoot, activeTaskIds }: Pick<CleanupOptions, 'targetRoot' | 'bundleRoot' | 'activeTaskIds'>,
+    preview: boolean,
+    operation: string,
+    mutationKind: string,
+    run: () => T
+): T {
+    validateTargetRoot(targetRoot, bundleRoot);
+    if (preview) {
+        return run();
     }
-
-    return {
-        maxEligibleTasks: taskLimit,
-        eligibleOlderThanDays: policy.dailyMaintenance.eligibleOlderThanDays,
-        keepLatestTasks: policy.dailyMaintenance.keepLatestTasks,
-        now
-    };
+    assertDiscoveryCompleteBeforeJournal(targetRoot, bundleRoot, activeTaskIds, operation);
+    return withLifecycleRuntimeMutationGeneration(bundleRoot, mutationKind, run);
 }
 
 function runCleanupUnjournaled(options: CleanupOptions): CleanupResult {
@@ -146,7 +111,9 @@ function runCleanupUnjournaled(options: CleanupOptions): CleanupResult {
 
     const runtimeDir = path.join(bundleRoot, 'runtime');
     const now = options.now ?? new Date();
-    const activeTaskIds = resolveActiveTaskIds(targetRoot, bundleRoot, options.activeTaskIds);
+    const { activeTaskIds, discoveryErrors } = resolveCleanupActiveTaskIds(
+        targetRoot, bundleRoot, options.activeTaskIds, !dryRun, 'runtime cleanup'
+    );
     const runtimeRetentionCandidates = collectRuntimeRetentionCandidates(
         targetRoot,
         bundleRoot,
@@ -157,36 +124,13 @@ function runCleanupUnjournaled(options: CleanupOptions): CleanupResult {
         ...collectStandardCandidates(runtimeDir, policy, now, activeTaskIds),
         ...runtimeRetentionCandidates.compactionCandidates
     ];
-    const runtimeRetentionPreview = buildRuntimeRetentionPreview(
-        targetRoot,
-        bundleRoot,
-        runtimeRetentionCandidates.previewCandidates.map((item) => ({ path: item.path, category: item.category }))
-    );
+    const runtimeRetentionPreview = runtimeRetentionCandidates.preview;
     const { removed, skipped, errors, totalFreedBytes } = processCleanupCandidates(candidates, dryRun, runtimeDir);
-    applyTaskPurgeSharedSideEffects(runtimeDir, removed, dryRun);
+    errors.unshift(...discoveryErrors);
+    errors.push(...applyTaskPurgeSharedSideEffects(runtimeDir, removed, dryRun));
 
-    let aggregateRetention: CleanupResult['aggregateRetention'];
-    if (!dryRun && policy.maxAggregateLines > 0) {
-        try {
-            aggregateRetention = pruneAggregateLogLocked(path.join(runtimeDir, 'task-events'), policy.maxAggregateLines, {}, activeTaskIds);
-        } catch {
-            // Best-effort cleanup.
-        }
-    }
-
-    let metricsRetention: CleanupResult['metricsRetention'];
-    if (!dryRun && policy.maxMetricsLines > 0) {
-        try {
-            const pruned = pruneMetricsFile(path.join(runtimeDir, 'metrics.jsonl'), policy.maxMetricsLines);
-            metricsRetention = {
-                pruned: pruned.pruned,
-                lines_before: pruned.linesBefore,
-                lines_after: pruned.linesAfter
-            };
-        } catch {
-            // Best-effort cleanup.
-        }
-    }
+    const aggregateRetention = dryRun ? undefined : trimAggregateLog(runtimeDir, policy.maxAggregateLines, activeTaskIds);
+    const metricsRetention = dryRun ? undefined : trimMetricsLog(runtimeDir, policy.maxMetricsLines);
 
     return {
         targetRoot,
@@ -204,18 +148,12 @@ function runCleanupUnjournaled(options: CleanupOptions): CleanupResult {
 }
 
 export function runCleanup(options: CleanupOptions): CleanupResult {
-    validateTargetRoot(options.targetRoot, options.bundleRoot);
-    return options.dryRun === true
-        ? runCleanupUnjournaled(options)
-        : withLifecycleRuntimeMutationGeneration(
-            options.bundleRoot,
-            'lifecycle-runtime-cleanup',
-            () => runCleanupUnjournaled(options)
-        );
+    return runPreviewOrJournaled(options, options.dryRun === true, 'runtime cleanup', 'lifecycle-runtime-cleanup',
+        () => runCleanupUnjournaled(options));
 }
 
 export function runCleanupWithLock(options: CleanupOptions): CleanupResult {
-    return withLifecycleOperationLock(options.targetRoot, 'cleanup', () => runCleanup(options));
+    return withLifecycleOperationLock(options.targetRoot, 'cleanup', () => runCleanup(options), { readOnly: options.dryRun === true });
 }
 
 export interface TaskRuntimePurgeOptions {
@@ -226,15 +164,6 @@ export interface TaskRuntimePurgeOptions {
     activeTaskIds?: string[];
 }
 
-function findActiveTaskIdMatch(activeTaskIds: ReadonlySet<string>, taskId: string): string | null {
-    for (const activeTaskId of activeTaskIds) {
-        if (taskIdsEqualCaseInsensitive(activeTaskId, taskId)) {
-            return activeTaskId;
-        }
-    }
-    return null;
-}
-
 function runTaskRuntimePurgeUnjournaled(options: TaskRuntimePurgeOptions): TaskRuntimePurgeResult {
     const { targetRoot, bundleRoot, confirm = false } = options;
     validateTargetRoot(targetRoot, bundleRoot);
@@ -242,33 +171,42 @@ function runTaskRuntimePurgeUnjournaled(options: TaskRuntimePurgeOptions): TaskR
     const taskId = assertCanonicalTaskId(options.taskId);
     const runtimeDir = path.join(bundleRoot, 'runtime');
     const dryRun = !confirm;
-    const activeTaskIds = resolveActiveTaskIds(targetRoot, bundleRoot, options.activeTaskIds, {
+    const { activeTaskIds, queueRows, discoveryErrors } = resolveCleanupActiveTaskIds(targetRoot, bundleRoot, options.activeTaskIds, !dryRun, 'task runtime purge', {
         includeAmbiguousRuntimeTasks: false
     });
     const activeTaskIdMatch = findActiveTaskIdMatch(activeTaskIds, taskId);
-    if (activeTaskIdMatch) {
+    const followUps = readOpenFollowUpTaskIds(taskId, activeTaskIds, queueRows);
+    if (activeTaskIdMatch || followUps.length) {
         return {
             targetRoot,
             taskId,
             dryRun,
             removed: [],
             skipped: [],
-            errors: [{
+            errors: [...discoveryErrors, {
                 path: runtimeDir,
-                message: `Task '${taskId}' is active as '${activeTaskIdMatch}'; task runtime purge is blocked.`
+                message: followUps.length
+                    ? `Task runtime purge is blocked for '${taskId}' by open follow-up${followUps.length === 1 ? '' : 's'} ${followUps.join(', ')}.`
+                    : `Task '${taskId}' is active as '${activeTaskIdMatch}'; task runtime purge is blocked.`
             }],
             totalFreedBytes: 0,
-            result: 'BLOCKED',
+            // An incomplete preview stays PARTIAL even when the selected task is already known to be active.
+            result: discoveryErrors.length > 0 ? 'PARTIAL' : 'BLOCKED',
             activeTaskProtected: true
         };
     }
 
-    const candidates = collectTaskRuntimePurgeCandidates(runtimeDir, taskId);
+    const canPurgeWip = discoveryErrors.length ? undefined : readWipPurgeEligibility(targetRoot, activeTaskIds);
+    const candidates = collectTaskRuntimePurgeCandidates(runtimeDir, taskId, canPurgeWip);
     const { removed, skipped, errors, totalFreedBytes } = processCleanupCandidates(candidates, dryRun, runtimeDir);
+    errors.unshift(...discoveryErrors);
     const taskIdsForSharedPrune = dryRun
         ? [taskId]
-        : collectTaskIdsWithoutRemainingPurgeCandidates(runtimeDir, [taskId]);
+        : collectTaskRuntimePurgeCandidates(runtimeDir, taskId, canPurgeWip).length === 0 ? [taskId] : [];
     errors.push(...applyTaskPurgeSharedSideEffects(runtimeDir, removed, dryRun, taskIdsForSharedPrune));
+    if (!dryRun && taskIdsForSharedPrune.length) {
+        errors.push(...pruneSingleTaskMetrics(bundleRoot, taskId));
+    }
 
     return {
         targetRoot,
@@ -284,18 +222,12 @@ function runTaskRuntimePurgeUnjournaled(options: TaskRuntimePurgeOptions): TaskR
 }
 
 export function runTaskRuntimePurge(options: TaskRuntimePurgeOptions): TaskRuntimePurgeResult {
-    validateTargetRoot(options.targetRoot, options.bundleRoot);
-    return options.confirm === true
-        ? withLifecycleRuntimeMutationGeneration(
-            options.bundleRoot,
-            'lifecycle-task-runtime-purge',
-            () => runTaskRuntimePurgeUnjournaled(options)
-        )
-        : runTaskRuntimePurgeUnjournaled(options);
+    return runPreviewOrJournaled(options, options.confirm !== true, 'task runtime purge', 'lifecycle-task-runtime-purge',
+        () => runTaskRuntimePurgeUnjournaled(options));
 }
 
 export function runTaskRuntimePurgeWithLock(options: TaskRuntimePurgeOptions): TaskRuntimePurgeResult {
-    return withLifecycleOperationLock(options.targetRoot, 'task-runtime-purge', () => runTaskRuntimePurge(options));
+    return withLifecycleOperationLock(options.targetRoot, 'task-runtime-purge', () => runTaskRuntimePurge(options), { readOnly: options.confirm !== true });
 }
 
 export interface TaskRuntimeBatchPurgeOptions {
@@ -309,18 +241,24 @@ export interface TaskRuntimeBatchPurgeOptions {
     now?: Date;
 }
 
-function buildTaskPurgeSharedIndexOperations(removed: readonly CleanupItem[], explicitTaskIds: readonly string[]): string[] {
-    const actions = listRuntimeCleanupSideEffectActionsForRemovedCategories(
-        new Set(removed.map((item) => item.category))
-    );
-    const effectiveActions = new Set(actions);
-    if (explicitTaskIds.length > 0) {
-        effectiveActions.add('prune-all-tasks-aggregate');
-        effectiveActions.add('prune-timeline-summary');
-    } else {
-        effectiveActions.delete('prune-all-tasks-aggregate');
+/** Only tasks that still own a disposable file count towards the age and keep-latest limits. */
+function selectBatchPurgeTasksByAgeAndCount(
+    runtimeDir: string,
+    bundleRoot: string,
+    { eligibleOlderThanDays, keepLatestTasks, now }: TaskRuntimeBatchPurgeSelectionOptions,
+    canPurgeWip?: (taskId: string) => boolean
+): TaskRuntimeBatchPurgeTaskSelection & { wipOnlyTaskIds: Set<string> } {
+    const inventory = collectTaskScopedArtifactInventory(runtimeDir, new Set<string>(), undefined, canPurgeWip);
+    const { gateReceiptSuffixes } = loadStoragePolicy(bundleRoot);
+    const purgeable = new Set(inventory.filter(item => isTaskRuntimeDeletionCandidate(item, gateReceiptSuffixes))
+        .map(item => item.taskId));
+    const allInventory = inventory.filter(item => purgeable.has(item.taskId));
+    const selection = selectTaskRuntimeBatchPurgeTaskIds(allInventory, { eligibleOlderThanDays, keepLatestTasks, now });
+    const wipOnlyTaskIds = new Set(selection.selectedTaskIds);
+    for (const item of allInventory) {
+        if (item.taskId && item.category !== 'wip') wipOnlyTaskIds.delete(item.taskId);
     }
-    return Array.from(effectiveActions).sort();
+    return { ...selection, wipOnlyTaskIds };
 }
 
 function runTaskRuntimeBatchPurgeUnjournaled(options: TaskRuntimeBatchPurgeOptions): TaskRuntimeBatchPurgeResult {
@@ -329,35 +267,45 @@ function runTaskRuntimeBatchPurgeUnjournaled(options: TaskRuntimeBatchPurgeOptio
 
     const runtimeDir = path.join(bundleRoot, 'runtime');
     const dryRun = !confirm;
-    const activeTaskIds = resolveActiveTaskIds(targetRoot, bundleRoot, options.activeTaskIds, {
-        includeAmbiguousRuntimeTasks: false,
-        includeStaleRuntimeActiveTasks: options.includeProblematicTasks !== true
-    });
-    const allInventory = collectTaskRuntimePurgeInventory(runtimeDir, new Set<string>());
-    const taskSelection = selectTaskRuntimeBatchPurgeTaskIds(allInventory, {
-        eligibleOlderThanDays: options.eligibleOlderThanDays,
-        keepLatestTasks: options.keepLatestTasks,
-        now: options.now
-    });
-    const activeTaskSkips: string[] = [];
-    const selectedTaskIds: string[] = [];
-    for (const taskId of taskSelection.selectedTaskIds) {
-        const activeTaskIdMatch = findActiveTaskIdMatch(activeTaskIds, taskId);
-        if (activeTaskIdMatch) {
-            activeTaskSkips.push(activeTaskIdMatch);
-            continue;
+    const { activeTaskIds, discoveryErrors, unqueuedStaleRuntimeTaskIds } = resolveCleanupActiveTaskIds(
+        targetRoot,
+        bundleRoot,
+        options.activeTaskIds,
+        !dryRun,
+        'task runtime batch purge',
+        {
+            includeAmbiguousRuntimeTasks: false,
+            includeStaleRuntimeActiveTasks: options.includeProblematicTasks !== true
         }
-        selectedTaskIds.push(taskId);
+    );
+    const releasedUnqueuedTaskIds = selectReleasedUnqueuedTasks(unqueuedStaleRuntimeTaskIds, options.activeTaskIds ?? []);
+    for (const taskId of releasedUnqueuedTaskIds) {
+        activeTaskIds.delete(taskId);
     }
+    const canPurgeWip = discoveryErrors.length ? undefined : readWipPurgeEligibility(targetRoot, activeTaskIds);
+    const taskSelection = selectBatchPurgeTasksByAgeAndCount(runtimeDir, bundleRoot, options, canPurgeWip);
+    const { selectedTaskIds, activeTaskSkips } = selectPurgeableBatchTasks(
+        targetRoot,
+        bundleRoot,
+        taskSelection.selectedTaskIds,
+        activeTaskIds,
+        releasedUnqueuedTaskIds,
+        taskSelection.wipOnlyTaskIds,
+        options.includeProblematicTasks === true
+    );
 
     const selectedTaskIdSet = new Set(selectedTaskIds);
+    const unqueuedTaskIds = selectedTaskIds.filter(taskId =>
+        releasedUnqueuedTaskIds.some(releasedTaskId => taskIdsEqualCaseInsensitive(releasedTaskId, taskId)));
     const candidates = selectedTaskIds.length > 0
-        ? collectTaskRuntimePurgeInventory(runtimeDir, new Set<string>(), selectedTaskIdSet)
+        ? collectTaskRuntimePurgeInventory(runtimeDir, new Set<string>(), selectedTaskIdSet, canPurgeWip)
+            .filter(item => item.category === 'wip' || !taskSelection.wipOnlyTaskIds.has(item.taskId!))
         : [];
     const { removed, skipped, errors, totalFreedBytes } = processCleanupCandidates(candidates, dryRun, runtimeDir);
+    errors.unshift(...discoveryErrors);
     const taskIdsForSharedPrune = dryRun
         ? selectedTaskIds
-        : collectTaskIdsWithoutRemainingPurgeCandidates(runtimeDir, selectedTaskIds);
+        : collectTaskIdsWithoutRemainingPurgeCandidates(runtimeDir, selectedTaskIds, canPurgeWip);
     const sharedIndexOperations = buildTaskPurgeSharedIndexOperations(dryRun ? skipped : removed, taskIdsForSharedPrune);
     errors.push(...applyTaskPurgeSharedSideEffects(runtimeDir, removed, dryRun, taskIdsForSharedPrune));
 
@@ -372,6 +320,7 @@ function runTaskRuntimeBatchPurgeUnjournaled(options: TaskRuntimeBatchPurgeOptio
         candidateTaskIds: taskSelection.candidateTaskIds,
         matchedTaskIds: taskSelection.selectedTaskIds,
         selectedTaskIds,
+        unqueuedTaskIds,
         activeTaskSkips: Array.from(new Set(activeTaskSkips)).sort(),
         protectedNewestTaskIds: taskSelection.protectedNewestTaskIds,
         selectedByAgeTaskIds: taskSelection.selectedByAgeTaskIds,
@@ -386,18 +335,12 @@ function runTaskRuntimeBatchPurgeUnjournaled(options: TaskRuntimeBatchPurgeOptio
 }
 
 export function runTaskRuntimeBatchPurge(options: TaskRuntimeBatchPurgeOptions): TaskRuntimeBatchPurgeResult {
-    validateTargetRoot(options.targetRoot, options.bundleRoot);
-    return options.confirm === true
-        ? withLifecycleRuntimeMutationGeneration(
-            options.bundleRoot,
-            'lifecycle-task-runtime-batch-purge',
-            () => runTaskRuntimeBatchPurgeUnjournaled(options)
-        )
-        : runTaskRuntimeBatchPurgeUnjournaled(options);
+    return runPreviewOrJournaled(options, options.confirm !== true, 'task runtime batch purge', 'lifecycle-task-runtime-batch-purge',
+        () => runTaskRuntimeBatchPurgeUnjournaled(options));
 }
 
 export function runTaskRuntimeBatchPurgeWithLock(options: TaskRuntimeBatchPurgeOptions): TaskRuntimeBatchPurgeResult {
-    return withLifecycleOperationLock(options.targetRoot, 'task-runtime-batch-purge', () => runTaskRuntimeBatchPurge(options));
+    return withLifecycleOperationLock(options.targetRoot, 'task-runtime-batch-purge', () => runTaskRuntimeBatchPurge(options), { readOnly: options.confirm !== true });
 }
 
 export interface GcOptions {
@@ -422,13 +365,69 @@ export function validateGcCategories(categories: string[]): void {
     }
 }
 
+function resolveGcCategoryFilter(categories: string[] | undefined): (category: string) => boolean {
+    if (!categories || categories.length === 0) {
+        return () => true;
+    }
+    validateGcCategories(categories);
+    const selected = new Set(categories);
+    return (category) => selected.has(category);
+}
+
+/** A caller may replace the policy, but never drop the receipt names the workspace configured. */
+function resolveGcStoragePolicy(bundleRoot: string, override: ReviewArtifactStoragePolicy | undefined): ReviewArtifactStoragePolicy {
+    const configured = loadStoragePolicy(bundleRoot);
+    return override ? {
+        ...override,
+        gateReceiptSuffixes: [...configured.gateReceiptSuffixes, ...override.gateReceiptSuffixes]
+    } : configured;
+}
+
+function collectFullGcCandidates(
+    runtimeDir: string,
+    policy: RetentionPolicy,
+    now: Date,
+    activeTaskIds: ReadonlySet<string>,
+    compactionCandidates: readonly CleanupItem[]
+): CleanupItem[] {
+    return [
+        ...collectStandardCandidates(runtimeDir, policy, now, activeTaskIds),
+        ...compactionCandidates,
+        ...collectIsolationSandbox(runtimeDir, policy.maxAgeDays, now),
+        ...collectStaleLifecycleLock(runtimeDir)
+    ];
+}
+
+function applyGcStoragePolicy(
+    bundleRoot: string,
+    runtimeDir: string,
+    storagePolicy: ReviewArtifactStoragePolicy,
+    activeTaskIds: ReadonlySet<string>,
+    retention: RuntimeRetentionCandidateSelection
+): StoragePolicyResult {
+    const { problemTasks } = loadRuntimeRetentionPolicy(bundleRoot);
+    const { protectedTaskIds, forensicCompressionTaskIds } = selectGcReviewTaskScopes(
+        retention, activeTaskIds, problemTasks.preserveDetailedEvidence
+    );
+    const reviewsDir = path.join(runtimeDir, 'reviews');
+    const result = applyStoragePolicy(
+        reviewsDir, storagePolicy, protectedTaskIds, runtimeDir, retention.boundedTaskIds ?? undefined
+    );
+    const forensicResult = applyForensicCompressionPolicy(
+        reviewsDir, forensicCompressionTaskIds, runtimeDir, storagePolicy.gateReceiptSuffixes
+    );
+    const forensicCompressed = new Set(forensicResult.compressed);
+    result.preserved = result.preserved.filter((entry) => !forensicCompressed.has(entry));
+    result.compressed.push(...forensicResult.compressed);
+    result.preserved.push(...forensicResult.preserved);
+    return result;
+}
+
 function runGcUnjournaled(options: GcOptions): GcResult {
     const { targetRoot, bundleRoot, confirm = false, runtimeRetentionOnly = false } = options;
     validateTargetRoot(targetRoot, bundleRoot);
 
-    if (options.categories && options.categories.length > 0) {
-        validateGcCategories(options.categories);
-    }
+    const includesCategory = resolveGcCategoryFilter(options.categories);
 
     const policy: RetentionPolicy = {
         ...buildDefaultRetentionPolicy(),
@@ -436,147 +435,52 @@ function runGcUnjournaled(options: GcOptions): GcResult {
     };
 
     const dryRun = !confirm;
-    const filterCategories = options.categories && options.categories.length > 0
-        ? new Set(options.categories)
-        : null;
-
     const runtimeDir = path.join(bundleRoot, 'runtime');
+    const storagePolicy = resolveGcStoragePolicy(bundleRoot, options.storagePolicy);
     const now = options.now ?? new Date();
-    const activeTaskIds = resolveActiveTaskIds(targetRoot, bundleRoot, options.activeTaskIds);
+    const { activeTaskIds, discoveryErrors } = resolveCleanupActiveTaskIds(
+        targetRoot, bundleRoot, options.activeTaskIds, !dryRun, 'runtime gc'
+    );
     const runtimeRetentionCandidates = collectRuntimeRetentionCandidates(
         targetRoot,
         bundleRoot,
         activeTaskIds,
-        buildRuntimeRetentionSelectionOptions(bundleRoot, now, options.runtimeRetentionTaskLimit, options.runtimeRetentionSelection)
+        buildRuntimeRetentionSelectionOptions(bundleRoot, now, options.runtimeRetentionTaskLimit, options.runtimeRetentionSelection),
+        storagePolicy.gateReceiptSuffixes
     );
-    const standardCandidates = runtimeRetentionOnly
-        ? [...runtimeRetentionCandidates.compactionCandidates]
-        : [
-            ...collectStandardCandidates(runtimeDir, policy, now, activeTaskIds),
-            ...runtimeRetentionCandidates.compactionCandidates
-        ];
-    const isolationItems = runtimeRetentionOnly ? [] : collectIsolationSandbox(runtimeDir, policy.maxAgeDays, now);
-    const staleLockItems = runtimeRetentionOnly ? [] : collectStaleLifecycleLock(runtimeDir);
-    const shouldCleanTaskEventLocks = !runtimeRetentionOnly && (!filterCategories || filterCategories.has('task-events'));
-    const taskEventLockCandidates = shouldCleanTaskEventLocks
+    const { compactionCandidates } = runtimeRetentionCandidates;
+    const candidates = runtimeRetentionOnly
+        ? [...collectUpdateBackupCandidates(runtimeDir, policy, now), ...compactionCandidates]
+        : collectFullGcCandidates(runtimeDir, policy, now, activeTaskIds, compactionCandidates);
+    const taskEventLockCandidates = !runtimeRetentionOnly && includesCategory('task-events')
         ? collectStaleTaskEventLockCandidates(bundleRoot)
-        : [];
-
-    let allCandidates = [...standardCandidates, ...isolationItems, ...staleLockItems];
-    if (filterCategories) {
-        allCandidates = allCandidates.filter((item) => filterCategories.has(item.category));
-    }
-    const runtimeRetentionPreview = buildRuntimeRetentionPreview(
-        targetRoot,
-        bundleRoot,
-        runtimeRetentionCandidates.previewCandidates.map((item) => ({ path: item.path, category: item.category }))
-    );
+        : null;
 
     const {
         removed,
         skipped,
         errors,
         totalFreedBytes: standardFreedBytes
-    } = processCleanupCandidates(allCandidates, dryRun, runtimeDir);
-    let totalFreedBytes = standardFreedBytes;
-    applyTaskPurgeSharedSideEffects(runtimeDir, removed, dryRun);
-
-    let staleLocksCleaned = 0;
-    if (shouldCleanTaskEventLocks) {
-        try {
-            const lockResult = cleanupStaleTaskEventLocks(bundleRoot, { dryRun });
-            const taskEventLockItems = new Map(taskEventLockCandidates.map((item) => [path.basename(item.path), item]));
-            const effectiveTaskEventLocks = (dryRun ? lockResult.removable_stale_locks : lockResult.removed_locks)
-                .map((lockName) => taskEventLockItems.get(lockName))
-                .filter((item): item is NonNullable<typeof item> => item != null);
-
-            staleLocksCleaned = dryRun ? lockResult.removable_stale_locks.length : lockResult.removed_locks.length;
-            totalFreedBytes += effectiveTaskEventLocks.reduce((sum, item) => sum + item.sizeBytes, 0);
-            if (dryRun) {
-                skipped.push(...effectiveTaskEventLocks);
-            } else {
-                removed.push(...effectiveTaskEventLocks);
-            }
-        } catch {
-            // Best-effort cleanup.
-        }
-    }
+    } = processCleanupCandidates(candidates.filter((item) => includesCategory(item.category)), dryRun, runtimeDir);
+    errors.unshift(...discoveryErrors);
+    errors.push(...applyTaskPurgeSharedSideEffects(runtimeDir, removed, dryRun));
 
     const actionItems = dryRun ? skipped : removed;
-    const isolationSandboxCleaned = actionItems.some((item) => item.category === 'isolation-sandbox');
+    const taskEventLocks = taskEventLockCandidates
+        ? cleanupGcTaskEventLocks(bundleRoot, taskEventLockCandidates, dryRun)
+        : { items: [], cleanedCount: 0 };
+    actionItems.push(...taskEventLocks.items);
 
-    const shouldApplyStoragePolicy = !filterCategories || filterCategories.has('reviews');
-    let storagePolicyResult: GcResult['storagePolicyResult'];
-    if (shouldApplyStoragePolicy && confirm) {
-        const storagePolicy = options.storagePolicy ?? loadStoragePolicy(bundleRoot);
-        const retentionPolicyConfig = loadRuntimeRetentionPolicy(bundleRoot);
-        const protectedReviewTaskIds = new Set(activeTaskIds);
-        const forensicCompressionTaskIds = new Set<string>();
-        for (const task of runtimeRetentionPreview.tasks) {
-            const selectedByBoundedMaintenance = runtimeRetentionCandidates.selectedTaskIds.has(task.task_id);
-            const compactableHealthyDone = task.health_state === 'healthy_done'
-                && task.retention_tier === 'compact_ledger_candidate'
-                && task.ledger_status === 'VERIFIED'
-                && task.eligible_now;
-            const compressableForensic = task.retention_tier === 'compressed_forensic_candidate'
-                && task.eligible_now;
-            if (
-                compressableForensic
-                && selectedByBoundedMaintenance
-                && !retentionPolicyConfig.problemTasks.preserveDetailedEvidence
-            ) {
-                forensicCompressionTaskIds.add(task.task_id);
-            }
-            if (!(compactableHealthyDone && selectedByBoundedMaintenance)) {
-                protectedReviewTaskIds.add(task.task_id);
-            }
-        }
-        storagePolicyResult = applyStoragePolicy(
-            path.join(runtimeDir, 'reviews'),
-            storagePolicy,
-            protectedReviewTaskIds,
-            runtimeDir,
-            runtimeRetentionCandidates.boundedTaskIds ?? undefined
-        );
-        const forensicCompressionResult = applyForensicCompressionPolicy(
-            path.join(runtimeDir, 'reviews'),
-            forensicCompressionTaskIds,
-            runtimeDir
-        );
-        const forensicCompressed = new Set(forensicCompressionResult.compressed);
-        storagePolicyResult.preserved = storagePolicyResult.preserved.filter((entry) => !forensicCompressed.has(entry));
-        storagePolicyResult.compressed.push(...forensicCompressionResult.compressed);
-        storagePolicyResult.preserved.push(...forensicCompressionResult.preserved);
-    }
-
-    const shouldPruneAggregate = !runtimeRetentionOnly && (!filterCategories || filterCategories.has('task-events'));
-    let aggregateRetention: GcResult['aggregateRetention'];
-    if (shouldPruneAggregate && policy.maxAggregateLines > 0) {
-        try {
-            if (confirm) {
-                aggregateRetention = pruneAggregateLogLocked(path.join(runtimeDir, 'task-events'), policy.maxAggregateLines, {}, activeTaskIds);
-            }
-        } catch {
-            // Best-effort cleanup.
-        }
-    }
-
-    const shouldPruneMetrics = !runtimeRetentionOnly && (!filterCategories || filterCategories.has('metrics'));
-    let metricsRetention: GcResult['metricsRetention'];
-    if (shouldPruneMetrics && policy.maxMetricsLines > 0) {
-        try {
-            if (confirm) {
-                const pruned = pruneMetricsFile(path.join(runtimeDir, 'metrics.jsonl'), policy.maxMetricsLines);
-                metricsRetention = {
-                    pruned: pruned.pruned,
-                    lines_before: pruned.linesBefore,
-                    lines_after: pruned.linesAfter
-                };
-            }
-        } catch {
-            // Best-effort cleanup.
-        }
-    }
+    const storagePolicyResult = confirm && includesCategory('reviews')
+        ? applyGcStoragePolicy(bundleRoot, runtimeDir, storagePolicy, activeTaskIds, runtimeRetentionCandidates)
+        : undefined;
+    const trimLogs = confirm && !runtimeRetentionOnly;
+    const aggregateRetention = trimLogs && includesCategory('task-events')
+        ? trimAggregateLog(runtimeDir, policy.maxAggregateLines, activeTaskIds)
+        : undefined;
+    const metricsRetention = trimLogs && includesCategory('metrics')
+        ? trimMetricsLog(runtimeDir, policy.maxMetricsLines)
+        : undefined;
 
     return {
         targetRoot,
@@ -585,29 +489,23 @@ function runGcUnjournaled(options: GcOptions): GcResult {
         removed,
         skipped,
         errors,
-        totalFreedBytes,
+        totalFreedBytes: taskEventLocks.items.reduce((sum, item) => sum + item.sizeBytes, standardFreedBytes),
         result: errors.length > 0 ? 'PARTIAL' : 'SUCCESS',
-        staleLocksCleaned,
-        isolationSandboxCleaned,
+        staleLocksCleaned: taskEventLocks.cleanedCount,
+        isolationSandboxCleaned: actionItems.some((item) => item.category === 'isolation-sandbox'),
         categories: buildCategorySummary(actionItems),
         storagePolicyResult,
         aggregateRetention,
         metricsRetention,
-        runtimeRetentionPreview
+        runtimeRetentionPreview: runtimeRetentionCandidates.preview
     };
 }
 
 export function runGc(options: GcOptions): GcResult {
-    validateTargetRoot(options.targetRoot, options.bundleRoot);
-    return options.confirm === true
-        ? withLifecycleRuntimeMutationGeneration(
-            options.bundleRoot,
-            'lifecycle-runtime-gc',
-            () => runGcUnjournaled(options)
-        )
-        : runGcUnjournaled(options);
+    return runPreviewOrJournaled(options, options.confirm !== true, 'runtime gc', 'lifecycle-runtime-gc',
+        () => runGcUnjournaled(options));
 }
 
 export function runGcWithLock(options: GcOptions): GcResult {
-    return withLifecycleOperationLock(options.targetRoot, 'gc', () => runGc(options));
+    return withLifecycleOperationLock(options.targetRoot, 'gc', () => runGc(options), { readOnly: options.confirm !== true });
 }

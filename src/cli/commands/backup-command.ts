@@ -90,76 +90,20 @@ export async function handleBackup(commandArgv: string[], packageJson: PackageJs
         printHelp(packageJson);
         throw new Error(`Unsupported backup subcommand: ${subcommand}`);
     }
+    handleBackupCreate(commandArgv.slice(1), packageJson);
+}
 
-    const definitions = {
-        '--target-root': { key: 'targetRoot', type: 'string' },
-        '--init-answers-path': { key: 'initAnswersPath', type: 'string' },
-        '--dry-run': { key: 'dryRun', type: 'boolean' },
-        '--confirm': { key: 'confirm', type: 'boolean' },
-        '--json': { key: 'json', type: 'boolean' }
-    };
-    const { options: rawOptions } = parseOptions(commandArgv.slice(1), definitions);
-    const options = rawOptions as ParsedOptionsRecord;
-
-    if (options.version) {
-        console.log(packageJson.version);
-        return;
-    }
-
-    const targetRoot = normalizePathValue(options.targetRoot || '.');
-    ensureDirectoryExists(targetRoot, 'Target root');
-    const bundlePath = ensureBundleExists(targetRoot, 'backup create');
-    const initAnswersPath = typeof options.initAnswersPath === 'string'
-        ? options.initAnswersPath
-        : getDefaultInitAnswersPath(targetRoot, bundlePath);
-    const retentionConfig = readManualBackupRetentionConfig(bundlePath);
-
-    if (options.dryRun === true) {
-        const result = {
-            targetRoot,
-            backupMode: 'manual',
-            dryRun: true,
-            status: 'SKIPPED_DRY_RUN',
-            snapshotPath: 'not-created-in-dry-run',
-            initAnswersPath,
-            retentionApplied: false,
-            retentionKeepLatest: retentionConfig.keep_latest,
-            retentionResult: 'SKIPPED_DRY_RUN'
-        };
-        if (options.json === true) {
-            console.log(JSON.stringify(result, null, 2));
-        } else {
-            formatKeyValueOutput(result, [
-                'targetRoot',
-                'backupMode',
-                'dryRun',
-                'status',
-                'snapshotPath',
-                'initAnswersPath',
-                'retentionApplied',
-                'retentionKeepLatest',
-                'retentionResult'
-            ]);
-        }
-        return;
-    }
-
-    if (options.confirm !== true) {
-        throw new Error('backup create mutates the workspace and requires --confirm. Use --dry-run for a read-only preview.');
-    }
-
+function createManualBackup(
+    targetRoot: string, bundleRoot: string, initAnswersPath: string, keepLatest: number
+): Record<string, unknown> {
     const { backup, retention } = withLifecycleOperationLock(targetRoot, 'backup', () => {
         const created = createBackupSnapshot({
             targetRoot,
-            bundleRoot: bundlePath,
+            bundleRoot,
             reason: 'manual',
             initAnswersPath
         });
-        const retentionResult = pruneBackups({
-            targetRoot,
-            bundleRoot: bundlePath,
-            keepLatest: retentionConfig.keep_latest
-        });
+        const retentionResult = pruneBackups({ targetRoot, bundleRoot, keepLatest });
         return {
             backup: created,
             retention: retentionResult
@@ -169,7 +113,7 @@ export async function handleBackup(commandArgv: string[], packageJson: PackageJs
     const status = retention.result !== 'SUCCESS'
         ? 'CREATED_WITH_RETENTION_WARNING'
         : backup.health === 'AVAILABLE' ? 'SUCCESS' : 'CREATED_WITH_HEALTH_WARNING';
-    const result = {
+    return {
         targetRoot,
         backupMode: 'manual',
         dryRun: false,
@@ -184,33 +128,56 @@ export async function handleBackup(commandArgv: string[], packageJson: PackageJs
         healthMessage: backup.healthMessage,
         ...retentionSummary
     };
+}
 
-    if (options.json === true) {
-        console.log(JSON.stringify(result, null, 2));
+function printBackupCreateResult(result: Record<string, unknown>, json: boolean): void {
+    if (json) console.log(JSON.stringify(result, null, 2));
+    else formatKeyValueOutput(result, Object.keys(result));
+}
+
+function handleBackupCreate(argv: string[], packageJson: PackageJsonLike): void {
+    const definitions = {
+        '--target-root': { key: 'targetRoot', type: 'string' },
+        '--init-answers-path': { key: 'initAnswersPath', type: 'string' },
+        '--dry-run': { key: 'dryRun', type: 'boolean' },
+        '--confirm': { key: 'confirm', type: 'boolean' },
+        '--json': { key: 'json', type: 'boolean' }
+    };
+    const { options: rawOptions } = parseOptions(argv, definitions);
+    const options = rawOptions as ParsedOptionsRecord;
+
+    if (options.version) {
+        console.log(packageJson.version);
         return;
     }
-    formatKeyValueOutput(result, [
-        'targetRoot',
-        'backupMode',
-        'dryRun',
-        'status',
-        'backupId',
-        'createdAt',
-        'snapshotPath',
-        'rollbackRecordsPath',
-        'rollbackRecordCount',
-        'sizeBytes',
-        'health',
-        'healthMessage',
-        'retentionApplied',
-        'retentionKeepLatest',
-        'retentionResult',
-        'retentionCandidateCount',
-        'retentionRemovedCount',
-        'retentionSkippedCount',
-        'retentionErrorCount',
-        'retentionTotalFreedBytes'
-    ]);
+
+    const targetRoot = normalizePathValue(options.targetRoot || '.');
+    ensureDirectoryExists(targetRoot, 'Target root');
+    const bundlePath = ensureBundleExists(targetRoot, 'backup create');
+    const initAnswersPath = typeof options.initAnswersPath === 'string'
+        ? options.initAnswersPath
+        : getDefaultInitAnswersPath(targetRoot, bundlePath);
+    const keepLatest = readManualBackupRetentionConfig(bundlePath).keep_latest;
+
+    if (options.dryRun === true) {
+        printBackupCreateResult({
+            targetRoot,
+            backupMode: 'manual',
+            dryRun: true,
+            status: 'SKIPPED_DRY_RUN',
+            snapshotPath: 'not-created-in-dry-run',
+            initAnswersPath,
+            retentionApplied: false,
+            retentionKeepLatest: keepLatest,
+            retentionResult: 'SKIPPED_DRY_RUN'
+        }, options.json === true);
+        return;
+    }
+
+    if (options.confirm !== true) {
+        throw new Error('backup create mutates the workspace and requires --confirm. Use --dry-run for a read-only preview.');
+    }
+    printBackupCreateResult(createManualBackup(targetRoot, bundlePath, initAnswersPath, keepLatest), options.json === true);
 }
 
 function printBackupDeletionPreview(preview: BackupDeletionPreview): void {

@@ -8,12 +8,14 @@ import * as path from 'node:path';
 
 import {
     buildDomainScopeFingerprints,
-    getReviewLaneScopeSha256
+    getReviewLaneScopeSha256,
+    reviewContextLaneScopeMatchesCurrentPreflight
 } from '../../../../src/gates/scope/domain-scope-fingerprints';
 import {
     computeReviewRelevantScopeFingerprint,
     computeReviewReuseCodeScopeFingerprint
 } from '../../../../src/gates/review-reuse';
+import { reviewReceiptMatchesCurrentReviewDomain } from '../../../../src/gates/task-audit/task-audit-summary-review-trust';
 import { getClassificationConfig } from '../../../../src/gates/preflight/classify-change';
 
 type GitHelpersModule = typeof import('../../../../src/core/git-helpers');
@@ -27,6 +29,34 @@ function runGit(repoRoot: string, args: string[]): void {
 }
 
 describe('gates/domain-scope-fingerprints', () => {
+    it('preserves a mixed review only when the changed guide was outside its coverage', () => {
+        const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-guide-domains-'));
+        try {
+            const changedFiles = ['app.ts', 'guide.md'];
+            for (const file of changedFiles) fs.writeFileSync(path.join(repoRoot, file), 'before\n');
+            const read = () => buildDomainScopeFingerprints({ repoRoot, detectionSource: 'explicit_changed_files',
+                includeUntracked: true, changedFiles });
+            const tree = { domain_scope_fingerprints: read() };
+            fs.writeFileSync(path.join(repoRoot, 'guide.md'), 'after\n');
+            const preflight = { metrics: { domain_scope_fingerprints: read() } };
+            const current = (lane: string, files: string[]) => reviewContextLaneScopeMatchesCurrentPreflight(lane,
+                { tree_state: tree, coverage_scope: { changed_files: files } }, preflight);
+            assert.equal(current('api', changedFiles), false);
+            assert.equal(current('api', ['app.ts']), true);
+            assert.equal(current('code', ['app.ts']), true);
+            const delta = { tree_state: tree, coverage_scope: { changed_files: ['app.ts'] },
+                review_execution: { mode: 'DELTA', full_review_scope: changedFiles } };
+            assert.equal(reviewContextLaneScopeMatchesCurrentPreflight('api', delta, preflight), false);
+            const audit = (lane: string) => reviewReceiptMatchesCurrentReviewDomain({ ...tree, review_type: lane },
+                { ...preflight, detection_source: 'explicit_changed_files', include_untracked: true, changed_files: changedFiles,
+                    task_required_review_declaration: { applied_reviews: ['api'] } }, repoRoot);
+            assert.equal(audit('api'), false);
+            assert.equal(audit('code'), true);
+            fs.writeFileSync(path.join(repoRoot, 'guide.md'), 'before\n');
+            assert.equal(audit('api'), true);
+        } finally { fs.rmSync(repoRoot, { recursive: true, force: true }); }
+    });
+
     it('uses declared roles consistently in domain and legacy fingerprints for arbitrary paths', () => {
         const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-role-domains-'));
         try {

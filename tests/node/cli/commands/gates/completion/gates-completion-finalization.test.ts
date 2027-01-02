@@ -35,7 +35,7 @@ import {
     writeReceiptBackedReviewArtifact
 } from './gates-completion-fixtures';
 
-describe('cli/commands/gates', () => {
+describe('completion gate finalization', () => {
     test('completion-gate keeps canonical completion pass when aggregate append warns after TASK.md is already DONE', async () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-903-completion-pass-warning-committed';

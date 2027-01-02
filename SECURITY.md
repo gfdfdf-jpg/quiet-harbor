@@ -7,7 +7,24 @@
 | latest  | ✅        |
 
 Only the latest published release receives security fixes.
-Older versions are not patched; please upgrade to the latest release.
+Please upgrade older installations to the latest stable release.
+
+The 2.0 release candidate does not change this policy. The proposed transition
+would limit 1.x maintenance to security and critical correctness or data-loss
+fixes for six calendar months after the first stable 2.0 release. This proposal
+is pending approval. No end date has been set. The repository documents the
+proposal in `docs/release-2.0-acceptance.md` under “Finite 1.x Maintenance Policy”.
+
+## Repository Security Checks
+
+Security, Secret Scanning and SBOM workflows accept only explicitly authorized
+`workflow_dispatch` runs. The owner supplies the exact repository and full run
+commit SHA, types `I authorize this selected run`, and selects the checks to run.
+Pushes, pull requests, tags and schedules start no repository scans. Local scans
+and optional pre-commit integration must also be invoked or configured explicitly.
+Executed checks produce security evidence; their presence in the repository does
+not prove that a commit was scanned. See `docs/manual-ci.md` in the [source repository](https://github.com/Garda-Studio/garda-agent-orchestrator) for manual CI selection
+and [branch protection](docs/branch-protection.md) for authorization and enforcement.
 
 ## Reporting a Vulnerability
 

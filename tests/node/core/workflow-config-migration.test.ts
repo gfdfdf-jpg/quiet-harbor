@@ -148,7 +148,9 @@ test('lifecycle migration preserves recipe admission and file roles while invali
         handleSet({ targetRoot: f.root, projectValidationContract: declarationPath,
             operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString(), json: true });
         const authority = readProjectValidationAuthority(f.root)!;
-        const preflight = { project_validation: freezeProjectValidationAdmission(f.root).binding };
+        const admission = freezeProjectValidationAdmission(f.root);
+        assert.deepEqual(admission.case_input_paths, new Set(['main.widget', 'probe.case', 'driver.cjs']));
+        const preflight = { project_validation: admission.binding };
         const baseline = captureWorkflowConfigMigration(f.root);
         addManagedRule(f);
         recordWorkflowConfigMigration(f.root, baseline);

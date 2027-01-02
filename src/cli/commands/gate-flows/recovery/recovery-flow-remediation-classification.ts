@@ -1,35 +1,32 @@
-import { DEFAULT_REVIEW_TRIGGER_POLICY } from '../../../../policy/review-trigger-policy';
 import {
     resolveReviewDependencyDownstreamReachability,
     reviewDependenciesInvalidateDownstream,
     type CompiledReviewDependencyGraph
 } from '../../../../core/review-dependency-graph';
+import { isPlainRecord } from '../../../../core/records';
 import { normalizeChangedFiles } from './recovery-flow-shared';
 import {
     getReviewRemediationSemanticSignals,
-    groupReviewRemediationFiles
+    groupReviewRemediationFiles,
+    type ReviewRemediationSemanticSignals
 } from './recovery-flow-remediation-semantics';
+import { assessTestRefactorInvalidation, pathsReferToSameRelativeFile } from './recovery-flow-remediation-test-refactor';
 import { resolveReviewEvidenceOnlyRestartScope } from '../../../../gates/review-remediation/review-evidence-only-restart-scope';
 import type {
     ReviewRemediationFixClassification,
-    ReviewRemediationImpactAnalysis,
     ReviewRemediationScopeBoundary,
     ReviewRemediationScopeCategory
 } from './recovery-flow-types';
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-
-function pathsReferToSameRelativeFile(left: string, right: string): boolean {
-    return left === right || left.endsWith(`/${right}`) || right.endsWith(`/${left}`);
-}
+/** Which required reviews a classified fix repeats and which it lets stand. */
+type ReviewReuseDecision = Pick<ReviewRemediationFixClassification, 'non_test_review_reuse_candidate'
+    | 'test_review_reuse_candidate' | 'blocked_before_reuse' | 'invalidated_review_types' | 'preserved_review_types'>;
 
 function getPreflightReuseBlockReason(
     preflightPayload?: unknown,
     remediationChangedFiles: readonly string[] = []
 ): string | null {
-    if (!isRecord(preflightPayload) || !isRecord(preflightPayload.triggers)) {
+    if (!isPlainRecord(preflightPayload) || !isPlainRecord(preflightPayload.triggers)) {
         return null;
     }
     const changedProtectedFiles = Array.isArray(preflightPayload.triggers.changed_protected_files)
@@ -53,70 +50,6 @@ function getPreflightReuseBlockReason(
             : 'refreshed preflight includes protected-control-plane changes';
     }
     return null;
-}
-
-function normalizePositiveInteger(value: unknown, fallback: number): number {
-    return typeof value === 'number' && Number.isInteger(value) && value >= 1
-        ? value
-        : fallback;
-}
-
-function getPreflightChangedFileStats(
-    preflightPayload?: unknown,
-    changedFileStatsOverride?: unknown
-): Record<string, { changed_lines: number }> {
-    const stats: Record<string, { changed_lines: number }> = {};
-    for (const statsSource of [
-        isRecord(preflightPayload) && isRecord(preflightPayload.metrics)
-            ? preflightPayload.metrics.changed_file_stats
-            : undefined,
-        changedFileStatsOverride
-    ]) {
-        if (!isRecord(statsSource)) {
-            continue;
-        }
-        for (const [rawPath, rawStats] of Object.entries(statsSource)) {
-            if (!isRecord(rawStats)) {
-                continue;
-            }
-            const [normalizedPath] = normalizeChangedFiles([rawPath]);
-            if (!normalizedPath) {
-                continue;
-            }
-            const changedLines = Number(rawStats.changed_lines);
-            if (Number.isFinite(changedLines) && changedLines >= 0) {
-                stats[normalizedPath] = { changed_lines: changedLines };
-            }
-        }
-    }
-    return stats;
-}
-
-function getChangedLinesForFiles(
-    preflightPayload: unknown,
-    files: readonly string[],
-    changedFileStatsOverride?: unknown
-): number | null {
-    const stats = getPreflightChangedFileStats(preflightPayload, changedFileStatsOverride);
-    const normalizedFiles = normalizeChangedFiles(files);
-    let matchedStats = 0;
-    let changedLinesTotal = 0;
-    for (const file of normalizedFiles) {
-        const directStats = stats[file];
-        const relatedStats = directStats
-            ?? Object.entries(stats).find(([statsFile]) => pathsReferToSameRelativeFile(statsFile, file))?.[1];
-        if (!relatedStats) {
-            continue;
-        }
-        matchedStats += 1;
-        changedLinesTotal += relatedStats.changed_lines;
-    }
-    return matchedStats > 0 ? changedLinesTotal : null;
-}
-
-function getStructuralTestDomainFiles(files: readonly string[], patterns: readonly string[]): string[] {
-    const compiledPatterns = patterns.map((pattern) => new RegExp(pattern, 'iu'));
-    return normalizeChangedFiles(files).filter((file) => compiledPatterns.some((pattern) => pattern.test(file)));
 }
 
 function orderRequiredReviewTypes(
@@ -160,77 +93,88 @@ function expandInvalidatedReviewTypes(
     ).affected_review_ids.filter((reviewType) => requiredSet.has(reviewType));
 }
 
-function assessTestRefactorInvalidation(options: {
-    semanticChangedFiles: readonly string[];
-    scopeBoundary: ReviewRemediationScopeBoundary;
-    preflightPayload?: unknown;
-    changedLinesThreshold?: number;
-    structuralPathRegexes?: readonly string[];
-    changedFileStats?: unknown;
-}): {
-    invalidatesRefactor: boolean;
-    reason: string | null;
-    triggerFiles: string[];
-    changedLinesThreshold: number;
-    changedLinesTotal: number | null;
-} {
-    const changedLinesThreshold = normalizePositiveInteger(
-        options.changedLinesThreshold,
-        DEFAULT_REVIEW_TRIGGER_POLICY.test_refactor_changed_lines_threshold
-    );
-    const semanticChangedFiles = normalizeChangedFiles(options.semanticChangedFiles);
-    const expandedTestFiles = normalizeChangedFiles(options.scopeBoundary.allowedTestOnlyExpansionFiles)
-        .filter((file) => semanticChangedFiles.some((semanticFile) => pathsReferToSameRelativeFile(file, semanticFile)));
-    if (expandedTestFiles.length > 0) {
-        return {
-            invalidatesRefactor: false,
-            reason: 'new_test_file',
-            triggerFiles: expandedTestFiles,
-            changedLinesThreshold,
-            changedLinesTotal: getChangedLinesForFiles(options.preflightPayload, semanticChangedFiles, options.changedFileStats)
-        };
-    }
-    const structuralTestFiles = getStructuralTestDomainFiles(
-        semanticChangedFiles,
-        options.structuralPathRegexes || DEFAULT_REVIEW_TRIGGER_POLICY.test_refactor_structural_path_regexes
-    );
-    if (structuralTestFiles.length > 0) {
-        return {
-            invalidatesRefactor: true,
-            reason: 'structural_test_domain_file',
-            triggerFiles: structuralTestFiles,
-            changedLinesThreshold,
-            changedLinesTotal: getChangedLinesForFiles(options.preflightPayload, semanticChangedFiles, options.changedFileStats)
-        };
-    }
-    const changedLinesTotal = getChangedLinesForFiles(options.preflightPayload, semanticChangedFiles, options.changedFileStats);
-    if (changedLinesTotal !== null && changedLinesTotal > changedLinesThreshold) {
-        return {
-            invalidatesRefactor: true,
-            reason: 'test_domain_changed_lines_threshold',
-            triggerFiles: semanticChangedFiles,
-            changedLinesThreshold,
-            changedLinesTotal
-        };
-    }
+function repeatEveryReview(requiredReviewTypes: string[], blockedBeforeReuse = false): ReviewReuseDecision {
     return {
-        invalidatesRefactor: false,
-        reason: null,
-        triggerFiles: [],
-        changedLinesThreshold,
-        changedLinesTotal
+        non_test_review_reuse_candidate: false,
+        test_review_reuse_candidate: false,
+        blocked_before_reuse: blockedBeforeReuse,
+        invalidated_review_types: requiredReviewTypes,
+        preserved_review_types: []
     };
+}
+
+/** Repeats the test review, the refactor review when the fix reshaped tests, and what depends on them. */
+function repeatTestReviews(
+    requiredReviewTypes: readonly string[],
+    repeatsRefactor: boolean,
+    dependencyGraph?: CompiledReviewDependencyGraph | null
+): ReviewReuseDecision {
+    const invalidatedReviewTypes = expandInvalidatedReviewTypes(
+        repeatsRefactor ? ['test', 'refactor'] : ['test'], requiredReviewTypes, dependencyGraph
+    );
+    return {
+        non_test_review_reuse_candidate: true,
+        test_review_reuse_candidate: false,
+        blocked_before_reuse: false,
+        invalidated_review_types: invalidatedReviewTypes,
+        preserved_review_types: requiredReviewTypes.filter((entry) => !invalidatedReviewTypes.includes(entry))
+    };
+}
+
+/** Repeats the review whose reviewer evidence failed or was lost, and what that restart brings along. */
+function repeatReviewEvidence(options: {
+    reviewType: string;
+    rationale: string;
+    requiredReviewTypes: string[];
+    carriedReviewTypes?: readonly string[];
+    dependencyGraph?: CompiledReviewDependencyGraph | null;
+}): ReviewReuseDecision & Pick<ReviewRemediationFixClassification, 'rationale' | 'reason'> {
+    const { reviewType, rationale, requiredReviewTypes, carriedReviewTypes, dependencyGraph } = options;
+    if (!requiredReviewTypes.includes(reviewType)) {
+        const reason = `${rationale}; review type is missing or not required, so fail closed`;
+        return { rationale: reason, reason, ...repeatEveryReview(requiredReviewTypes) };
+    }
+    const restartScope = resolveReviewEvidenceOnlyRestartScope({
+        reviewType, requiredReviewTypes, carriedReviewTypes, dependencyGraph
+    });
+    const reason = restartScope.carriedReviewTypes.length > 0
+        ? `${rationale}; ${restartScope.carriedReviewTypes.join(', ')} stay invalidated by an earlier restart and have not passed since`
+        : rationale;
+    return {
+        rationale: reason,
+        reason,
+        non_test_review_reuse_candidate: true,
+        test_review_reuse_candidate: true,
+        blocked_before_reuse: false,
+        invalidated_review_types: restartScope.reviewTypes,
+        preserved_review_types: requiredReviewTypes.filter((entry) => !restartScope.reviewTypes.includes(entry))
+    };
+}
+
+function getReviewEvidenceOnlySignals(reviewType: string): ReviewRemediationSemanticSignals {
+    return {
+        category: 'review_evidence_only',
+        matchedSignals: ['provider review evidence only'],
+        rationale: `delegated reviewer evidence failed for '${reviewType || 'unknown'}' without a source remediation delta`,
+        changedFiles: [],
+        scopeSource: 'current_changed_files'
+    };
+}
+
+function getScopeCategory(scopeBoundary: ReviewRemediationScopeBoundary): ReviewRemediationScopeCategory {
+    if (scopeBoundary.status === 'BLOCKED') return 'expanded_non_test_blocked';
+    return scopeBoundary.allowedTestOnlyExpansionFiles.length > 0 ? 'test_only_expansion' : 'previous_scope_only';
 }
 
 export function classifyReviewRemediationFix(
     scopeBoundary: ReviewRemediationScopeBoundary,
     requiredReviewTypes: readonly string[] = [],
-    impactAnalysis?: ReviewRemediationImpactAnalysis,
     testTriggerRegexes: readonly string[] = [],
     preflightPayload?: unknown,
     options: {
         testRefactorChangedLinesThreshold?: number;
         testRefactorStructuralPathRegexes?: readonly string[];
+        refactorPathRegexes?: readonly string[];
         changedFileStats?: unknown;
         reviewEvidenceOnly?: boolean;
         remediationReviewType?: string;
@@ -239,60 +183,35 @@ export function classifyReviewRemediationFix(
         reviewDependencyGraph?: CompiledReviewDependencyGraph | null;
     } = {}
 ): ReviewRemediationFixClassification {
-    const normalizedRequiredReviewTypes = orderRequiredReviewTypes(
-        requiredReviewTypes,
-        options.reviewDependencyGraph
-    );
-    const nonTestReviewTypes = normalizedRequiredReviewTypes.filter((entry) => entry !== 'test');
-    const scopeCategory: ReviewRemediationScopeCategory = scopeBoundary.status === 'BLOCKED'
-        ? 'expanded_non_test_blocked'
-        : scopeBoundary.allowedTestOnlyExpansionFiles.length > 0
-            ? 'test_only_expansion'
-            : 'previous_scope_only';
+    const requiredTypes = orderRequiredReviewTypes(requiredReviewTypes, options.reviewDependencyGraph);
     const remediationReviewType = String(options.remediationReviewType || '').trim().toLowerCase();
     const semantic = options.reviewEvidenceOnly === true
-        ? {
-            category: 'review_evidence_only' as const,
-            matchedSignals: ['provider review evidence only'],
-            rationale: `delegated reviewer evidence failed for '${remediationReviewType || 'unknown'}' without a source remediation delta`,
-            changedFiles: [] as string[],
-            scopeSource: 'current_changed_files' as const
-        }
-        : getReviewRemediationSemanticSignals(scopeBoundary, impactAnalysis, testTriggerRegexes);
+        ? getReviewEvidenceOnlySignals(remediationReviewType)
+        : getReviewRemediationSemanticSignals(scopeBoundary, testTriggerRegexes);
+    const testFixFiles = semantic.category === 'test_coverage_only' ? semantic.changedFiles : [];
     const affectedFileGroups = groupReviewRemediationFiles(scopeBoundary.currentChangedFiles, testTriggerRegexes, scopeBoundary.fileRoles);
-    const preflightReuseBlockReason = getPreflightReuseBlockReason(
-        preflightPayload,
-        semantic.category === 'test_coverage_only' ? semantic.changedFiles : []
-    );
-    const failClosed = !!preflightReuseBlockReason
-        || semantic.category === 'unknown'
-        || semantic.category === 'security_sensitive'
-        || semantic.category === 'api_surface'
-        || semantic.category === 'runtime_behavior'
-        || scopeBoundary.status === 'BLOCKED';
+    const preflightReuseBlockReason = getPreflightReuseBlockReason(preflightPayload, testFixFiles);
     const classificationReason = preflightReuseBlockReason
         ? `${semantic.rationale}; ${preflightReuseBlockReason}; fail closed before reuse`
         : semantic.rationale;
-    const impactAnalysisSource: ReviewRemediationFixClassification['evidence']['impact_analysis_source'] =
-        impactAnalysis?.source || 'missing';
     const testRefactorInvalidation = assessTestRefactorInvalidation({
-        semanticChangedFiles: semantic.category === 'test_coverage_only' ? semantic.changedFiles : [],
-        scopeBoundary,
+        semanticChangedFiles: testFixFiles,
+        addedTestFiles: scopeBoundary.allowedTestOnlyExpansionFiles,
         preflightPayload,
         changedLinesThreshold: options.testRefactorChangedLinesThreshold,
         structuralPathRegexes: options.testRefactorStructuralPathRegexes,
+        refactorPathRegexes: options.refactorPathRegexes,
         changedFileStats: options.changedFileStats
     });
     const base = {
         status: 'CLASSIFIED' as const,
         category: semantic.category,
-        scope_category: scopeCategory,
+        scope_category: getScopeCategory(scopeBoundary),
         rationale: classificationReason,
         reason: classificationReason,
         affected_file_groups: affectedFileGroups,
         evidence: {
             scope_boundary_status: scopeBoundary.status,
-            impact_analysis_source: impactAnalysisSource,
             matched_signals: semantic.matchedSignals,
             semantic_changed_files: semantic.changedFiles,
             semantic_scope_source: semantic.scopeSource,
@@ -304,111 +223,21 @@ export function classifyReviewRemediationFix(
         review_reuse_decision_order: 'classification_before_reuse' as const
     };
     if (scopeBoundary.status === 'BLOCKED') {
-        return {
-            ...base,
-            rationale: `${semantic.rationale}; remediation changed non-test files outside the failed-review scope`,
-            reason: `${semantic.rationale}; remediation changed non-test files outside the failed-review scope`,
-            non_test_review_reuse_candidate: false,
-            test_review_reuse_candidate: false,
-            blocked_before_reuse: true,
-            invalidated_review_types: normalizedRequiredReviewTypes,
-            preserved_review_types: []
-        };
+        const reason = `${semantic.rationale}; remediation changed non-test files outside the failed-review scope`;
+        return { ...base, rationale: reason, reason, ...repeatEveryReview(requiredTypes, true) };
     }
     if (semantic.category === 'review_evidence_only') {
-        const targetReviewType = normalizedRequiredReviewTypes.includes(remediationReviewType)
-            ? remediationReviewType
-            : '';
-        const restartScope = targetReviewType
-            ? resolveReviewEvidenceOnlyRestartScope({
-                reviewType: targetReviewType,
-                requiredReviewTypes: normalizedRequiredReviewTypes,
-                carriedReviewTypes: options.carriedInvalidatedReviewTypes,
-                dependencyGraph: options.reviewDependencyGraph
-            })
-            : null;
-        const invalidatedReviewTypes = restartScope?.reviewTypes ?? normalizedRequiredReviewTypes;
-        const evidenceOnlyReason = !restartScope
-            ? `${semantic.rationale}; review type is missing or not required, so fail closed`
-            : restartScope.carriedReviewTypes.length > 0
-                ? `${semantic.rationale}; ${restartScope.carriedReviewTypes.join(', ')} stay invalidated by an earlier restart and have not passed since`
-                : semantic.rationale;
-        return {
-            ...base,
-            rationale: evidenceOnlyReason,
-            reason: evidenceOnlyReason,
-            non_test_review_reuse_candidate: Boolean(targetReviewType),
-            test_review_reuse_candidate: Boolean(targetReviewType),
-            blocked_before_reuse: false,
-            invalidated_review_types: invalidatedReviewTypes,
-            preserved_review_types: targetReviewType
-                ? normalizedRequiredReviewTypes.filter((entry) => !invalidatedReviewTypes.includes(entry))
-                : []
-        };
+        return { ...base, ...repeatReviewEvidence({
+            reviewType: remediationReviewType,
+            rationale: semantic.rationale,
+            requiredReviewTypes: requiredTypes,
+            carriedReviewTypes: options.carriedInvalidatedReviewTypes,
+            dependencyGraph: options.reviewDependencyGraph
+        }) };
     }
-    if (scopeBoundary.allowedTestOnlyExpansionFiles.length > 0 || semantic.category === 'test_coverage_only') {
-        const testRefactorInvalidatedReviewTypes = !failClosed
-            && testRefactorInvalidation.invalidatesRefactor
-            && normalizedRequiredReviewTypes.includes('refactor')
-            ? ['refactor']
-            : [];
-        const invalidatedReviewTypes = failClosed
-            ? normalizedRequiredReviewTypes
-            : expandInvalidatedReviewTypes(
-                [
-                    ...(normalizedRequiredReviewTypes.includes('test') ? ['test'] : []),
-                    ...testRefactorInvalidatedReviewTypes
-                ],
-                normalizedRequiredReviewTypes,
-                options.reviewDependencyGraph
-            );
-        return {
-            ...base,
-            non_test_review_reuse_candidate: !failClosed,
-            test_review_reuse_candidate: false,
-            blocked_before_reuse: false,
-            invalidated_review_types: invalidatedReviewTypes,
-            preserved_review_types: failClosed
-                ? []
-                : nonTestReviewTypes.filter((entry) => !invalidatedReviewTypes.includes(entry))
-        };
+    // Only a fix of tests alone lets a review stand; every other class repeats them all.
+    if (preflightReuseBlockReason || semantic.category !== 'test_coverage_only') {
+        return { ...base, ...repeatEveryReview(requiredTypes) };
     }
-    if (semantic.category === 'test_hook_isolation' && !failClosed) {
-        const invalidatedReviewTypes = expandInvalidatedReviewTypes(
-            normalizedRequiredReviewTypes.includes('code') ? ['code'] : [],
-            normalizedRequiredReviewTypes,
-            options.reviewDependencyGraph
-        );
-        return {
-            ...base,
-            non_test_review_reuse_candidate: true,
-            test_review_reuse_candidate: true,
-            blocked_before_reuse: false,
-            invalidated_review_types: invalidatedReviewTypes,
-            preserved_review_types: normalizedRequiredReviewTypes.filter((entry) => !invalidatedReviewTypes.includes(entry))
-        };
-    }
-    if (semantic.category === 'refactor_structure' && !failClosed) {
-        const invalidatedReviewTypes = expandInvalidatedReviewTypes(
-            normalizedRequiredReviewTypes.includes('refactor') ? ['refactor'] : [],
-            normalizedRequiredReviewTypes,
-            options.reviewDependencyGraph
-        );
-        return {
-            ...base,
-            non_test_review_reuse_candidate: true,
-            test_review_reuse_candidate: true,
-            blocked_before_reuse: false,
-            invalidated_review_types: invalidatedReviewTypes,
-            preserved_review_types: normalizedRequiredReviewTypes.filter((entry) => !invalidatedReviewTypes.includes(entry))
-        };
-    }
-    return {
-        ...base,
-        non_test_review_reuse_candidate: !failClosed,
-        test_review_reuse_candidate: !failClosed,
-        blocked_before_reuse: false,
-        invalidated_review_types: failClosed ? normalizedRequiredReviewTypes : [],
-        preserved_review_types: failClosed ? [] : normalizedRequiredReviewTypes
-    };
+    return { ...base, ...repeatTestReviews(requiredTypes, testRefactorInvalidation.invalidatesRefactor, options.reviewDependencyGraph) };
 }

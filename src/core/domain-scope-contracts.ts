@@ -15,6 +15,8 @@ export interface DomainScopeFingerprints {
     detection_source: string;
     include_untracked: boolean;
     use_staged: boolean;
+    /** Used only to distinguish a reverted edit from a separately committed document. */
+    docs_base_head?: string;
     domains: Record<DomainScopeName, DomainScopeFingerprintEntry>;
     legacy: {
         review_scope_sha256: string | null;

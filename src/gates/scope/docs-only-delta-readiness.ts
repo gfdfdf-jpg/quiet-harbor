@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
+import { readHeadSha } from '../workspace/workspace-git-head';
+import { hasGitWorktreeMetadata, readGitRenamePairs, runGit } from '../../core/git-helpers';
 
 import {
     getClassificationConfig,
@@ -8,7 +10,8 @@ import {
 } from '../preflight/classify-change';
 import {
     buildDomainScopeFingerprints,
-    normalizeDomainScopeFingerprints
+    normalizeDomainScopeFingerprints,
+    supportingDocuments
 } from './domain-scope-fingerprints';
 import {
     isReviewReuseNeutralCloseoutEvidencePath
@@ -74,8 +77,7 @@ export function buildCompileEvidenceDocsOnlyExtensionReadinessFromEvidence(
     }
     const compileFileSet = new Set(compileChangedFiles);
     const addedFiles = currentChangedFiles.filter((entry) => !compileFileSet.has(entry));
-    const removedFiles = compileChangedFiles.filter((entry) => !currentChangedFiles.includes(entry));
-    if (addedFiles.length === 0 || removedFiles.length > 0) {
+    if (!addedFiles.length && !isPlainRecord(compileEvidence.domain_scope_fingerprints)) {
         return null;
     }
 
@@ -96,13 +98,9 @@ export function buildCompileEvidenceDocsOnlyExtensionReadinessFromEvidence(
         isPlainRecord(compileEvidence.domain_scope_fingerprints)
             ? compileEvidence.domain_scope_fingerprints
             : null
-    ) || buildDomainScopeFingerprints({
-        repoRoot,
-        detectionSource,
-        includeUntracked,
-        changedFiles: compileChangedFiles
-    });
+    );
 
+    if (!compiledDomainScopeFingerprints && !scopeContentSha256) return null;
     return buildDocsOnlyDeltaReadiness(
         repoRoot,
         currentChangedFiles,
@@ -130,6 +128,74 @@ export function getDocImpactDeclaredDocsUpdated(docImpactPath: string | null | u
         : [];
 }
 
+/** Reverting a local edit removes its path from the diff. Deleting a tracked file does not. */
+export function revertedSupportingDocs(repoRoot: string, preflight: Record<string, unknown> | null): string[] {
+    if (!isPlainRecord(preflight?.metrics)) return [];
+    const snapshot = normalizeDomainScopeFingerprints(preflight.metrics.domain_scope_fingerprints);
+    return cleanSupportingDocs(repoRoot, snapshot);
+}
+
+// Only a clean path whose committed contents have not changed can drop out of the accepted diff.
+// Include ignored files and both sides of renames. A peer commit on other paths is immaterial.
+function cleanSupportingDocs(repoRoot: string, snapshot: ReturnType<typeof normalizeDomainScopeFingerprints>): string[] {
+    const docs = supportingDocuments(repoRoot, snapshot);
+    const base = snapshot?.docs_base_head;
+    if (!base || !docs.length) return [];
+    try {
+        const head = readHeadSha(repoRoot);
+        if (!head) return [];
+        const status = runGit(repoRoot, ['--no-optional-locks', '--literal-pathspecs', 'status', '--porcelain', '-z', '--no-renames',
+            '--untracked-files=all', '--ignored=traditional', '--', ...docs]);
+        const dirty = new Set(status.split('\0').map(row => row.slice(3)));
+        if (head !== base) {
+            const committed = runGit(repoRoot, ['--literal-pathspecs', 'diff', '--name-only', '-z', '--no-renames', base, head, '--', ...docs]);
+            for (const file of committed.split('\0')) dirty.add(file);
+        }
+        return docs.filter(file => !dirty.has(file));
+    } catch { return []; }
+}
+
+export function revertedDocsConflict(repoRoot: string, preflight: Record<string, unknown> | null, impact: Record<string, unknown> | null): boolean {
+    if (impact?.outcome !== 'PASS') return false;
+    const recorded = Array.isArray(impact.reverted_supporting_docs) ? impact.reverted_supporting_docs : [];
+    const current = revertedSupportingDocs(repoRoot, preflight);
+    return recorded.length !== current.length || current.some(file => !recorded.includes(file));
+}
+
+function missingDocsAccountedFor(repoRoot: string, missing: string[], current: string[],
+    expected: ReturnType<typeof normalizeDomainScopeFingerprints>): boolean {
+    const docs = supportingDocuments(repoRoot, expected);
+    if (!missing.every(file => docs.includes(file))) return false;
+    const reverted = cleanSupportingDocs(repoRoot, expected);
+    if (missing.every(file => reverted.includes(file))) return true;
+    // Git's rename-aware diff reports the destination only. Keep both paths in the audit.
+    try {
+        const config = getClassificationConfig(repoRoot);
+        const moves = readGitRenamePairs(repoRoot, ['diff', '--cached', '-M']);
+        return missing.every(file => reverted.includes(file) || moves.some(([from, to]) =>
+            from === file && current.includes(to) && isSafeOrdinaryDocumentationPath(to, config)));
+    } catch { return false; }
+}
+
+function editedDocuments(repoRoot: string, expected: ReturnType<typeof normalizeDomainScopeFingerprints>,
+    current: ReturnType<typeof buildDomainScopeFingerprints>): string[] | null {
+    if (!expected?.domains.docs.changed_files.length) return [];
+    const before = expected.domains.docs;
+    const after = current.domains.docs;
+    if (before.scope_sha256 === after.scope_sha256) return [];
+    // When a new file is added, compare the original document set separately.
+    const closeout = expected.domains.closeout;
+    const retained = before.changed_files_sha256 === after.changed_files_sha256
+        && closeout.changed_files_sha256 === current.domains.closeout.changed_files_sha256 ? current.domains
+        : buildDomainScopeFingerprints({ repoRoot, detectionSource: current.detection_source,
+            includeUntracked: current.include_untracked, changedFiles: [...before.changed_files, ...closeout.changed_files] }).domains;
+    if (before.scope_sha256 && before.scope_sha256 === retained.docs.scope_sha256) return [];
+    const docs = supportingDocuments(repoRoot, expected);
+    if (!docs.length || docs.length !== before.changed_files.length || !closeout.scope_sha256
+        || closeout.scope_sha256 !== retained.closeout.scope_sha256) return null;
+    return docs;
+}
+
 export function buildDocsOnlyDeltaReadiness(
     repoRoot: string,
     currentChangedFiles: string[],
@@ -152,13 +218,11 @@ export function buildDocsOnlyDeltaReadiness(
 
     const classificationConfig = getClassificationConfig(repoRoot);
 
-    const preflightSet = new Set(preflightChangedFiles);
-    const currentFiles = [...new Set(currentChangedFiles.map((entry) => normalizePath(entry)).filter(Boolean))].sort();
-    const missingPreflightFiles = preflightChangedFiles.filter((entry) => !currentFiles.includes(entry));
-    const docsOnlyDeltaFiles = currentFiles.filter((entry) => !preflightSet.has(entry));
-    if (missingPreflightFiles.length > 0 || docsOnlyDeltaFiles.length === 0) {
-        return null;
-    }
+    const currentFiles = [...new Set(currentChangedFiles.map(normalizePath).filter(Boolean))].sort();
+    const docsOnlyDeltaFiles = currentFiles.filter(file => !preflightChangedFiles.includes(file));
+    if (!docsOnlyDeltaFiles.length && !expectedDomainScopeFingerprints?.domains.docs.changed_files.length) return null;
+    const missing = preflightChangedFiles.filter(file => !currentFiles.includes(file));
+    if (missing.length && !missingDocsAccountedFor(repoRoot, missing, currentFiles, expectedDomainScopeFingerprints)) return null;
 
     const declaredDocsSet = declaredDocsUpdated.length > 0
         ? new Set(declaredDocsUpdated.map((entry) => normalizePath(entry)).filter(Boolean))
@@ -169,20 +233,20 @@ export function buildDocsOnlyDeltaReadiness(
         includeUntracked,
         changedFiles: currentFiles
     });
-    const acceptedDocsDeltaFiles = docsOnlyDeltaFiles.filter((filePath) => {
-        const normalizedPath = normalizePath(filePath);
-        return currentDomainScopeFingerprints.domains.docs.changed_files.includes(normalizedPath);
-    });
+    const domains = currentDomainScopeFingerprints.domains;
+    const edited = editedDocuments(repoRoot, expectedDomainScopeFingerprints, currentDomainScopeFingerprints);
+    if (!edited || (!docsOnlyDeltaFiles.length && !edited.length && !missing.length)) return null;
+    docsOnlyDeltaFiles.push(...edited.filter(file => currentFiles.includes(file)));
+    const acceptedDocsDeltaFiles = docsOnlyDeltaFiles.filter(file => domains.docs.changed_files.includes(file));
     const acceptedCloseoutDeltaFiles = docsOnlyDeltaFiles.filter((filePath) => {
         const normalizedPath = normalizePath(filePath);
         return currentDomainScopeFingerprints.domains.closeout.changed_files.includes(normalizedPath)
             && isReviewReuseNeutralCloseoutEvidencePath(normalizedPath);
     });
-    const acceptedDeltaFiles = [...acceptedDocsDeltaFiles, ...acceptedCloseoutDeltaFiles].sort();
-    if (acceptedDeltaFiles.length !== docsOnlyDeltaFiles.length) {
-        return null;
-    }
-    if (declaredDocsSet) {
+    if (acceptedDocsDeltaFiles.length + acceptedCloseoutDeltaFiles.length !== docsOnlyDeltaFiles.length) return null;
+    // A prior doc-impact answer can be stale independently of the reviewed code.
+    // With domain proof, closeout checks the new paths against that answer.
+    if (declaredDocsSet && !expectedDomainScopeFingerprints) {
         const undeclaredDocs = acceptedDocsDeltaFiles.filter((entry) => !declaredDocsSet.has(entry));
         if (undeclaredDocs.length > 0) {
             return null;
@@ -191,9 +255,9 @@ export function buildDocsOnlyDeltaReadiness(
     if (expectedDomainScopeFingerprints) {
         const protectedDomains = ['implementation', 'test', 'config'] as const;
         const staleDomains = protectedDomains.filter((domain) => (
-            expectedDomainScopeFingerprints.domains[domain].scope_sha256
-            && currentDomainScopeFingerprints.domains[domain].scope_sha256
-            && expectedDomainScopeFingerprints.domains[domain].scope_sha256
+            !expectedDomainScopeFingerprints.domains[domain].scope_sha256
+            || !currentDomainScopeFingerprints.domains[domain].scope_sha256
+            || expectedDomainScopeFingerprints.domains[domain].scope_sha256
                 !== currentDomainScopeFingerprints.domains[domain].scope_sha256
         ));
         if (staleDomains.length > 0) {
@@ -288,7 +352,8 @@ export function readCurrentGitWorkspaceSnapshot(
                 noCache: true,
                 readOnly: true
             });
-    } catch {
+    } catch (error) {
+        if (hasGitWorktreeMetadata(repoRoot)) throw error;
         return null;
     }
 }

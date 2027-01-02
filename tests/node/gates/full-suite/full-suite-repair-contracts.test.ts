@@ -114,6 +114,15 @@ describe('full-suite repair contracts', () => {
         );
     });
 
+    it('accepts numeric and historical repair proposals only for a direct child of the parent', () => {
+        for (const id of ['T-930-1-1-2', 'T-930-1-1-F1']) {
+            assert.deepEqual(validateRepairChildTaskId(id, 'T-930-1-1'), { value: id, violations: [] });
+        }
+        for (const id of ['T-930-1-1-0', 'T-930-1-1-01', 'T-930-1-2-1', 'T-930-1-1-2-1']) {
+            assert.equal(validateRepairChildTaskId(id, 'T-930-1-1').value, null);
+        }
+    });
+
     it('rejects paths outside the repository and invalid repair child ids', () => {
         const repoRoot = path.resolve('repo-root');
         assert.throws(
@@ -125,7 +134,7 @@ describe('full-suite repair contracts', () => {
             {
                 value: null,
                 violations: [
-                    'repair_task_proposal.suggested_task_id must match T-930-1-1-F<number>.'
+                    'repair_task_proposal.suggested_task_id must match T-930-1-1-<number> or T-930-1-1-F<number>.'
                 ]
             }
         );

@@ -1,7 +1,7 @@
 import { getWorkflowConfigControlPlanePaths } from '../workflow-config/workflow-config-work-paths';
 import * as path from 'node:path';
 import { DEFAULT_BUNDLE_NAME } from '../../core/constants';
-import { runGit } from '../../core/git-helpers';
+import { hasGitWorktreeMetadata, runGit } from '../../core/git-helpers';
 import { isOrchestratorSourceCheckout } from './protected-control-plane';
 
 // Workspace-owned documents that the agent rules require tasks to maintain on disk inside the bundle.
@@ -55,10 +55,8 @@ export function assertNoStagedInstalledBundle(repoRoot: string): void {
 }
 
 export function trackedInstalledBundleWarnings(repoRoot: string): string[] {
-    if (isOrchestratorSourceCheckout(repoRoot)) return [];
-    let files: string[];
-    try { files = runGit(repoRoot, ['ls-files', '-z', '--', BUNDLE_PATHSPEC]).split('\0').filter(Boolean); }
-    catch { return []; } // Git-less installations are supported.
+    if (isOrchestratorSourceCheckout(repoRoot) || !hasGitWorktreeMetadata(repoRoot)) return [];
+    const files = runGit(repoRoot, ['ls-files', '-z', '--', BUNDLE_PATHSPEC]).split('\0').filter(Boolean);
     if (!files.length) return [];
     return [`Installed Garda bundle files are tracked by project Git (${files.length}). Preserve files on disk and untrack them with: git rm -r --cached -- "${BUNDLE_PATHSPEC}", then commit the removal. `
         + `The installed commit guard accepts removing bundle files from the index and still rejects added or changed bundle files. ${INSTALLED_BUNDLE_GUIDANCE}`];

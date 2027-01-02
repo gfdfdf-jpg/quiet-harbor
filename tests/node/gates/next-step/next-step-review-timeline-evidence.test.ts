@@ -74,7 +74,7 @@ test('next-step review timeline reader fails closed on malformed retained JSON',
 });
 
 
-test('unverified indexed-selector fallback retains native short-circuit and malformed-record failures', t => {
+test('without a verified index an event search stops at the first match and fails on a malformed record', t => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-next-step-lazy-timeline-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const taskId = 'T-LAZY-SELECTOR', file = path.join(root, taskId + '.jsonl');

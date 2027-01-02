@@ -43,15 +43,16 @@ test('manual selector binds one exact repository and SHA to one job OS and runti
 test('manual selector enumerates the complete CI matrix only after explicit all selections', () => {
     const selected = selectManualWorkflow(inputs({ MANUAL_JOB: 'all', MANUAL_OS: 'all', MANUAL_RUNTIME: 'all' }));
     assert.equal(selected.complete_matrix_requested, true);
-    assert.equal(Object.values(selected.jobs).flatMap(job => job.matrix.include).length, 22);
+    assert.equal(Object.values(selected.jobs).flatMap(job => job.matrix.include).length, 26);
     assert.deepEqual(selected.jobs.release.matrix.include.map(row => row.os), ['ubuntu-latest', 'ubuntu-latest', 'windows-latest', 'windows-latest']);
     assert.deepEqual(selected.jobs.smoke.matrix.include.map(row => row.os), ['ubuntu-latest', 'ubuntu-latest', 'windows-latest', 'windows-latest', 'macos-latest', 'macos-latest']);
+    assert.deepEqual(selected.jobs['real-toolchains'].matrix.include.map(row => row.os), ['ubuntu-latest', 'ubuntu-latest', 'windows-latest', 'windows-latest']);
 });
 
 test('manual selector narrows compatible all-job selection to the requested Windows runtime', () => {
-    const selected = selectManualWorkflow(inputs({ MANUAL_JOB: 'all', MANUAL_OS: 'windows-latest', MANUAL_RUNTIME: '22.13.0' }));
-    assert.deepEqual(Object.entries(selected.jobs).filter(([, job]) => job.enabled).map(([id]) => id), ['release', 'smoke']);
-    assert.deepEqual(selected.jobs.release.matrix.include, [{ os: 'windows-latest', 'node-version': '22.13.0' }]);
+    const selected = selectManualWorkflow(inputs({ MANUAL_JOB: 'all', MANUAL_OS: 'windows-latest', MANUAL_RUNTIME: '26' }));
+    assert.deepEqual(Object.entries(selected.jobs).filter(([, job]) => job.enabled).map(([id]) => id), ['release', 'smoke', 'real-toolchains']);
+    assert.deepEqual(selected.jobs.release.matrix.include, [{ os: 'windows-latest', 'node-version': '26' }]);
     assert.equal(selected.complete_matrix_requested, false);
 });
 
@@ -75,6 +76,11 @@ test('manual selector rejects injection, prototype names and unsupported choices
     assert.throws(() => selectManualWorkflow(inputs({ MANUAL_REPOSITORY: 'example/garda\nforged=value' })), /repository/);
 });
 
+test('CI and smoke selection reject the retired Node 22 runtime', () => {
+    assert.throws(() => selectManualWorkflow(inputs({ MANUAL_RUNTIME: '22.13.0' })), /runtime/);
+    assert.throws(() => selectManualWorkflow(smokeInputs({ MANUAL_RUNTIME: '22.13.0' })), /runtime/);
+});
+
 test('manual selector rejects implicit publication and unsupported auxiliary runtimes', () => {
     const security = selectManualWorkflow(inputs({ MANUAL_WORKFLOW: 'security', MANUAL_JOB: 'osv' }));
     assert.deepEqual(Object.entries(security.jobs).filter(([, job]) => job.enabled).map(([id]) => id), ['osv']);
@@ -91,7 +97,7 @@ test('manual selector rejects implicit publication and unsupported auxiliary run
     assert.equal(stage.jobs.validate.enabled, true);
     assert.equal(stage.jobs['stage-publish'].enabled, true);
     assert.equal(stage.complete_matrix_requested, false);
-    assert.throws(() => selectManualWorkflow(inputs({ MANUAL_WORKFLOW: 'security', MANUAL_JOB: 'osv', MANUAL_RUNTIME: '22.13.0' })), /runtime/);
+    assert.throws(() => selectManualWorkflow(inputs({ MANUAL_WORKFLOW: 'security', MANUAL_JOB: 'osv', MANUAL_RUNTIME: '26' })), /runtime/);
 });
 
 test('manual Publish selection rejects implicit staging, foreign identity and unsupported execution targets', () => {
@@ -106,7 +112,7 @@ test('manual Publish selection rejects implicit staging, foreign identity and un
         { MANUAL_AUTHORIZATION: '' }, { MANUAL_COMMIT: 'b'.repeat(40) },
         { MANUAL_REPOSITORY: 'foreign/garda' }, { GITHUB_EVENT_NAME: 'push' },
         { MANUAL_JOB: 'all' }, { MANUAL_JOB: 'publish' },
-        { MANUAL_OS: 'windows-latest' }, { MANUAL_RUNTIME: '22.13.0' }
+        { MANUAL_OS: 'windows-latest' }, { MANUAL_RUNTIME: '26' }
     ];
     for (const overrides of rejectedInputs) {
         assert.throws(() => selectManualWorkflow(publishInputs(overrides)));
@@ -144,13 +150,10 @@ test('manual Publish binds explicit operations and candidate evidence to fixed h
         assert.ok(job.includes('ref: ${{ github.sha }}'));
         assert.ok(job.includes('persist-credentials: false'));
     }
-    assert.ok(validate.includes('node scripts/release-publish-history-evidence.cjs validate'));
-    assert.ok(publish.includes('node scripts/release-publish-history-evidence.cjs stage-publish'));
     assert.ok(validate.includes('SECURITY_RUN_ID: ${{ inputs.security_run_id }}'));
     assert.ok(validate.includes('node scripts/release-security-evidence.cjs attest'));
     assert.ok(publish.includes('node scripts/release-security-evidence.cjs verify'));
-    assert.ok(publish.indexOf('release-security-evidence.cjs verify') < publish.indexOf('release-publish-history-evidence.cjs stage-publish'));
-    assert.ok(publish.indexOf('release-publish-history-evidence.cjs stage-publish') < publish.indexOf('npm stage publish'));
+    assert.ok(publish.indexOf('release-security-evidence.cjs verify') < publish.indexOf('npm stage publish'));
     assert.doesNotMatch(workflow, /run:.*\$\{\{ inputs\.|NODE_AUTH_TOKEN|NPM_TOKEN|continue-on-error/u);
 });
 
@@ -197,7 +200,7 @@ test('manual smoke dispatch binds authorization and selected matrix to the exact
     for (const [input, defaultValue, options] of [
         ['job', 'smoke', '[smoke, all]'],
         ['os', 'ubuntu-latest', '[ubuntu-latest, windows-latest, macos-latest, all]'],
-        ['runtime', "'24'", "['22.13.0', '24', all]"]
+        ['runtime', "'24'", "['24', '26', all]"]
     ]) {
         const block = workflow.match(new RegExp('^ {6}' + input + ':\\n([\\s\\S]*?)(?=^ {6}[a-z]+:|^concurrency:)', 'mu'))?.[1];
         assert.ok(block, input);
@@ -244,14 +247,14 @@ test('manual smoke selection preserves bounded coverage and narrow defaults', ()
     }));
     assert.equal(full.complete_matrix_requested, true);
     assert.deepEqual(full.jobs.smoke.matrix.include, [
-        { os: 'ubuntu-latest', 'node-version': '22.13.0' }, { os: 'ubuntu-latest', 'node-version': '24' },
-        { os: 'windows-latest', 'node-version': '22.13.0' }, { os: 'windows-latest', 'node-version': '24' },
-        { os: 'macos-latest', 'node-version': '22.13.0' }, { os: 'macos-latest', 'node-version': '24' }
+        { os: 'ubuntu-latest', 'node-version': '24' }, { os: 'ubuntu-latest', 'node-version': '26' },
+        { os: 'windows-latest', 'node-version': '24' }, { os: 'windows-latest', 'node-version': '26' },
+        { os: 'macos-latest', 'node-version': '24' }, { os: 'macos-latest', 'node-version': '26' }
     ]);
     const partial = selectManualWorkflow(smokeInputs({
-        MANUAL_JOB: 'all', MANUAL_OS: 'windows-latest', MANUAL_RUNTIME: '22.13.0'
+        MANUAL_JOB: 'all', MANUAL_OS: 'windows-latest', MANUAL_RUNTIME: '26'
     }));
-    assert.deepEqual(partial.jobs.smoke.matrix.include, [{ os: 'windows-latest', 'node-version': '22.13.0' }]);
+    assert.deepEqual(partial.jobs.smoke.matrix.include, [{ os: 'windows-latest', 'node-version': '26' }]);
     assert.equal(partial.complete_matrix_requested, false);
 });
 
@@ -348,7 +351,7 @@ for (const [profile, jobId, label] of [
             MANUAL_WORKFLOW: profile, MANUAL_JOB: jobId, MANUAL_OS: 'macos-latest'
         })), /OS/);
         assert.throws(() => selectManualWorkflow(inputs({
-            MANUAL_WORKFLOW: profile, MANUAL_JOB: jobId, MANUAL_RUNTIME: '22.13.0'
+            MANUAL_WORKFLOW: profile, MANUAL_JOB: jobId, MANUAL_RUNTIME: '26'
         })), /runtime/);
     });
 }
@@ -370,7 +373,7 @@ test('CI dispatch binds authorization data and every selected matrix to the exac
     assert.match(authorization, /MANUAL_WORKFLOW: ci/u);
     assert.match(authorization, /run: node scripts\/manual-workflow-authorization\.cjs/u);
     assert.doesNotMatch(authorization, /run:.*\$\{\{ inputs\./u);
-    const identifiers = ['typecheck', 'test-unit', 'test-gates', 'test-cli', 'test-lifecycle', 'test-bin', 'validate-release', 'smoke'];
+    const identifiers = ['typecheck', 'test-unit', 'test-gates', 'test-cli', 'test-lifecycle', 'test-bin', 'validate-release', 'smoke', 'real-toolchains'];
     for (const id of identifiers) {
         const job = jobs.find(value => value.startsWith('  ' + id + ':'));
         assert.ok(job, id);
@@ -385,7 +388,7 @@ test('CI dispatch binds authorization data and every selected matrix to the exac
         assert.match(job, /^ {4}if: \$\{\{ always\(\)/mu);
         assert.ok(job.includes('          ref: ${{ github.sha }}'));
     }
-    assert.equal(workflow.split('ref: ${{ github.sha }}').length - 1, 9);
+    assert.equal(workflow.split('ref: ${{ github.sha }}').length - 1, 10);
     assert.doesNotMatch(workflow, /secrets: inherit|contents: write|id-token: write/u);
 });
 

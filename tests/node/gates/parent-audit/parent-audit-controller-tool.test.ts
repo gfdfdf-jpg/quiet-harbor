@@ -5,8 +5,8 @@ import * as path from 'node:path';
 
 import { parentReviewerControllerTool } from '../../../../src/gates/parent-audit/parent-audit-inputs';
 
-test('parent aggregate reviewer controller tool follows the prepared provider', () => {
-    assert.equal(parentReviewerControllerTool('Codex'), 'collaboration.spawn_agent');
+test('parent aggregate reviewer controller tool does not prescribe a client tool', () => {
+    assert.equal(parentReviewerControllerTool('Codex'), 'provider-delegated-subagent');
     for (const provider of ['Claude', 'Cursor', 'GitHubCopilot', 'Gemini', 'Qwen']) {
         assert.equal(parentReviewerControllerTool(provider), 'provider-delegated-subagent', provider);
     }

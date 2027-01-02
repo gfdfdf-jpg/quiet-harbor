@@ -15,9 +15,12 @@ import {
     appendTaskEvent,
     makeTmpDir,
     setupRuntimeDir,
+    createDirectoryLink,
+    processCleanupCandidates,
     createTimestampDir,
     createUpdateDir,
     daysAgo,
+    agePath,
     createTaskEventFile,
     writeTaskTimeline,
     writeTimelineSummary,
@@ -141,7 +144,6 @@ describe('runCleanup', () => {
             const backupsDir = path.join(runtimeDir, 'backups');
             fs.mkdirSync(backupsDir, { recursive: true });
 
-            // Create 5 backup dirs
             const dates = [
                 daysAgo(5),
                 daysAgo(4),
@@ -160,13 +162,11 @@ describe('runCleanup', () => {
             });
 
             assert.equal(result.result, 'SUCCESS');
-            // Should remove 2 oldest
             assert.equal(result.removed.length, 2);
             for (const item of result.removed) {
                 assert.equal(item.category, 'backups');
                 assert.equal(item.reason, 'count');
             }
-            // 3 should remain
             const remaining = fs.readdirSync(backupsDir);
             assert.equal(remaining.length, 3);
         });
@@ -213,7 +213,6 @@ describe('runCleanup', () => {
             assert.equal(result.removed.length, 0);
             assert.equal(result.skipped.length, 3);
             assert.ok(result.totalFreedBytes > 0, 'Should report projected freed bytes');
-            // All 5 dirs should still exist
             assert.equal(fs.readdirSync(backupsDir).length, 5);
         });
     });
@@ -394,16 +393,23 @@ describe('runCleanup', () => {
     });
 
     describe('review artifact cleanup', () => {
-        it('compacts review artifacts for aged healthy DONE tasks with verified ledgers', () => {
+        it('compacts disposable review files and keeps receipts, final reports and ledgers for healthy DONE tasks', () => {
             const reviewsDir = path.join(runtimeDir, 'reviews');
             fs.mkdirSync(reviewsDir, { recursive: true });
 
             for (let i = 1; i <= 4; i++) {
+                const taskId = `T-${String(i).padStart(3, '0')}`;
                 seedHealthyDoneTaskArtifacts({
                     bundleRoot,
-                    taskId: `T-${String(i).padStart(3, '0')}`,
+                    taskId,
                     ageDays: 45
                 });
+                const aged = daysAgo(45);
+                for (const suffix of ['code-receipt.json', 'final-user-report.md', 'code-review-context.json', 'code-scoped.diff', 'full-suite-output.log']) {
+                    const file = path.join(reviewsDir, `${taskId}-${suffix}`);
+                    fs.writeFileSync(file, '{}');
+                    fs.utimesSync(file, aged, aged);
+                }
             }
 
             const result = runCleanup({
@@ -414,8 +420,13 @@ describe('runCleanup', () => {
 
             assert.equal(result.result, 'SUCCESS');
             const reviewItems = result.removed.filter(i => i.category === 'reviews');
-            assert.equal(reviewItems.length, 20);
-            assert.equal(fs.readdirSync(reviewsDir).filter((entry) => entry.startsWith('T-')).length, 0);
+            assert.equal(reviewItems.length, 12);
+            const retained = fs.readdirSync(reviewsDir).filter((entry) => entry.startsWith('T-'));
+            assert.equal(retained.length, 28);
+            assert.ok(retained.includes('T-001-code-receipt.json'));
+            assert.ok(retained.includes('T-001-compile-gate.json'));
+            assert.ok(retained.includes('T-001-final-user-report.md'));
+            assert.ok(fs.existsSync(path.join(runtimeDir, 'task-ledger', 'T-001.json')));
         });
 
         it('preserves review artifacts for healthy DONE tasks until the ledger is verified', () => {
@@ -455,8 +466,13 @@ describe('runCleanup', () => {
             const reviewsDir = path.join(runtimeDir, 'reviews');
             fs.mkdirSync(reviewsDir, { recursive: true });
 
-            seedHealthyDoneTaskArtifacts({ bundleRoot, taskId: 'T-506-1', ageDays: 45 });
-            seedHealthyDoneTaskArtifacts({ bundleRoot, taskId: 'T-506-2', ageDays: 45 });
+            for (const taskId of ['T-506-1', 'T-506-2']) {
+                seedHealthyDoneTaskArtifacts({ bundleRoot, taskId, ageDays: 45 });
+                const context = path.join(reviewsDir, `${taskId}-code-review-context.json`);
+                fs.writeFileSync(context, '{}');
+                const aged = daysAgo(45);
+                fs.utimesSync(context, aged, aged);
+            }
 
             const result = runCleanup({
                 targetRoot: tmpDir,
@@ -466,7 +482,7 @@ describe('runCleanup', () => {
 
             const reviewItems = result.removed.filter(i => i.category === 'reviews');
             const removedNames = reviewItems.map(i => path.basename(i.path));
-            assert.equal(reviewItems.length, 10);
+            assert.equal(reviewItems.length, 2);
             assert.ok(removedNames.some((entry) => entry.startsWith('T-506-1-')));
             assert.ok(removedNames.some((entry) => entry.startsWith('T-506-2-')));
         });
@@ -476,6 +492,7 @@ describe('runCleanup', () => {
             fs.mkdirSync(reviewsDir, { recursive: true });
 
             seedHealthyDoneTaskArtifacts({ bundleRoot, taskId: 'T-506', ageDays: 45 });
+            const parentFullSuiteLogPath = path.join(reviewsDir, 'T-506-full-suite-output.log');
             const childFinalCloseoutPath = path.join(reviewsDir, 'T-506-F1-final-closeout.json');
             const childFullSuiteLogPath = path.join(reviewsDir, 'T-506-F1-full-suite-output.log');
             const childStrictDecompositionPath = path.join(reviewsDir, 'T-506-F1-strict-decomposition-decision.json');
@@ -484,6 +501,7 @@ describe('runCleanup', () => {
             const malformedChildResetReportPath = path.join(reviewsDir, 'T-506-F1-bad-reset-report.json');
             fs.writeFileSync(childFinalCloseoutPath, JSON.stringify({ task_id: 'T-506-F1', status: 'READY' }), 'utf8');
             fs.writeFileSync(childFullSuiteLogPath, 'child full-suite output\n', 'utf8');
+            fs.writeFileSync(parentFullSuiteLogPath, 'parent full-suite output\n', 'utf8');
             fs.writeFileSync(childStrictDecompositionPath, JSON.stringify({ task_id: 'T-506-F1', decision: 'single-cycle' }), 'utf8');
             fs.writeFileSync(childOptionalSkillPath, JSON.stringify({ task_id: 'T-506-F1', decision: 'recommended_missing_packs' }), 'utf8');
             fs.writeFileSync(childResetReportPath, JSON.stringify({ task_id: 'T-506-F1', event_source: 'task-reset' }), 'utf8');
@@ -491,6 +509,7 @@ describe('runCleanup', () => {
             const past = daysAgo(45);
             fs.utimesSync(childFinalCloseoutPath, past, past);
             fs.utimesSync(childFullSuiteLogPath, past, past);
+            fs.utimesSync(parentFullSuiteLogPath, past, past);
             fs.utimesSync(childStrictDecompositionPath, past, past);
             fs.utimesSync(childOptionalSkillPath, past, past);
             fs.utimesSync(childResetReportPath, past, past);
@@ -503,8 +522,7 @@ describe('runCleanup', () => {
                 retentionPolicy: { maxReviews: 1, maxAgeDays: 365 }
             });
 
-            assert.ok(result.removed.some((item) => item.path.endsWith('T-506-final-closeout.json')),
-                'parent review artifacts should still compact');
+            assert.ok(result.removed.some((item) => item.path === parentFullSuiteLogPath));
             assert.equal(fs.existsSync(childFinalCloseoutPath), true,
                 'follow-up final-closeout must not compact under the parent task ledger');
             assert.equal(fs.existsSync(childFullSuiteLogPath), true,
@@ -523,7 +541,7 @@ describe('runCleanup', () => {
             const reviewsDir = path.join(runtimeDir, 'reviews');
             fs.mkdirSync(reviewsDir, { recursive: true });
 
-            seedHealthyDoneTaskArtifacts({ bundleRoot, taskId: 'T-506', ageDays: 45 });
+            const parent = seedHealthyDoneTaskArtifacts({ bundleRoot, taskId: 'T-506', ageDays: 45 });
             const mismatchedChildResetReportPath = path.join(reviewsDir, 'T-506-F1-reset-report.json');
             fs.writeFileSync(
                 mismatchedChildResetReportPath,
@@ -540,8 +558,7 @@ describe('runCleanup', () => {
                 retentionPolicy: { maxReviews: 1, maxAgeDays: 365 }
             });
 
-            assert.ok(result.removed.some((item) => item.path.endsWith('T-506-final-closeout.json')),
-                'parent review artifacts should still compact');
+            assert.ok(result.removed.some((item) => item.path === parent.timelinePath));
             assert.equal(fs.existsSync(mismatchedChildResetReportPath), true,
                 'filename and body ownership mismatch must fail closed instead of compacting under the parent task ledger');
         });
@@ -584,7 +601,7 @@ describe('runCleanup', () => {
             const reviewsDir = path.join(runtimeDir, 'reviews');
             fs.mkdirSync(reviewsDir, { recursive: true });
 
-            seedHealthyDoneTaskArtifacts({ bundleRoot, taskId: 'T-506', ageDays: 45 });
+            const parent = seedHealthyDoneTaskArtifacts({ bundleRoot, taskId: 'T-506', ageDays: 45 });
             const malformedLowercaseChildResetReportPath = path.join(reviewsDir, 'T-506-f1-reset-report.json');
             fs.writeFileSync(malformedLowercaseChildResetReportPath, '{not-json', 'utf8');
             const past = daysAgo(45);
@@ -597,8 +614,7 @@ describe('runCleanup', () => {
                 retentionPolicy: { maxReviews: 1, maxAgeDays: 365 }
             });
 
-            assert.ok(result.removed.some((item) => item.path.endsWith('T-506-final-closeout.json')),
-                'parent review artifacts should still compact');
+            assert.ok(result.removed.some((item) => item.path === parent.timelinePath));
             assert.equal(fs.existsSync(malformedLowercaseChildResetReportPath), true,
                 'lowercase follow-up malformed json must fail closed instead of compacting under the parent task ledger');
         });
@@ -668,7 +684,9 @@ describe('runCleanup', () => {
                 ageDays: 45
             });
             const reviewsIndexPath = path.join(seeded.reviewsDir, 'reviews-index.json');
+            const reviewContextPath = path.join(seeded.reviewsDir, 'T-779-code-review-context.json');
             fs.writeFileSync(reviewsIndexPath, JSON.stringify({ version: 1, entries: [] }), 'utf8');
+            fs.writeFileSync(reviewContextPath, '{}');
             writeTaskQueue(tmpDir, [
                 { id: 'T-779', status: '🟩 DONE', title: 'Compactable task' },
                 { id: 'T-780', status: '🟨 IN_PROGRESS', title: 'Active task' }
@@ -689,6 +707,7 @@ describe('runCleanup', () => {
                 path.join(manualValidationDir, 'review-evidence.json'),
                 reviewScratchDir,
                 path.join(reviewScratchDir, 'review-output.md'),
+                reviewContextPath,
                 taskPrefixedTmpLog
             ]) {
                 fs.utimesSync(ownedPath, past, past);
@@ -892,12 +911,14 @@ describe('runCleanup', () => {
             ]);
 
             const reviewsIndexPath = path.join(targetTask.reviewsDir, 'reviews-index.json');
+            const reviewContextPath = path.join(targetTask.reviewsDir, 'T-779-code-review-context.json');
             const allTasksPath = path.join(targetTask.eventsDir, 'all-tasks.jsonl');
             const manualValidationDir = path.join(runtimeDir, 'manual-validation', 'T-779');
             const reviewScratchDir = path.join(runtimeDir, 'tmp', 'reviews', 'T-779');
             const taskPrefixedTmpLog = path.join(runtimeDir, 'tmp', 'T-779-full-suite-validation.log');
             const metricsPath = path.join(runtimeDir, 'metrics.jsonl');
             fs.writeFileSync(reviewsIndexPath, JSON.stringify({ version: 1, entries: [] }), 'utf8');
+            fs.writeFileSync(reviewContextPath, '{}');
             fs.writeFileSync(allTasksPath, '{"task_id":"T-779"}\n{"task_id":"T-780"}\n', 'utf8');
             fs.mkdirSync(manualValidationDir, { recursive: true });
             fs.mkdirSync(reviewScratchDir, { recursive: true });
@@ -916,6 +937,7 @@ describe('runCleanup', () => {
                 path.join(manualValidationDir, 'review-evidence.json'),
                 reviewScratchDir,
                 path.join(reviewScratchDir, 'review-output.md'),
+                reviewContextPath,
                 taskPrefixedTmpLog
             ]) {
                 fs.utimesSync(ownedPath, past, past);
@@ -968,6 +990,25 @@ describe('runCleanup', () => {
     });
 
     describe('error handling', () => {
+        for (const command of ['cleanup', 'gc']) {
+            it(`reports shared purge errors during ${command}`, (t) => {
+                const target = seedHealthyDoneTaskArtifacts({ bundleRoot, taskId: 'T-001', ageDays: 45 });
+                const aggregate = path.join(target.eventsDir, 'all-tasks.jsonl');
+                fs.writeFileSync(aggregate, '{"task_id":"T-001"}\n');
+                const rename = fs.renameSync;
+                t.mock.method(require('node:fs') as typeof fs, 'renameSync', (from: string, to: string) => {
+                    if (to === aggregate) throw new Error('aggregate file busy');
+                    rename(from, to);
+                });
+
+                const options = { targetRoot: tmpDir, bundleRoot, retentionPolicy: { maxAgeDays: 1 } };
+                const result = command === 'cleanup' ? runCleanup(options) : runGc({ ...options, confirm: true });
+                assert.equal(result.result, 'PARTIAL');
+                assert.ok(result.errors.some(error => error.message.includes('aggregate file busy')));
+                assert.match(fs.readFileSync(aggregate, 'utf8'), /T-001/);
+            });
+        }
+
         it('reports PARTIAL when some removals fail', () => {
             // Create a backup dir that we make read-only on the parent
             // This test only verifies the error-reporting path
@@ -978,7 +1019,6 @@ describe('runCleanup', () => {
                 createTimestampDir(backupsDir, daysAgo(i + 1));
             }
 
-            // Normal run should succeed
             const result = runCleanup({
                 targetRoot: tmpDir,
                 bundleRoot,
@@ -989,6 +1029,16 @@ describe('runCleanup', () => {
         });
     });
 });
+
+function writeWip(runtimeDir: string, taskId: string, ageDays = 0): string {
+    const directory = path.join(runtimeDir, 'wip', taskId);
+    const file = path.join(directory, 'saved.patch');
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(file, 'work');
+    agePath(file, ageDays);
+    agePath(directory, ageDays);
+    return directory;
+}
 
 describe('runTaskRuntimePurge', () => {
     let tmpDir: string;
@@ -1011,7 +1061,119 @@ describe('runTaskRuntimePurge', () => {
         }
     });
 
-    it('purges every task-scoped runtime artifact for one task and preserves shared and other-task data', () => {
+    it('previews the size of DONE task WIP and purges only the exact task on confirmation', () => {
+        const taskId = 'T-WIP';
+        const options = { targetRoot: tmpDir, bundleRoot, taskId };
+        writeTaskQueue(tmpDir, [{ id: taskId, status: '🟩 DONE' }]);
+        const wip = writeWip(runtimeDir, taskId);
+        const other = writeWip(runtimeDir, 'T-WIP-NEXT');
+        const preview = runTaskRuntimePurge(options);
+        assert.deepEqual(preview.skipped, [{ path: wip, taskId, category: 'wip', reason: 'task-runtime-purge', sizeBytes: 4 }]);
+        assert.equal(preview.totalFreedBytes, 4);
+        assert.equal(fs.readFileSync(path.join(wip, 'saved.patch'), 'utf8'), 'work');
+        assert.equal(runTaskRuntimePurge({ ...options, activeTaskIds: [taskId], confirm: true }).result, 'BLOCKED');
+        assert.equal(fs.existsSync(wip), true);
+        const result = runTaskRuntimePurge({ ...options, confirm: true });
+        assert.equal(result.result, 'SUCCESS');
+        assert.deepEqual(result.removed, preview.skipped);
+        assert.equal(fs.existsSync(wip), false);
+        assert.equal(fs.existsSync(other), true);
+    });
+
+    it('checks exact references throughout TASK.md before purging unqueued WIP', () => {
+        const options = { targetRoot: tmpDir, bundleRoot, taskId: 'T-WIP', confirm: true };
+        const wip = writeWip(runtimeDir, options.taskId);
+        const rows = [{ id: 'T-WIP-NEXT', status: 'TODO' }];
+        writeTaskQueue(tmpDir, rows);
+        fs.appendFileSync(path.join(tmpDir, 'TASK.md'), '\n## Notes\nSee T-WIP.\n');
+        assert.equal(runTaskRuntimePurge(options).result, 'SUCCESS');
+        assert.equal(fs.existsSync(wip), true);
+        writeTaskQueue(tmpDir, rows);
+        assert.equal(runTaskRuntimePurge(options).result, 'SUCCESS');
+        assert.equal(fs.existsSync(wip), false);
+    });
+
+    for (const status of ['TODO', '⬜ DRAFT', 'BLOCKED', 'SPLIT_REQUIRED', 'DECOMPOSED']) {
+        it(`keeps ${status} WIP without blocking the rest of the purge`, () => {
+            const taskId = 'T-WIP';
+            writeTaskQueue(tmpDir, [{ id: taskId, status }]);
+            const wip = writeWip(runtimeDir, taskId);
+            const plan = path.join(runtimeDir, 'plans', taskId + '.md');
+            fs.mkdirSync(path.dirname(plan));
+            fs.writeFileSync(plan, 'plan');
+            const result = runTaskRuntimePurge({ targetRoot: tmpDir, bundleRoot, taskId, confirm: true });
+            assert.equal(result.result, 'SUCCESS');
+            assert.deepEqual(result.removed.map(item => item.path), [plan]);
+            assert.equal(fs.existsSync(plan), false);
+            assert.equal(fs.existsSync(wip), true);
+        });
+    }
+
+    it('keeps WIP when TASK.md is missing, malformed or unreadable', () => {
+        const options = { targetRoot: tmpDir, bundleRoot, taskId: 'T-WIP' };
+        const wip = writeWip(runtimeDir, options.taskId);
+        const queue = path.join(tmpDir, 'TASK.md');
+        assert.equal(runTaskRuntimePurge({ ...options, confirm: true }).result, 'SUCCESS');
+        assert.equal(fs.existsSync(wip), true);
+        writeTaskQueue(tmpDir, []);
+        fs.appendFileSync(queue, '| T-BROKEN | TODO |\n');
+        assert.equal(runTaskRuntimePurge({ ...options, confirm: true }).result, 'SUCCESS');
+        assert.equal(fs.existsSync(wip), true);
+        fs.unlinkSync(queue);
+        fs.mkdirSync(queue);
+        const preview = runTaskRuntimePurge(options);
+        assert.equal(preview.result, 'PARTIAL');
+        assert.deepEqual(preview.skipped, []);
+        assert.throws(() => runTaskRuntimePurge({ ...options, confirm: true }), /Active task discovery is unknown/);
+        assert.equal(fs.existsSync(wip), true);
+    });
+
+    for (const link of ['wip', 'wip/T-WIP', 'wip/T-WIP/subdir']) {
+        it(`leaves a linked ${link} alone`, () => {
+            const taskId = 'T-WIP';
+            writeTaskQueue(tmpDir, [{ id: taskId, status: 'DONE' }]);
+            const target = path.join(tmpDir, 'shared');
+            const linked = path.join(runtimeDir, link);
+            fs.mkdirSync(path.join(target, taskId), { recursive: true });
+            fs.mkdirSync(path.dirname(linked), { recursive: true });
+            createDirectoryLink(target, linked);
+            const result = runTaskRuntimePurge({ targetRoot: tmpDir, bundleRoot, taskId, confirm: true });
+            assert.equal(result.result, 'SUCCESS');
+            assert.deepEqual(result.removed, []);
+            assert.equal(fs.lstatSync(linked).isSymbolicLink(), true);
+            assert.equal(fs.existsSync(path.join(target, taskId)), true);
+        });
+    }
+
+    it('skips a WIP namespace replaced by a link after inventory', () => {
+        const taskId = 'T-WIP';
+        writeTaskQueue(tmpDir, [{ id: taskId, status: 'DONE' }]);
+        const wip = writeWip(runtimeDir, taskId);
+        const preview = runTaskRuntimePurge({ targetRoot: tmpDir, bundleRoot, taskId });
+        assert.deepEqual(preview.skipped.map(item => item.path), [wip]);
+        const shared = path.join(runtimeDir, 'shared');
+        fs.renameSync(path.dirname(wip), shared);
+        createDirectoryLink(shared, path.dirname(wip));
+        const result = processCleanupCandidates(preview.skipped, false, runtimeDir);
+        assert.deepEqual(result.errors, []);
+        assert.deepEqual(result.removed, []);
+        assert.equal(fs.readFileSync(path.join(shared, taskId, 'saved.patch'), 'utf8'), 'work');
+    });
+
+    it('excludes WIP from ordinary cleanup, GC and retention inventory', () => {
+        const taskId = 'T-WIP';
+        writeTaskQueue(tmpDir, [{ id: taskId, status: 'DONE' }]);
+        const wip = writeWip(runtimeDir, taskId, 90);
+        const options = { targetRoot: tmpDir, bundleRoot, runtimeRetentionSelection: { eligibleOlderThanDays: 0 } };
+        for (const result of [runCleanup({ ...options, dryRun: true }), runGc(options), runGc({ ...options, confirm: true })]) {
+            assert.equal(result.result, 'SUCCESS');
+            assert.deepEqual(result.runtimeRetentionPreview?.tasks, []);
+            assert.ok([...result.skipped, ...result.removed].every(item => !item.path.startsWith(wip)));
+        }
+        assert.equal(fs.existsSync(wip), true);
+    });
+
+    it('purges target-task runtime including its receipts, reports and ledger', () => {
         const targetTask = seedHealthyDoneTaskArtifacts({
             bundleRoot,
             taskId: 'T-779',
@@ -1034,6 +1196,10 @@ describe('runTaskRuntimePurge', () => {
         ]);
 
         const reviewsIndexPath = path.join(targetTask.reviewsDir, 'reviews-index.json');
+        const receipt = path.join(targetTask.reviewsDir, 'T-779-code-receipt.json');
+        const finalReport = path.join(targetTask.reviewsDir, 'T-779-final-user-report.md');
+        const context = path.join(targetTask.reviewsDir, 'T-779-code-review-context.json');
+        for (const file of [receipt, finalReport, context]) fs.writeFileSync(file, '{}');
         const allTasksPath = path.join(targetTask.eventsDir, 'all-tasks.jsonl');
         const metricsPath = path.join(runtimeDir, 'metrics.jsonl');
         const bootstrapReportPath = path.join(runtimeDir, 'project-memory', 'bootstrap-report.json');
@@ -1067,7 +1233,7 @@ describe('runTaskRuntimePurge', () => {
         assert.equal(dryRun.dryRun, true);
         assert.equal(dryRun.removed.length, 0);
         const dryRunCategories = new Set(dryRun.skipped.map((item) => item.category));
-        for (const category of ['manual-validation', 'reviews', 'task-events', 'plans', 'project-memory', 'task-ledger', 'tmp']) {
+        for (const category of ['manual-validation', 'reviews', 'task-events', 'plans', 'project-memory', 'tmp']) {
             assert.ok(dryRunCategories.has(category), `dry-run should include ${category}`);
         }
         assert.equal(fs.existsSync(targetTask.ledgerPath), true, 'dry-run must preserve task ledger');
@@ -1082,7 +1248,7 @@ describe('runTaskRuntimePurge', () => {
         assert.equal(result.result, 'SUCCESS');
         assert.equal(result.activeTaskProtected, false);
         assert.equal(result.errors.length, 0);
-        for (const category of ['manual-validation', 'reviews', 'task-events', 'plans', 'project-memory', 'task-ledger', 'tmp']) {
+        for (const category of ['manual-validation', 'reviews', 'task-events', 'plans', 'project-memory', 'tmp']) {
             assert.ok(result.removed.some((item) => item.category === category && item.taskId === 'T-779'),
                 `confirmed purge should remove ${category}`);
         }
@@ -1095,8 +1261,8 @@ describe('runTaskRuntimePurge', () => {
         assert.equal(targetTask.projectMemoryPaths.every((artifactPath) => !fs.existsSync(artifactPath)), true);
         assert.equal(fs.existsSync(targetTask.timelinePath), false);
         assert.equal(fs.existsSync(path.join(targetTask.eventsDir, 'T-779.completeness.json')), false);
-        assert.equal(fs.existsSync(targetTask.ledgerPath), false, 'explicit task purge must remove the task ledger');
-        assert.equal(targetTask.reviewPaths.every((artifactPath) => !fs.existsSync(artifactPath)), true);
+        assert.ok([targetTask.ledgerPath, ...targetTask.reviewPaths, receipt, finalReport].every(file => !fs.existsSync(file)));
+        assert.equal(fs.existsSync(context), false);
 
         assert.equal(fs.existsSync(otherTask.planPath!), true, 'other task plan must remain');
         assert.equal(fs.existsSync(otherTask.timelinePath), true, 'other task timeline must remain');
@@ -1327,6 +1493,27 @@ describe('runTaskRuntimeBatchPurge', () => {
         }
     });
 
+    it('applies batch age and keep-latest limits to eligible WIP-only tasks', () => {
+        writeTaskQueue(tmpDir, [{ id: 'T-DONE', status: 'DONE' }, { id: 'T-SPLIT', status: 'SPLIT_REQUIRED' }]);
+        const done = writeWip(runtimeDir, 'T-DONE', 90);
+        const absent = writeWip(runtimeDir, 'T-ABSENT', 60);
+        const newest = writeWip(runtimeDir, 'T-NEW', 10);
+        const split = writeWip(runtimeDir, 'T-SPLIT', 90);
+        const invalid = writeWip(runtimeDir, 'other', 90);
+        const options = { targetRoot: tmpDir, bundleRoot, eligibleOlderThanDays: 30 };
+        const preview = runTaskRuntimeBatchPurge({ ...options, keepLatestTasks: 2 });
+        assert.deepEqual(preview.candidateTaskIds, ['T-ABSENT', 'T-DONE', 'T-NEW']);
+        assert.deepEqual(preview.selectedTaskIds, ['T-DONE']);
+        assert.deepEqual(preview.skipped.map(item => item.path), [done]);
+        assert.equal(fs.existsSync(done), true);
+        const result = runTaskRuntimeBatchPurge({ ...options, confirm: true });
+        assert.equal(result.result, 'SUCCESS');
+        assert.deepEqual(result.selectedTaskIds, ['T-ABSENT', 'T-DONE']);
+        assert.equal(fs.existsSync(done), false);
+        assert.equal(fs.existsSync(absent), false);
+        for (const directory of [newest, split, invalid]) assert.equal(fs.existsSync(directory), true);
+    });
+
     it('purges aged non-active task-owned artifacts while protecting newest tasks', () => {
         const oldTask = seedHealthyDoneTaskArtifacts({
             bundleRoot,
@@ -1359,8 +1546,12 @@ describe('runTaskRuntimeBatchPurge', () => {
         ]);
 
         const reviewsIndexPath = path.join(runtimeDir, 'reviews', 'reviews-index.json');
+        const reviewContextPath = path.join(oldTask.reviewsDir, 'T-900-code-review-context.json');
         const allTasksPath = path.join(runtimeDir, 'task-events', 'all-tasks.jsonl');
         fs.writeFileSync(reviewsIndexPath, JSON.stringify({ version: 1, entries: [] }), 'utf8');
+        fs.writeFileSync(reviewContextPath, '{}');
+        const old = daysAgo(90);
+        fs.utimesSync(reviewContextPath, old, old);
         fs.writeFileSync(
             allTasksPath,
             '{"task_id":"T-900"}\n{"task_id":"T-901"}\n{"task_id":"T-902"}\n',
@@ -1406,7 +1597,7 @@ describe('runTaskRuntimeBatchPurge', () => {
         assert.deepEqual(result.selectedTaskIds, ['T-900']);
         assert.equal(result.errors.length, 0);
         for (const taskId of ['T-900']) {
-            for (const category of ['reviews', 'task-events', 'plans', 'project-memory', 'task-ledger']) {
+            for (const category of ['reviews', 'task-events', 'plans', 'project-memory']) {
                 assert.ok(result.removed.some((item) => item.category === category && item.taskId === taskId),
                     `batch purge should remove ${category} for ${taskId}`);
             }
@@ -1417,6 +1608,7 @@ describe('runTaskRuntimeBatchPurge', () => {
         assert.equal(fs.existsSync(youngerTask.planPath!), true, 'younger task plan remains');
         assert.equal(fs.existsSync(newestTask.timelinePath), true, 'newest retained task timeline remains');
         assert.equal(fs.existsSync(newestTask.planPath!), true, 'newest retained task plan remains');
+        assert.ok([oldTask.ledgerPath, ...oldTask.reviewPaths].every(file => fs.existsSync(file)));
         assert.equal(fs.existsSync(reviewsIndexPath), false, 'review side effect invalidates reviews index once');
 
         const remainingTaskIds = fs.readFileSync(allTasksPath, 'utf8')
@@ -1455,7 +1647,7 @@ describe('runTaskRuntimeBatchPurge', () => {
         assert.equal(fs.existsSync(activeTask.planPath!), true);
     });
 
-    it('selects stale ambiguous runtime tasks in batch purge instead of treating them as active', () => {
+    it('requires explicit opt-in to batch purge ambiguous history', () => {
         const staleTask = seedAmbiguousRuntimeTaskArtifacts({
             bundleRoot,
             taskId: 'T-930',
@@ -1464,12 +1656,10 @@ describe('runTaskRuntimeBatchPurge', () => {
         const allTasksPath = path.join(runtimeDir, 'task-events', 'all-tasks.jsonl');
         fs.writeFileSync(allTasksPath, '{"task_id":"T-930"}\n', 'utf8');
 
-        const result = runTaskRuntimeBatchPurge({
-            targetRoot: tmpDir,
-            bundleRoot,
-            eligibleOlderThanDays: 30,
-            confirm: true
-        });
+        const options = { targetRoot: tmpDir, bundleRoot, eligibleOlderThanDays: 30, confirm: true };
+        assert.deepEqual(runTaskRuntimeBatchPurge(options).selectedTaskIds, []);
+        assert.equal(fs.existsSync(staleTask.timelinePath), true);
+        const result = runTaskRuntimeBatchPurge({ ...options, includeProblematicTasks: true });
 
         assert.equal(result.result, 'SUCCESS');
         assert.deepEqual(result.matchedTaskIds, ['T-930']);
@@ -1582,6 +1772,48 @@ describe('runTaskRuntimeBatchPurge', () => {
         assert.equal(fs.readFileSync(allTasksPath, 'utf8').trim(), '');
     });
 
+    it('removes stale runtime-active tasks whose row left TASK.md in a regular batch purge', () => {
+        const unqueuedTask = seedStaleRuntimeActiveTaskArtifacts({ bundleRoot, taskId: 'T-936', ageDays: 70 });
+        const queuedTask = seedStaleRuntimeActiveTaskArtifacts({ bundleRoot, taskId: 'T-937', ageDays: 70 });
+        const mentionedTask = seedStaleRuntimeActiveTaskArtifacts({ bundleRoot, taskId: 'T-938', ageDays: 70 });
+        writeTaskQueue(tmpDir, [
+            { id: 'T-937', status: '🟦 TODO', title: 'Still queued' },
+            { id: 'T-939', status: '🟦 TODO', title: 'Follow-up of T-938' }
+        ]);
+
+        const preview = runTaskRuntimeBatchPurge({ targetRoot: tmpDir, bundleRoot, eligibleOlderThanDays: 30 });
+        assert.deepEqual(preview.unqueuedTaskIds, ['T-936']);
+        assert.deepEqual(preview.selectedTaskIds, ['T-936']);
+        assert.deepEqual(preview.activeTaskSkips, ['T-937', 'T-938']);
+        assert.equal(fs.existsSync(unqueuedTask.planPath), true, 'a dry run removes nothing');
+
+        const result = runTaskRuntimeBatchPurge({ targetRoot: tmpDir, bundleRoot, eligibleOlderThanDays: 30, confirm: true });
+        assert.deepEqual(result.filters.includeProblematicTasks, false);
+        assert.deepEqual(result.unqueuedTaskIds, ['T-936']);
+        assert.deepEqual(result.selectedTaskIds, ['T-936']);
+        assert.equal(fs.existsSync(unqueuedTask.timelinePath), false);
+        assert.equal(fs.existsSync(unqueuedTask.planPath), false);
+        assert.equal(fs.existsSync(unqueuedTask.manualValidationDir), false);
+        assert.equal(fs.existsSync(queuedTask.planPath), true, 'a task with a queue row stays problematic, not unqueued');
+        assert.equal(fs.existsSync(mentionedTask.planPath), true, 'a task TASK.md still names stays protected');
+    });
+
+    it('keeps unqueued stale runtime tasks when the queue rows cannot be read completely', () => {
+        const unqueuedTask = seedStaleRuntimeActiveTaskArtifacts({ bundleRoot, taskId: 'T-940', ageDays: 70 });
+        writeTaskQueue(tmpDir, [{ id: 'T-941', status: '🟦 TODO', title: 'Queued' }]);
+        fs.appendFileSync(path.join(tmpDir, 'TASK.md'), '| T-942 | 🟦 TODO | P2 | malformed |\n', 'utf8');
+
+        const result = runTaskRuntimeBatchPurge({ targetRoot: tmpDir, bundleRoot, eligibleOlderThanDays: 30, confirm: true });
+        assert.deepEqual(result.unqueuedTaskIds, []);
+        assert.deepEqual(result.activeTaskSkips, ['T-940']);
+        assert.equal(fs.existsSync(unqueuedTask.planPath), true);
+
+        fs.rmSync(path.join(tmpDir, 'TASK.md'));
+        const withoutQueue = runTaskRuntimeBatchPurge({ targetRoot: tmpDir, bundleRoot, eligibleOlderThanDays: 30, confirm: true });
+        assert.deepEqual(withoutQueue.unqueuedTaskIds, [], 'an absent TASK.md proves nothing about removed rows');
+        assert.equal(fs.existsSync(unqueuedTask.planPath), true);
+    });
+
     it('still protects TASK.md-active problematic runtime tasks when batch purge opts in', () => {
         const activeProblemTask = seedStaleRuntimeActiveTaskArtifacts({
             bundleRoot,
@@ -1640,7 +1872,7 @@ describe('runTaskRuntimeBatchPurge', () => {
         assert.equal(fs.readFileSync(allTasksPath, 'utf8').trim(), '');
     });
 
-    it('selects and purges ledger-only old task-owned artifacts', () => {
+    it('excludes ledger-only old tasks from batch purge', () => {
         const ledgerPath = writeVerifiedLedger(bundleRoot, 'T-935');
         const past = daysAgo(90);
         fs.utimesSync(ledgerPath, past, past);
@@ -1650,9 +1882,9 @@ describe('runTaskRuntimeBatchPurge', () => {
             bundleRoot,
             eligibleOlderThanDays: 30
         });
-        assert.deepEqual(dryRun.candidateTaskIds, ['T-935']);
-        assert.deepEqual(dryRun.selectedTaskIds, ['T-935']);
-        assert.equal(dryRun.skipped.some((item) => item.category === 'task-ledger' && item.taskId === 'T-935'), true);
+        assert.deepEqual(dryRun.candidateTaskIds, []);
+        assert.deepEqual(dryRun.selectedTaskIds, []);
+        assert.deepEqual(dryRun.skipped, []);
 
         const result = runTaskRuntimeBatchPurge({
             targetRoot: tmpDir,
@@ -1662,9 +1894,9 @@ describe('runTaskRuntimeBatchPurge', () => {
         });
 
         assert.equal(result.result, 'SUCCESS');
-        assert.deepEqual(result.selectedTaskIds, ['T-935']);
-        assert.equal(result.removed.some((item) => item.category === 'task-ledger' && item.taskId === 'T-935'), true);
-        assert.equal(fs.existsSync(ledgerPath), false);
+        assert.deepEqual(result.selectedTaskIds, []);
+        assert.deepEqual(result.removed, []);
+        assert.equal(fs.existsSync(ledgerPath), true);
     });
 
     it('keeps shared aggregate records when a selected task still has purge artifacts after deletion errors', () => {

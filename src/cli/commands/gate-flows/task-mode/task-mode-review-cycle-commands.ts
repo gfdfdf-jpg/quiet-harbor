@@ -12,7 +12,6 @@ import {
 } from '../../../../core/operator-confirmation';
 import {
     appendMandatoryTaskEvent,
-    appendTaskEvent,
     assertValidTaskId
 } from '../../../../gate-runtime/task-events';
 import {
@@ -96,6 +95,36 @@ function parseExcludedReviewTypes(value: unknown): string[] {
         .filter(Boolean);
 }
 
+interface ReviewCycleBudget {
+    baselineTotalNonTestReviewCount: number;
+    baselineFailedNonTestReviewCount: number;
+    maxTotalNonTestReviews: number;
+    maxFailedNonTestReviews: number;
+    excludedReviewTypes: string[];
+}
+
+function parseReviewCycleBudget(options: { [Key in keyof ReviewCycleBudget]?: unknown }): ReviewCycleBudget {
+    return {
+        baselineTotalNonTestReviewCount: parseNonNegativeIntegerOption(
+            options.baselineTotalNonTestReviewCount, '--baseline-total-non-test-reviews'),
+        baselineFailedNonTestReviewCount: parseNonNegativeIntegerOption(
+            options.baselineFailedNonTestReviewCount, '--baseline-failed-non-test-reviews'),
+        maxTotalNonTestReviews: parseNonNegativeIntegerOption(options.maxTotalNonTestReviews, '--max-total-non-test-reviews'),
+        maxFailedNonTestReviews: parseNonNegativeIntegerOption(options.maxFailedNonTestReviews, '--max-failed-non-test-reviews'),
+        excludedReviewTypes: parseExcludedReviewTypes(options.excludedReviewTypes)
+    };
+}
+
+function describeReviewCycleBudget(budget: ReviewCycleBudget): Record<string, unknown> {
+    return {
+        baseline_total_non_test_review_count: budget.baselineTotalNonTestReviewCount,
+        baseline_failed_non_test_review_count: budget.baselineFailedNonTestReviewCount,
+        max_total_non_test_reviews: budget.maxTotalNonTestReviews,
+        max_failed_non_test_reviews: budget.maxFailedNonTestReviews,
+        excluded_review_types: budget.excludedReviewTypes
+    };
+}
+
 function buildCliPrefix(repoRoot: string): string {
     return fs.existsSync(path.join(path.resolve(repoRoot), 'bin', 'garda.js'))
         ? getSourceCliCommand()
@@ -166,23 +195,7 @@ export function runRecordReviewCycleContinuationCommand(
         '--operator-confirmed yes and --operator-confirmed-at-utc "<ISO-8601 timestamp>". This gate writes runtime evidence only and does not edit workflow-config.json.'
     );
 
-    const baselineTotal = parseNonNegativeIntegerOption(
-        options.baselineTotalNonTestReviewCount,
-        '--baseline-total-non-test-reviews'
-    );
-    const baselineFailed = parseNonNegativeIntegerOption(
-        options.baselineFailedNonTestReviewCount,
-        '--baseline-failed-non-test-reviews'
-    );
-    const maxTotal = parseNonNegativeIntegerOption(
-        options.maxTotalNonTestReviews,
-        '--max-total-non-test-reviews'
-    );
-    const maxFailed = parseNonNegativeIntegerOption(
-        options.maxFailedNonTestReviews,
-        '--max-failed-non-test-reviews'
-    );
-    const excludedReviewTypes = parseExcludedReviewTypes(options.excludedReviewTypes);
+    const budget = parseReviewCycleBudget(options);
     const artifactPath = resolveReviewCycleContinuationArtifactPath(repoRoot, taskId, String(options.artifactPath || ''));
 
     const existingApproval = findReviewCycleContinuationApprovalInCurrentAttempt({
@@ -217,11 +230,7 @@ export function runRecordReviewCycleContinuationCommand(
         decision,
         reason,
         operatorConfirmedAtUtc,
-        baselineTotalNonTestReviewCount: baselineTotal,
-        baselineFailedNonTestReviewCount: baselineFailed,
-        maxTotalNonTestReviews: maxTotal,
-        maxFailedNonTestReviews: maxFailed,
-        excludedReviewTypes
+        ...budget
     });
     writeJsonArtifact(artifactPath, artifact);
     const artifactSha256 = gateHelpers.fileSha256(artifactPath);
@@ -237,14 +246,10 @@ export function runRecordReviewCycleContinuationCommand(
         artifact_sha256: artifactSha256,
         decision,
         one_shot: true,
-        baseline_total_non_test_review_count: baselineTotal,
-        baseline_failed_non_test_review_count: baselineFailed,
-        max_total_non_test_reviews: maxTotal,
-        max_failed_non_test_reviews: maxFailed,
-        excluded_review_types: excludedReviewTypes
+        ...describeReviewCycleBudget(budget)
     }, parseBooleanOption(options.emitMetrics, true));
 
-    appendTaskEvent(
+    appendMandatoryTaskEvent(
         orchestratorRoot,
         taskId,
         REVIEW_CYCLE_CONTINUATION_EVENT,
@@ -255,11 +260,7 @@ export function runRecordReviewCycleContinuationCommand(
             artifact_sha256: artifactSha256,
             decision,
             one_shot: true,
-            baseline_total_non_test_review_count: baselineTotal,
-            baseline_failed_non_test_review_count: baselineFailed,
-            max_total_non_test_reviews: maxTotal,
-            max_failed_non_test_reviews: maxFailed,
-            excluded_review_types: excludedReviewTypes,
+            ...describeReviewCycleBudget(budget),
             operator_confirmed_at_utc: operatorConfirmedAtUtc
         }
     );
@@ -276,14 +277,134 @@ export function runRecordReviewCycleContinuationCommand(
                 `TaskId: ${taskId}`,
                 `Decision: ${decision}`,
                 'OneShot: true',
-                `BaselineTotalNonTestReviews: ${baselineTotal}`,
-                `BaselineFailedNonTestReviews: ${baselineFailed}`,
+                `BaselineTotalNonTestReviews: ${budget.baselineTotalNonTestReviewCount}`,
+                `BaselineFailedNonTestReviews: ${budget.baselineFailedNonTestReviewCount}`,
                 `ArtifactPath: ${gateHelpers.normalizePath(artifactPath)}`,
                 'WorkflowConfigMutated: false'
             ]
         }),
         exitCode: 0
     };
+}
+
+/** The recorded decision as the latch, the metrics and the events cite it. */
+interface RecordedSplitDecision {
+    decision: string;
+    reason: string;
+    operatorConfirmedAtUtc: string;
+    recordedAtUtc: string;
+    budget: ReviewCycleBudget;
+    preflightPath: string;
+    preflightSha256: string | null;
+    artifactPath: string;
+    artifactSha256: string | null;
+}
+
+/** Move the parent to SPLIT_REQUIRED and write the latch, which also records a failed status update. */
+function latchSplitRequiredParent(repoRoot: string, orchestratorRoot: string, taskId: string, recorded: RecordedSplitDecision) {
+    const latchArtifactPath = path.join(orchestratorRoot, 'runtime', 'reviews', `${taskId}-split-required.json`);
+    const statusSync = syncTaskQueueStatusDetailed(repoRoot, taskId, 'SPLIT_REQUIRED');
+    const synced = statusSync.outcome === 'updated' || statusSync.outcome === 'already_synced';
+    const guardReason = `Manual review-cycle split decision: ${recorded.decision}.`;
+    writeJsonArtifact(latchArtifactPath, {
+        schema_version: 1,
+        timestamp_utc: recorded.recordedAtUtc,
+        task_id: taskId,
+        status: 'SPLIT_REQUIRED',
+        guard_kind: 'review_cycle',
+        guard_reason: guardReason,
+        raw_guard_summary: `Operator selected ${recorded.decision} after review-cycle guard blocked continuation.`,
+        preflight_path: recorded.preflightPath,
+        preflight_sha256: recorded.preflightSha256,
+        next_actions: [
+            'create_and_link_child_tasks',
+            'rerun_next_step_on_parent_to_transition_to_decomposed',
+            'or_use_explicit_operator_task_reset_or_discard'
+        ],
+        guard_details: {
+            event_source: 'record-review-cycle-split-decision',
+            decision: recorded.decision,
+            reason: recorded.reason,
+            operator_confirmed: true,
+            operator_confirmed_at_utc: recorded.operatorConfirmedAtUtc,
+            decision_artifact_path: recorded.artifactPath,
+            decision_artifact_sha256: recorded.artifactSha256,
+            ...describeReviewCycleBudget(recorded.budget)
+        },
+        materialization_phase: synced ? 'complete' : 'status_sync_failed',
+        status_sync: {
+            outcome: statusSync.outcome,
+            previous_status: statusSync.previous_status,
+            next_status: statusSync.next_status,
+            error_message: statusSync.error_message
+        }
+    });
+    return {
+        statusSync, synced, guardReason,
+        artifactPath: gateHelpers.normalizePath(latchArtifactPath),
+        artifactSha256: gateHelpers.fileSha256(latchArtifactPath)
+    };
+}
+
+function appendSplitDecisionEvents(
+    orchestratorRoot: string, taskId: string, recorded: RecordedSplitDecision, latch: ReturnType<typeof latchSplitRequiredParent>
+): void {
+    const { statusSync } = latch;
+    appendMandatoryTaskEvent(
+        orchestratorRoot,
+        taskId,
+        REVIEW_CYCLE_SPLIT_DECISION_EVENT,
+        'BLOCKED',
+        'Operator approved review-cycle split decision.',
+        {
+            artifact_path: recorded.artifactPath,
+            artifact_sha256: recorded.artifactSha256,
+            split_required_artifact_path: latch.artifactPath,
+            split_required_artifact_sha256: latch.artifactSha256,
+            decision: recorded.decision,
+            reason: recorded.reason,
+            operator_confirmed_at_utc: recorded.operatorConfirmedAtUtc
+        },
+        { actor: 'orchestrator' }
+    );
+    appendMandatoryTaskEvent(
+        orchestratorRoot,
+        taskId,
+        'SPLIT_REQUIRED_LATCHED',
+        'BLOCKED',
+        'Manual review-cycle split decision latched the parent task.',
+        {
+            status: 'SPLIT_REQUIRED',
+            guard_kind: 'review_cycle',
+            guard_reason: latch.guardReason,
+            artifact_path: latch.artifactPath,
+            artifact_sha256: latch.artifactSha256,
+            preflight_path: recorded.preflightPath,
+            preflight_sha256: recorded.preflightSha256,
+            status_sync_outcome: statusSync.outcome,
+            decision: recorded.decision,
+            decision_artifact_path: recorded.artifactPath,
+            decision_artifact_sha256: recorded.artifactSha256
+        },
+        { actor: 'orchestrator' }
+    );
+    if (statusSync.outcome !== 'updated') return;
+    appendMandatoryTaskEvent(
+        orchestratorRoot,
+        taskId,
+        'STATUS_CHANGED',
+        'INFO',
+        `Task status changed: ${statusSync.previous_status || 'UNKNOWN'} -> SPLIT_REQUIRED.`,
+        {
+            previous_status: statusSync.previous_status || 'UNKNOWN',
+            new_status: 'SPLIT_REQUIRED',
+            reason: 'manual_review_cycle_split_decision',
+            guard_kind: 'review_cycle',
+            artifact_path: latch.artifactPath,
+            artifact_sha256: latch.artifactSha256
+        },
+        { actor: 'orchestrator' }
+    );
 }
 
 export function runRecordReviewCycleSplitDecisionCommand(
@@ -306,91 +427,27 @@ export function runRecordReviewCycleSplitDecisionCommand(
         '--operator-confirmed yes and --operator-confirmed-at-utc "<ISO-8601 timestamp>". This gate moves the parent to SPLIT_REQUIRED and writes runtime evidence only.'
     );
 
-    const baselineTotal = parseNonNegativeIntegerOption(
-        options.baselineTotalNonTestReviewCount,
-        '--baseline-total-non-test-reviews'
-    );
-    const baselineFailed = parseNonNegativeIntegerOption(
-        options.baselineFailedNonTestReviewCount,
-        '--baseline-failed-non-test-reviews'
-    );
-    const maxTotal = parseNonNegativeIntegerOption(
-        options.maxTotalNonTestReviews,
-        '--max-total-non-test-reviews'
-    );
-    const maxFailed = parseNonNegativeIntegerOption(
-        options.maxFailedNonTestReviews,
-        '--max-failed-non-test-reviews'
-    );
-    const excludedReviewTypes = parseExcludedReviewTypes(options.excludedReviewTypes);
+    const budget = parseReviewCycleBudget(options);
     const preflightPath = resolveReviewCycleSplitDecisionPreflightPath(repoRoot, options.preflightPath);
     const preflightSha256 = gateHelpers.fileSha256(preflightPath);
     const recordedAtUtc = new Date().toISOString();
 
-    const decisionArtifactPath = resolveReviewCycleSplitDecisionArtifactPath(repoRoot, taskId, String(options.artifactPath || ''));
-    const decisionArtifact = buildReviewCycleSplitDecisionArtifact({
+    const artifactPath = resolveReviewCycleSplitDecisionArtifactPath(repoRoot, taskId, String(options.artifactPath || ''));
+    writeJsonArtifact(artifactPath, buildReviewCycleSplitDecisionArtifact({
         taskId,
         decision,
         reason,
         operatorConfirmedAtUtc,
         preflightPath,
-        baselineTotalNonTestReviewCount: baselineTotal,
-        baselineFailedNonTestReviewCount: baselineFailed,
-        maxTotalNonTestReviews: maxTotal,
-        maxFailedNonTestReviews: maxFailed,
-        excludedReviewTypes,
+        ...budget,
         recordedAtUtc
-    });
-    writeJsonArtifact(decisionArtifactPath, decisionArtifact);
-    const decisionArtifactSha256 = gateHelpers.fileSha256(decisionArtifactPath);
-
-    const latchArtifactPath = path.join(orchestratorRoot, 'runtime', 'reviews', `${taskId}-split-required.json`);
-    const statusSync = syncTaskQueueStatusDetailed(repoRoot, taskId, 'SPLIT_REQUIRED');
-    const guardReason = `Manual review-cycle split decision: ${decision}.`;
-    const baseLatchArtifact = {
-        schema_version: 1,
-        timestamp_utc: recordedAtUtc,
-        task_id: taskId,
-        status: 'SPLIT_REQUIRED',
-        guard_kind: 'review_cycle',
-        guard_reason: guardReason,
-        raw_guard_summary: `Operator selected ${decision} after review-cycle guard blocked continuation.`,
-        preflight_path: gateHelpers.normalizePath(preflightPath),
-        preflight_sha256: preflightSha256,
-        next_actions: [
-            'create_and_link_child_tasks',
-            'rerun_next_step_on_parent_to_transition_to_decomposed',
-            'or_use_explicit_operator_task_reset_or_discard'
-        ],
-        guard_details: {
-            event_source: 'record-review-cycle-split-decision',
-            decision,
-            reason,
-            operator_confirmed: true,
-            operator_confirmed_at_utc: operatorConfirmedAtUtc,
-            decision_artifact_path: gateHelpers.normalizePath(decisionArtifactPath),
-            decision_artifact_sha256: decisionArtifactSha256,
-            baseline_total_non_test_review_count: baselineTotal,
-            baseline_failed_non_test_review_count: baselineFailed,
-            max_total_non_test_reviews: maxTotal,
-            max_failed_non_test_reviews: maxFailed,
-            excluded_review_types: excludedReviewTypes
-        }
+    }));
+    const recorded: RecordedSplitDecision = {
+        decision, reason, operatorConfirmedAtUtc, recordedAtUtc, budget,
+        preflightPath: gateHelpers.normalizePath(preflightPath), preflightSha256,
+        artifactPath: gateHelpers.normalizePath(artifactPath), artifactSha256: gateHelpers.fileSha256(artifactPath)
     };
-    const statusSyncPayload = {
-        outcome: statusSync.outcome,
-        previous_status: statusSync.previous_status,
-        next_status: statusSync.next_status,
-        error_message: statusSync.error_message
-    };
-    writeJsonArtifact(latchArtifactPath, {
-        ...baseLatchArtifact,
-        materialization_phase: statusSync.outcome === 'updated' || statusSync.outcome === 'already_synced'
-            ? 'complete'
-            : 'status_sync_failed',
-        status_sync: statusSyncPayload
-    });
-    const latchArtifactSha256 = gateHelpers.fileSha256(latchArtifactPath);
+    const latch = latchSplitRequiredParent(repoRoot, orchestratorRoot, taskId, recorded);
 
     const metricsPath = options.metricsPath
         ? requireResolvedPath(resolvePathForWrite(options.metricsPath, repoRoot), 'MetricsPath')
@@ -399,99 +456,40 @@ export function runRecordReviewCycleSplitDecisionCommand(
         timestamp_utc: recordedAtUtc,
         event_type: 'review_cycle_split_decision_recorded',
         task_id: taskId,
-        artifact_path: gateHelpers.normalizePath(decisionArtifactPath),
-        artifact_sha256: decisionArtifactSha256,
-        split_required_artifact_path: gateHelpers.normalizePath(latchArtifactPath),
-        split_required_artifact_sha256: latchArtifactSha256,
+        artifact_path: recorded.artifactPath,
+        artifact_sha256: recorded.artifactSha256,
+        split_required_artifact_path: latch.artifactPath,
+        split_required_artifact_sha256: latch.artifactSha256,
         decision,
-        baseline_total_non_test_review_count: baselineTotal,
-        baseline_failed_non_test_review_count: baselineFailed,
-        max_total_non_test_reviews: maxTotal,
-        max_failed_non_test_reviews: maxFailed,
-        excluded_review_types: excludedReviewTypes,
-        status_sync_outcome: statusSync.outcome
+        ...describeReviewCycleBudget(budget),
+        status_sync_outcome: latch.statusSync.outcome
     }, parseBooleanOption(options.emitMetrics, true));
 
-    if (statusSync.outcome !== 'updated' && statusSync.outcome !== 'already_synced') {
+    if (!latch.synced) {
         return {
             outputLines: [
                 'REVIEW_CYCLE_SPLIT_DECISION_FAILED',
                 `TaskId: ${taskId}`,
                 `Decision: ${decision}`,
-                `StatusSyncOutcome: ${statusSync.outcome}`,
-                `StatusSyncError: ${statusSync.error_message || 'none'}`,
-                `ArtifactPath: ${gateHelpers.normalizePath(decisionArtifactPath)}`,
-                `SplitRequiredArtifactPath: ${gateHelpers.normalizePath(latchArtifactPath)}`
+                `StatusSyncOutcome: ${latch.statusSync.outcome}`,
+                `StatusSyncError: ${latch.statusSync.error_message || 'none'}`,
+                `ArtifactPath: ${recorded.artifactPath}`,
+                `SplitRequiredArtifactPath: ${latch.artifactPath}`
             ],
             exitCode: EXIT_GATE_FAILURE
         };
     }
 
-    appendMandatoryTaskEvent(
-        orchestratorRoot,
-        taskId,
-        REVIEW_CYCLE_SPLIT_DECISION_EVENT,
-        'BLOCKED',
-        'Operator approved review-cycle split decision.',
-        {
-            artifact_path: gateHelpers.normalizePath(decisionArtifactPath),
-            artifact_sha256: decisionArtifactSha256,
-            split_required_artifact_path: gateHelpers.normalizePath(latchArtifactPath),
-            split_required_artifact_sha256: latchArtifactSha256,
-            decision,
-            reason,
-            operator_confirmed_at_utc: operatorConfirmedAtUtc
-        },
-        { actor: 'orchestrator' }
-    );
-    appendMandatoryTaskEvent(
-        orchestratorRoot,
-        taskId,
-        'SPLIT_REQUIRED_LATCHED',
-        'BLOCKED',
-        'Manual review-cycle split decision latched the parent task.',
-        {
-            status: 'SPLIT_REQUIRED',
-            guard_kind: 'review_cycle',
-            guard_reason: guardReason,
-            artifact_path: gateHelpers.normalizePath(latchArtifactPath),
-            artifact_sha256: latchArtifactSha256,
-            preflight_path: gateHelpers.normalizePath(preflightPath),
-            preflight_sha256: preflightSha256,
-            status_sync_outcome: statusSync.outcome,
-            decision,
-            decision_artifact_path: gateHelpers.normalizePath(decisionArtifactPath),
-            decision_artifact_sha256: decisionArtifactSha256
-        },
-        { actor: 'orchestrator' }
-    );
-    if (statusSync.outcome === 'updated') {
-        appendMandatoryTaskEvent(
-            orchestratorRoot,
-            taskId,
-            'STATUS_CHANGED',
-            'INFO',
-            `Task status changed: ${statusSync.previous_status || 'UNKNOWN'} -> SPLIT_REQUIRED.`,
-            {
-                previous_status: statusSync.previous_status || 'UNKNOWN',
-                new_status: 'SPLIT_REQUIRED',
-                reason: 'manual_review_cycle_split_decision',
-                guard_kind: 'review_cycle',
-                artifact_path: gateHelpers.normalizePath(latchArtifactPath),
-                artifact_sha256: latchArtifactSha256
-            },
-            { actor: 'orchestrator' }
-        );
-    }
+    appendSplitDecisionEvents(orchestratorRoot, taskId, recorded, latch);
 
     return {
         outputLines: [
             'REVIEW_CYCLE_SPLIT_DECISION_RECORDED',
             `TaskId: ${taskId}`,
             `Decision: ${decision}`,
-            `StatusSyncOutcome: ${statusSync.outcome}`,
-            `ArtifactPath: ${gateHelpers.normalizePath(decisionArtifactPath)}`,
-            `SplitRequiredArtifactPath: ${gateHelpers.normalizePath(latchArtifactPath)}`,
+            `StatusSyncOutcome: ${latch.statusSync.outcome}`,
+            `ArtifactPath: ${recorded.artifactPath}`,
+            `SplitRequiredArtifactPath: ${latch.artifactPath}`,
             'WorkflowConfigMutated: false'
         ],
         exitCode: 0
